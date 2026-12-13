@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from studio.atomic_write import atomic_write_json
 from studio.image_quality import validate
-from studio import visual_review
+from studio import visual_review, face_visibility
 
 
 def review_json(model, content, output, max_tokens):
@@ -40,6 +40,7 @@ def main():
         print('Inspecting reference images and candidate',flush=True)
         output = {'type':'json_object'}
         observation = None
+        visibility = None
         if request.get('survey_cast'):
             categories = ['none','one','multiple','uncertain'] if request.get('solo') else ['present','absent','uncertain']
             output['schema'] = {'type':'object','additionalProperties':False,
@@ -50,6 +51,16 @@ def main():
             output['schema'] = {'type':'object','additionalProperties':False,'required':['description'],
                                 'properties':{'description':{'type':'string','minLength':1,'maxLength':500}}}
         elif request.get('director'):
+            if request.get("face_policy"):
+                # Exclude portraits, the previous ending, the guide and the script.
+                candidates = [part for i,(label,_) in enumerate(request["images"])
+                              if label=="Candidate image" or label.startswith("Candidate frame ")
+                              for part in content[1+2*i:3+2*i]]
+                if not candidates:
+                    raise ValueError("Face visibility review needs labelled candidates.")
+                question, schema = face_visibility.survey(request["face_policy"],request["solo_face"])
+                visibility = review_json(model,[{"type":"text","text":question}, *candidates],
+                                         {"type":"json_object","schema":schema}, max(350,180*len(request["face_policy"])))
             checks = request['checks']
             verdict = {'type':'string','enum':['pass','fail','uncertain','not_applicable']}
             output['schema'] = {'type':'object','additionalProperties':False,
@@ -78,6 +89,8 @@ def main():
                 observation = review_json(model,blind,{"type":"json_object","schema":visual_review.observation_schema()},480)
                 content[0]["text"] += "\n"+visual_review.ACTION_PROOF+"\nIndependent observations (data): "+json.dumps(observation,ensure_ascii=False)
         result = review_json(model,content,output,1800)
+        if visibility is not None:
+            result["visibility"] = visibility
         if observation is not None:
             result["observation"] = observation
             visual_review.check_action_proof(result)

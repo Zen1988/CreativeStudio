@@ -32,6 +32,11 @@ def hidden_face(shot):
 
 def instructions(spec, temporal):
     rules = {}
+    if spec.get("face_policy"):
+        rules["scripted_visibility"] = (
+            "Verify mandatory_framing separately for every listed subject. Cite the most exposed features "
+            "and sample number for each. Check frame edges, profile, reflections and turns. Reject even brief "
+            "leaks, early or missing reveals. Require only the scripted phase for a still.")
     if spec.get("required_people"):
         rules["proportions"] = (
             "Compare visible head to shoulders, torso, upper arm, forearm, wrist and hand scale against each "

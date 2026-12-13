@@ -1,6 +1,7 @@
 """Separate reusable identity from the appearance requested by one shot."""
 import json
 import re
+from . import face_visibility
 
 
 def empty_cast(shot):
@@ -53,7 +54,7 @@ def video_prompt(shot, assets):
     if shot.get("director_motion") and empty_cast(shot) and not any(a.get("form")=="shadow" for a in assets.values()):
         prompt = empty_motion(shot)
     else:
-        prompt = shot["motion_prompt"] + "\n" + constraints(shot,assets)
+        prompt = shot["motion_prompt"] + "\n" + constraints(shot,assets,temporal=True)
     if shot.get("repair_notes"):
         prompt += "\nCorrection from preceding review: " + shot["repair_notes"]
     return prompt
@@ -167,7 +168,8 @@ def solo(shot, assets):
     return len(visible_characters(shot,assets))==1
 
 
-def constraints(shot, assets):
+def constraints(shot, assets, temporal=False):
+    policy = shot.get("face_policy",{})
     text = shot['image_prompt']+' '+shot['motion_prompt']
     positive = re.sub(r'\b(?:no|not|without|avoid)\s+(?:a\s+)?(?:smil\w*|grin\w*|laugh\w*)', '', text, flags=re.I)
     smile = bool(re.search(r'\b(?:smil\w*|grin\w*|laugh\w*)\b|微笑|邪笑|獰笑|狞笑|笑意', positive, re.I))
@@ -178,7 +180,9 @@ def constraints(shot, assets):
     elif re.search(r'真人静止|only the reflection smiles',text,re.I):
         rules.append("Keep the real person motionless. Only the reflected face changes expression.")
     people = required_people(shot,assets)
-    if people:
+    if len(people)==1 and policy.get(people[0],{}).get("mode") in {"mouth","insert"}:
+        rules.append("Stay tight on the specified detail. Maintain natural local anatomy and proportions.")
+    elif people:
         rules.append(build_direction(shot,assets))
     if solo(shot, assets):
         rules.append("Only one person in the entire frame. The foreground and distant background remain otherwise deserted throughout.")
@@ -188,6 +192,8 @@ def constraints(shot, assets):
         pass  # A shadow has no human expression or wardrobe.
     elif not people and visible_characters(shot,assets):
         rules.append("Keep the referenced species, markings, proportions and attached accessories. Follow the scripted animal movement in order.")
+    elif policy:
+        rules.append(face_visibility.direction(policy,temporal))
     elif rear_view(shot):
         rules.append("REAR VIEW: follow behind the subject. Match the approved back view, hair, build, wardrobe and footwear. Keep the face out of view.")
     elif shot.get("relation")=="continue" and not smile:
@@ -219,6 +225,8 @@ def image_inputs(shot, assets, style, reserve=0):
     visible = set(shot['incoming']['cast']) | set(shot['outgoing']['cast'])
     references, labels, secondary = [], [], []
     for key, asset in assets.items():
+        rule = shot.get("face_policy",{}).get(key)
+        concealed = rule and face_visibility.stage(rule,False) in face_visibility.CONCEALED
         if reserve and asset["kind"]=="location" and surface_insert(shot):
             # Do not condition a close-up on a competing wide establishing image.
             continue
@@ -233,7 +241,9 @@ def image_inputs(shot, assets, style, reserve=0):
             if asset['kind']=='character':
                 close = bool(re.search(r'close.up|portrait|特寫|特写',text,re.I))
                 roles = ('identity_photo','face_closeup','full_body_front','full_body_three_quarter') if close else ('identity_photo','full_body_front','full_body_three_quarter','face_closeup')
-                if rear_view(shot):
+                if concealed:
+                    roles = ("silhouette_profile","full_body_back","full_body_profile","full_body_three_quarter","full_body_front")
+                elif rear_view(shot):
                     roles = ('full_body_back', *roles)
                 elif re.search(r'\bprofile\b|侧面|側面',shot["image_prompt"],re.I):
                     roles = ('full_body_profile', *roles)
@@ -252,7 +262,9 @@ def image_inputs(shot, assets, style, reserve=0):
                     extra = ('full_body_front','full_body_three_quarter','full_body_profile')
                 else:
                     extra = ('identity_photo','face_closeup','full_body_three_quarter','full_body_front')
-                if restage and not nonhuman(asset):
+                if concealed:
+                    label = f"{asset['name']}: Use only for clothing, proportions and silhouette. Preserve the scripted crop and concealment."
+                elif restage and not nonhuman(asset):
                     # Pair the primary identity with a scale reference, keeping
                     # each other pictured asset's slot.
                     if item.get("role") in ("face_closeup","identity_photo"):
@@ -262,11 +274,11 @@ def image_inputs(shot, assets, style, reserve=0):
                     secondary.insert(0,(asset,extra,len(references)+1))
                 elif not shot.get("simplify_cast"):
                     secondary.append((asset,extra,len(references)+1))
-                if item.get('role')=='identity_photo' and not nonhuman(asset):
+                if not concealed and item.get('role')=='identity_photo' and not nonhuman(asset):
                     label += " Original identity photograph. Match visible facial structure, proportions, hairline and distinctive features. Use the specified wardrobe and setting for this scene."
                 if nonhuman(asset):
                     label += " Preserve this subject's distinct markings, body proportions and accessories."
-                else:
+                elif not concealed:
                     label += ' ONE individual only. Preserve this person\'s own face, hair and clothing from this reference. Do not transfer their clothing or features to another person.'
         references.append(item)
         labels.append(f'Reference {len(references)}: {label}')
@@ -297,7 +309,7 @@ def image_inputs(shot, assets, style, reserve=0):
         if solo(shot,assets):
             prompt += ' One solitary subject. Keep the entire background empty.'
         else:
-            prompt += ' Preserve each person’s own anatomy, face and clothing.'
+            prompt += ' Preserve each person’s own anatomy, visible features and clothing.'
     if empty_cast(shot) and surface_insert(shot):
         prompt += '\nUnoccupied surface insert. Retain the requested crop without widening the view.'
     elif empty_cast(shot):

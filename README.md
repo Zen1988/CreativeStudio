@@ -81,6 +81,14 @@ For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3v
 
 Checkpoints and media live under the selected library. Keep the whole directory and its path stable. On restart, the director reconciles the saved ComfyUI prompt before retrying a missing render. **Resume saved take** is available after interruption. Resume older workflows with their original installation. A new standalone cut should use a separate library with the relevant source assets. Avoid sharing one mutable library between two servers.
 
+## Face visibility in the film bible
+
+The director reads character descriptions and individual scene directions in English or Chinese. For example, “face always hidden in shadow” applies to subsequent appearances. “镜头不找脸” on a wrist close-up keeps the head outside the crop in every part of the scene. A mouth detail permits only the scripted fragment. A portrait supplies identity without granting permission to show a face.
+
+For precise control add a separate `Face visibility: hidden` line under a character. In a scene, use the exact cast names, for example `Face visibility: Lin=hidden; Mei=visible`. A scene entry overrides that character's default. Choose `hidden` for an unreadable silhouette, `out` for a face outside the frame, `insert` for a hand detail, `mouth` for lips only or `visible` for a readable face. Use `Lin=reveal` in a scene that starts concealed, with a distinct Motion sentence such as “Lin turns to reveal her face.” For split scenes Studio uses the part containing the cue, falling back to the final part. Give subsequent scenes their own direction if visibility changes permanently.
+
+The director checks the opening and video samples against these rules. A separate vision pass sees only candidate images. A mismatch or inconclusive result triggers the normal repair process. If OpenCV with Haar cascades is installed, Studio can select an extra video sample around a suspected face in solo silhouette and hand shots. Sampling can miss brief changes. Review the final cut before signing off.
+
 ## Scene timing and automatic repairs
 
 Use the [18-second silent mirror example](examples/mirror-ending-18s.rtf) to test three six-second shots without audio. Add your own inline pictures in Word or prepare the designs in Studio. The included file contains direction only.

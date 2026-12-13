@@ -135,12 +135,14 @@ def probe(path: str, ffprobe: str = "ffprobe") -> dict:
     return json.loads(run([ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", path]))
 
 
-def extract_review_frames(video: str, directory: Path, ffmpeg: str, duration: float, *, detailed=False) -> list:
+def extract_review_frames(video: str, directory: Path, ffmpeg: str, duration: float, *, detailed=False, extra_time=None) -> list:
     directory.mkdir(parents=True, exist_ok=True)
     paths = []
     times = [0, duration/2, max(0, duration-.08)]
     if detailed:
         times = [0, duration/4, duration/2, 3*duration/4, times[-1]]
+    if extra_time is not None and 0<extra_time<times[-1] and min(abs(t-extra_time) for t in times)>.04:
+        times = sorted([*times,extra_time])
     for index, time in enumerate(times):
         target = directory / f"review_{index}.png"
         run([ffmpeg, "-y", "-v", "error", "-ss", str(time), "-i", video, "-frames:v", "1", str(target)])

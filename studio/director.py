@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageStat
 
 from studio.atomic_write import atomic_write_json
-from . import contracts, media, music_map, storyline, shot_conditioning, bible, typography, visual_review
+from . import contracts, media, music_map, storyline, shot_conditioning, bible, typography, visual_review, face_visibility
 from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
@@ -147,7 +147,9 @@ def inspect(engine, job, images, description, temporal=False):
     if rules:
         prompt += ("\nWrite brief, specific visual findings for each of these keys before judging. "
                    "Do not repeat the script as evidence. "+json.dumps(rules,ensure_ascii=False))
-    response = engine.director_review({**job,"checks":checks,"findings":list(rules)}, prompt, images)
+    policy = description.get("face_policy",{})
+    response = engine.director_review({**job,"checks":checks,"findings":list(rules),
+                                      "face_policy":policy, "solo_face":len(description.get("required_people",[]))==1}, prompt, images)
     values = response.get("checks") if isinstance(response,dict) else None
     if not isinstance(values,dict) or any(values.get(k) not in ("pass","fail","uncertain","not_applicable") for k in checks):
         raise ValueError("Vision model did not return all required checks.")
@@ -180,12 +182,22 @@ def inspect(engine, job, images, description, temporal=False):
         critical.extend(["identity","anatomy"])
     if description.get("exact_text"):
         critical.append("text")
+    if policy:
+        verdict, detail = face_visibility.verify(policy,response.get("visibility"),temporal)
+        if values["scripted_visibility"]=="fail" or (verdict=="pass" and values["scripted_visibility"]!="pass"):
+            verdict = "fail" if values["scripted_visibility"]=="fail" else "uncertain"
+        values["face_visibility"] = verdict
+        findings = {**(findings if isinstance(findings,dict) else {}),"face_visibility":detail}
+        if verdict!="pass":
+            evidence = detail+" "+evidence
     decision = "pass"
     if "fail" in values.values():
         decision = "repair"
     elif "uncertain" in values.values() or any(values[k] != "pass" for k in critical):
         decision = "uncertain"
     correction = str(response.get("correction") or "").strip()
+    if policy and values["face_visibility"]!="pass":
+        correction = face_visibility.direction(policy,temporal)
     if correction.casefold().strip(".") in {"none","n/a","not applicable","null"}:
         correction = ""
     return {"decision":decision, "checks":values, "evidence":evidence[:900],
@@ -383,6 +395,33 @@ def retake_independent(state, target, digest, image_notes, motion_notes, reason)
     state["takes"][target] = {"fresh":True, "audio":take["audio"], "repair":image_notes,
                               "motion_fix":motion_notes, "source_revision":"-"+str(uuid.uuid4()),
                               "take_offset":review["attempt"], "after_step":bool(next(work_order(state),None))}
+
+
+def retake_sequence(state, digests, reason):
+    """Withdraw an entire continuity group at an exclusive saved checkpoint."""
+    shots = state["shots"]
+    indices = [i for i,s in enumerate(shots) if s["id"] in digests]
+    if (not indices or len(indices)!=len(digests) or indices[-1]-indices[0]+1!=len(indices)
+            or shots[indices[0]]["relation"]!="new_scene"
+            or (indices[-1]+1<len(shots) and shots[indices[-1]+1]["relation"]!="new_scene")):
+        raise Conflict("Select consecutive scenes including all linked continuations.")
+    after_step = bool(next(work_order(state),None))
+    changes = []
+    for index in indices:
+        target = shots[index]["id"]
+        take = state["takes"].get(target,{})
+        digest = digests[target]
+        review = next((r for r in reversed(state["reviews"]) if r["id"]==target and
+                       r["stage"]=="video" and r["sha256"]==digest),None)
+        if (not take.get("video_pass") or take["video"]["sha256"]!=digest or
+                not review or review["decision"]!="pass" or review.get("withdrawn")):
+            raise Conflict("The selected take or review has changed.")
+        changes.append((target,review,{"audio":take["audio"], "source_revision":"-"+str(uuid.uuid4()),
+                                      "take_offset":review["attempt"], "after_step":after_step,
+                                      "authored_start_only":True}))
+    for target,review,replacement in changes:
+        review["withdrawn"] = reason
+        state["takes"][target] = replacement
 
 
 def work_order(state):
@@ -584,6 +623,8 @@ def run(studio, job):
                 directed["image_prompt"] += "\nDirection for this shot: "+instruction
                 directed["motion_prompt"] += "\nDirection for this shot: "+instruction
             approved = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
+            people = shot_conditioning.required_people(shot,approved)
+            directed["face_policy"] = face_visibility.resolve(shot,approved,people,scene,project,index)
             projection = shot_conditioning.locked_projection(shot,approved)
             if not shot_conditioning.empty_cast(shot) and not projection and not shot_conditioning.handoff(shot):
                 directed["motion_prompt"] += "\nMaintain the opening frame's subjects, setting and lighting throughout this take unless the action explicitly changes them."
@@ -592,6 +633,8 @@ def run(studio, job):
                 level = number-1+take.get("motion_offset",0)
                 directed.update(director_motion=True, motion_retry=level,
                                 repair_notes=take.get("motion_fix",directed["repair_notes"]))
+                if len(people)==1 and directed["face_policy"].get(people[0],{}).get("mode") in {"hidden","insert"}:
+                    directed["lock_visibility"] = True
                 if level and shot_conditioning.empty_cast(shot) and shot["relation"]!="continue" and take.get("motion_checks",{}).get("cast")=="fail":
                     directed["empty_end_guide"] = min(.9, .45+.12*level)
                     directed["push_in"] = shot_conditioning.forward_move(shot["motion_prompt"])
@@ -612,7 +655,7 @@ def run(studio, job):
             if not take.get(family):
                 progress(f"{stage}{family} take {attempt+1}/{limit}")
                 if family == "image" and not take.get("fresh") and not directed["body_restage"] and shot["relation"] != "continue":
-                    take["image"] = shot.get("keyframe") or shot.get("candidate_image")
+                    take["image"] = None if take.get("authored_start_only") else shot.get("keyframe") or shot.get("candidate_image")
                     if (take["image"] and getattr(engine,"requires_single_view_references",False)
                             and not matching_references(take["image"], directed, approved, project["style"],scene)):
                         take["image"] = None
@@ -814,6 +857,8 @@ def rebuild_guide(take, shot, outcome):
 
 
 def repair_direction(shot, outcome):
+    if outcome.get("checks",{}).get("face_visibility") in {"fail","uncertain"}:
+        return outcome["correction"]
     # Observations often describe an unwanted subject. Never feed that account
     # back as a positive prompt, especially when the intended cast is empty.
     if shot_conditioning.empty_cast(shot):
@@ -881,19 +926,23 @@ def check_take(engine, job, shot, project, take, family, previous):
                     "evidence":"This shot requires an empty setting. "+str(inventory.get("evidence",""))[:600],
                     "correction":"Keep the reviewed empty setting and correct the motion." if family=="video" else "Rebuild the empty setting before animating it."}
     assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
-    scene = bible.scene_for(project,next((i for i,s in enumerate(project.get("shots",[])) if s["id"]==shot["id"]),0))
+    index = next((i for i,s in enumerate(project.get("shots",[])) if s["id"]==shot["id"]),0)
+    scene = bible.scene_for(project,index)
+    people = shot_conditioning.required_people(shot, assets)
+    policy = face_visibility.resolve(shot,assets,people,scene,project,index)
+    shot = {**shot, "face_policy":policy}
     if take.get("body_restage"):
         spec_shot = {**shot,"body_restage":True}
         if shot_conditioning.restage_body(spec_shot,assets):
             scene = {}
             shot = spec_shot
     _, references = shot_conditioning.image_inputs(shot, assets, project["style"],int(bool(scene.get("image"))))
-    people = shot_conditioning.required_people(shot, assets)
     references, faces = visual_review.human_references(shot,assets,people,references)
     subjects = shot_conditioning.visible_characters(shot,assets)
     if any(not any(r in assets[key].get("images",[]) for r in references) for key in subjects):
         raise ValueError("A visible character is missing a published reference. Check the character bible.")
-    if family=="image" and shot_conditioning.solo(shot,assets) and hasattr(engine,"survey_cast"):
+    insert = any(r["mode"] in {"mouth","insert"} for r in policy.values())
+    if family=="image" and not insert and shot_conditioning.solo(shot,assets) and hasattr(engine,"survey_cast"):
         inventory = engine.survey_cast(child(job,"solo-survey"),[("Image",take["image"])],solo=True)
         count = inventory.get("people")
         evidence = str(inventory.get("evidence") or "").strip()
@@ -921,9 +970,14 @@ def check_take(engine, job, shot, project, take, family, previous):
     spec.update(visible_cast=list(dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])), style=project["style"],
                 exact_text=[a["design_spec"]["exact_text"] for a in assets.values() if (a.get("design_spec") or {}).get("exact_text")])
     spec["required_people"] = [assets[key]["name"] for key in people]
-    spec["face_references"] = faces
+    concealed = {r["name"] for r in policy.values() if face_visibility.stage(r,temporal) in face_visibility.CONCEALED}
+    spec["face_references"] = [name for name in faces if name not in concealed]
+    if policy:
+        spec["face_policy"] = policy
+        spec["mandatory_framing"] = face_visibility.direction(policy,temporal)
+        spec["identity_rule"] = "Judge deliberately concealed actors by visible costume, hair and silhouette only. For inserts judge only the visible detail, anatomy and sleeve. Never require a portrait or a wider view."
     spec["body_restage"] = shot_conditioning.restage_body(shot,assets)
-    spec["concealed_face"] = visual_review.hidden_face(shot)
+    spec["concealed_face"] = not spec["face_references"] if policy else visual_review.hidden_face(shot)
     spec["build_references"] = shot_conditioning.build_profiles(shot,assets)
     spec["required_animals"] = [assets[key]["name"] for key in subjects if key not in people]
     spec["shot_rules"] = shot_conditioning.direction_rules(shot,assets)
@@ -932,7 +986,7 @@ def check_take(engine, job, shot, project, take, family, previous):
         spec["review_stage"] = "Opening frame only. Do not require the final action yet."
     elif shot_conditioning.handoff(shot):
         spec["check_transfer"] = "Check who has the object after release. Reject duplication or a lost handoff. An intended foreground wipe is not permission to change identity."
-    if shot_conditioning.solo(shot,assets):
+    if not insert and shot_conditioning.solo(shot,assets):
         spec["cast_limit"] = "Exactly one person per candidate frame, including distant figures. Alternate bible views show the same person."
     if any(r.get("role")=="identity_photo" for r in references):
         spec["match_photo"] = True

@@ -164,7 +164,8 @@ class LiveEngine:
         config = self.config.get('image_quality', {})
         if not config.get('enabled') or not all(Path(config.get(k, '')).is_file() for k in ('model','mmproj')):
             raise ValueError('Enable a working local vision model and projector to review the film.')
-        return self._vision(job, {**config, "checks":job["checks"], "findings":job.get("findings",[])},
+        return self._vision(job, {**config, "checks":job["checks"], "findings":job.get("findings",[]),
+                                  "face_policy":job.get("face_policy",{}), "solo_face": job.get("solo_face",False)},
                             prompt, images, director=True)
 
     def describe_reference(self, job, name, kind, images):
@@ -502,8 +503,12 @@ class LiveEngine:
             request = {**self.config["video"], "i2v_prompt":shot["motion_prompt"],
                        "fps":fps, "width":1024, "height":576, "seed":shot.get("seed",42),
                        "output_prefix":f'creative_studio/{job["project_id"]}/{job["id"]}/result'}
-            if (shot.get("empty_end_guide") or shot.get("lock_projection")) and not previous and self.client.request("/object_info/LTXVAddGuide").get("LTXVAddGuide"):
-                if shot.get("lock_projection"):
+            if (shot.get("empty_end_guide") or shot.get("lock_projection") or shot.get("lock_visibility")) and not previous and self.client.request("/object_info/LTXVAddGuide").get("LTXVAddGuide"):
+                if shot.get("lock_visibility"):
+                    # Reinforce the reviewed lighting/crop without pinning the final pose.
+                    request["end_guide"] = min(.65,.28+.10*shot.get("motion_retry",0))
+                    request["guide_frame"] = max(1, 3*frames//4)
+                elif shot.get("lock_projection"):
                     # Anchor the wall early, leaving the ending free to deform or flash.
                     request["end_guide"] = min(.65,.30+.08*shot.get("motion_retry",0))
                     request["guide_frame"] = max(1, frames//3)
@@ -544,8 +549,12 @@ class LiveEngine:
             raise ValueError("Rendered clip duration does not match the shot plan.")
         if not any(stream.get("codec_type") == "audio" for stream in info["streams"]):
             raise ValueError("Rendered clip is missing the required audio stream.")
+        extra_time = None
+        if shot.get("lock_visibility"):
+            from .face_scan import scan
+            extra_time = scan(target,any(r["mode"]=="insert" for r in shot["face_policy"].values()))
         frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration,
-                                             detailed=bool(shot.get("detail_review")))
+                                             detailed=bool(shot.get("detail_review")),extra_time=extra_time)
         return {"path": str(target), "duration": duration, "review_frames": frames,
                 "checks": {"duration": "pass", "audio_stream": "pass", "identity": "human_review_required",
                            "boundary": "human_review_required"}, "context_frames": overlap, "graph_path": str(graph_path),
