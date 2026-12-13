@@ -97,6 +97,8 @@ def make_handler(studio: Studio, token: str):
                     return self.send_json({"service": "creative-studio", "data_id": data_id(studio.store.root)})
                 if parsed.path == "/film-bible.docx":
                     return self.send_media(static/"film-bible.docx")
+                if parsed.path == "/mirror-ending-18s.rtf":
+                    return self.send_media(static.parents[1]/"examples"/"mirror-ending-18s.rtf")
                 if parsed.path in {"/", "/app.js", "/style.css", "/ChatGPT-Project-Instructions.md"}:
                     name = "index.html" if parsed.path == "/" else parsed.path[1:]
                     data = (static / name).read_bytes().replace(b"TOKEN_PLACEHOLDER", token.encode())

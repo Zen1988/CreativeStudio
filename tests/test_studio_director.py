@@ -8,6 +8,7 @@ from unittest.mock import patch
 from PIL import Image
 from studio import director, media, storyline
 from studio.engine import LiveEngine
+from studio.planning_context import PlanningOverflow
 from studio.comfy import Client, Pending, Uncertain
 from studio.service import Studio
 from studio.store import Store
@@ -23,6 +24,11 @@ class FilmEngine(StoryEngine):
 
     def director_review(self, job, prompt, images):
         result = self.review_decisions.pop(0) if self.review_decisions else "pass"
+        if result in ("action","cast"):
+            checks = dict.fromkeys(job["checks"],"pass")
+            checks[result]="fail"
+            return {"checks":checks, "evidence":"extra figure in frame 1" if result=="cast" else "sleeve motion",
+                    "correction":"fix sleeve"}
         return {"checks":dict.fromkeys(job["checks"],result), "evidence":"red sleeve", "correction":"fix sleeve"}
 
     def video(self, job, shot, keyframe, audio, previous=""):
@@ -61,8 +67,40 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(result["status"],"completed",result["error"])
         return result["result"]
 
+    def test_treatment_divides_on_scene_boundaries_and_combines_in_order(self):
+        p = self.project()
+        p["bible"] = {"scenes":{str(i):{"name":str(i),"fields":{}} for i in range(1,5)}}
+        p["storyline"] = [{"id":str(i), "duration":4, "asset_ids":["tower"],
+                           "scene_bible":{"number":str(number),"part":part},
+                           "lyric_ids":[i], "lyric_text":"verse "+str(i), "summary":"beat "+str(i)}
+                          for i,(number,part) in enumerate([(1,1),(1,2),(1,3),(2,1),(3,1),(4,1)],1)]
+        # Force the exact midpoint to be a continuation.
+        p["storyline"].append({"id":"7","duration":3,"asset_ids":["tower"],"lyric_ids":[7],
+                               "lyric_text":"verse 7", "summary":"end", "scene_bible":{"number":"4","part":2}})
+        p["storyline"][2]["scene_bible"] = {"number":"2","part":1}
+        p["storyline"][3]["scene_bible"] = {"number":"2","part":2}
+        calls = []
+        def limited(job, prompt):
+            data = json.loads(prompt.split("SOURCE DATA:\n")[1])
+            calls.append((job,data))
+            if "range" not in data:
+                raise PlanningOverflow({"context_max":16384, "required":18000})
+            return {"text":json.dumps(dict.fromkeys(job["json_schema"]["required"],job["section"]))}
+        self.engine.text = limited
+        result = director.treatment(self.engine, {"id":"00000000-0000-0000-0000-000000000001"},p,"brief")
+        self.assertEqual(len({job["id"] for job,_ in calls}),4)
+        a,b,joined = [data for _,data in calls[1:]]
+        self.assertFalse(a["range"]["final"])
+        self.assertTrue(b["range"]["final"])
+        self.assertFalse(set(a["scene_instructions"]) & set(b["scene_instructions"]))
+        self.assertEqual([r["lyrics"] for r in a["timeline"]+b["timeline"]],["verse "+str(i) for i in range(1,8)])
+        self.assertEqual(joined["last_beat"]["beat"],"end")
+        self.assertIn("Part A",joined["A"]["opening"])
+        self.assertIn("Part B",joined["B"]["resolution"])
+        self.assertIn("Combining",result["resolution"])
+
     def test_full_draft_retry_and_customer_review(self):
-        self.engine.review_decisions.extend(["fail","pass","fail","pass"])
+        self.engine.review_decisions.extend(["fail","pass","action","pass"])
         film = self.run_job(seconds=18)
         self.assertIn("film",film)
         self.assertEqual(len(self.engine.video_calls),5)
@@ -75,10 +113,64 @@ class DirectorTests(unittest.TestCase):
         director.sign_off(self.studio,self.project(),{"target":film["job"],"reviewed":True})
         self.assertEqual(self.project()["director"]["sign_off"]["sha256"],film["film"]["sha256"])
 
+    def test_cast_error_rebuilds_image_before_retrying_video(self):
+        self.engine.review_decisions.extend(["pass","cast","pass","pass"])
+        with patch.object(self.engine,"image",wraps=self.engine.image) as render:
+            film = self.run_job(seconds=18)
+        self.assertIn("film",film)
+        self.assertEqual([r["stage"] for r in film["reviews"][:4]],["image","video","image","video"])
+        first,second = render.call_args_list[:2]
+        self.assertNotEqual(first.args[0]["id"],second.args[0]["id"])
+        self.assertIn("unoccupied",second.args[1])
+        self.assertEqual(self.engine.video_calls[0]["audio"],self.engine.video_calls[1]["audio"])
+        self.assertIn("Correction from preceding review",self.engine.video_calls[1]["shot"]["motion_prompt"])
+
+    def test_empty_camera_retry_keeps_still_and_changes_motion(self):
+        shot = shot_plan(False)["shots"][0]
+        for k in ("incoming","outgoing"):
+            shot[k].update(cast=[],outfits={},positions={},held_props={})
+        shot.update(asset_ids=["tower"],image_prompt="第一人称，灯在右，巷中无人。",
+                    motion_prompt="第一人称，向内走两步，呼吸带来轻微起伏。视线停在墙脚的反光。")
+        self.store.update(self.pid,2,lambda p:p.update(shots=self.studio.initialize_shots([shot])))
+        self.engine.review_decisions.extend(["pass","cast","cast","pass"])
+        film=self.run_job()
+        self.assertIn("film",film)
+        self.assertEqual([r["stage"] for r in film["reviews"]],["image","video","video","video"])
+        shots=[call["shot"] for call in self.engine.video_calls]
+        self.assertEqual(len({s["motion_prompt"] for s in shots}),3)
+        self.assertEqual(len({s["keyframe"]["sha256"] for s in shots}),1)
+        self.assertGreater(shots[2]["empty_end_guide"],shots[1]["empty_end_guide"])
+        self.assertTrue(shots[1]["push_in"])
+        for s in shots:
+            self.assertNotRegex(s["motion_prompt"],"observer|walking|person|people|走两步|呼吸|第一人称")
+            self.assertIn("墙脚的反光",s["motion_prompt"])
+
+    def test_failed_scene_waits_while_independent_scene_runs_then_recovers(self):
+        shots=self.studio.initialize_shots(shot_plan(False)["shots"])
+        shots[-1]["relation"]="new_scene"
+        self.store.update(self.pid,2,lambda p:p.update(shots=shots))
+        self.engine.review_decisions.extend(["pass","action","action","action","pass","pass","pass"])
+        film=self.run_job()
+        self.assertEqual([c["shot"]["id"] for c in self.engine.video_calls],
+                         ["shot_1","shot_1","shot_1","shot_3","shot_1","shot_2"])
+        self.assertTrue(self.engine.video_calls[-1]["previous"])
+        self.assertEqual([r["id"] for r in film["timeline"]],["shot_1","shot_2","shot_3"])
+
+    def test_exhausted_repair_cannot_be_exported_or_retried_forever(self):
+        self.engine.auto_recovery=True
+        shots=self.studio.initialize_shots(shot_plan(False)["shots"])
+        self.store.update(self.pid,2,lambda p:p.update(shots=shots))
+        self.engine.review_decisions.extend(["pass"]+["action"]*5)
+        issue=self.run_job()
+        self.assertEqual(len(self.engine.video_calls),5)
+        self.assertNotIn("film",issue)
+        self.assertEqual(issue["issue"]["id"],"shot_1")
+        self.assertIn("film",self.run_job(resume=issue["job"]))
+
     def test_reopen_interrupted_cut_without_spending_an_attempt(self):
         shots = self.studio.initialize_shots(shot_plan(False)["shots"])
         self.store.update(self.pid,2,lambda p:p.update(shots=shots))
-        self.engine.review_decisions.extend(["pass","fail","fail","pass"])
+        self.engine.review_decisions.extend(["pass","action","action","pass"])
         job = self.studio.command(self.pid,dict(action="direct",revision=3))["job"]
         for _ in range(20):
             self.studio.tick()
@@ -139,7 +231,7 @@ class DirectorTests(unittest.TestCase):
     def test_existing_plan_retry_model_and_retake_chain(self):
         shots = self.studio.initialize_shots(shot_plan(False)["shots"])
         self.store.update(self.pid,2,lambda p:p.update(shots=shots))
-        self.engine.review_decisions.extend(["pass","fail","fail","fail"])
+        self.engine.review_decisions.extend(["pass","action","action","action"])
         issue = self.run_job()
         self.assertEqual(issue["issue"]["family"],"video")
         self.engine.config = {"video":{}}
@@ -185,3 +277,4 @@ class DirectorTests(unittest.TestCase):
         engine.video = fixture
         cut = self.run_job(seconds=12)
         self.assertAlmostEqual(float(media.probe(cut["film"]["path"])["format"]["duration"]),12,delta=.15)
+        self.assertEqual(len(media.extract_review_frames(cut["film"]["path"], self.store.root/"detail", "ffmpeg", 12, detailed=True)),5)

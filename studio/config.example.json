@@ -3,6 +3,7 @@
   "llm_python": "",
   "llm_model": "",
   "llm_context": 16384,
+  "llm_context_max": 32768,
   "llm_output": 5000,
   "llm_gpu_layers": -1,
   "voxcpm_python": "",

@@ -250,6 +250,11 @@ def timed_slots(project):
         cuts.append(stop)
     if len(cuts)-1>160:
         raise ValueError("The lyric timeline needs more than 160 clips. Split this production into chapters.")
+    return annotate_slots(cuts,mapping)
+
+
+def annotate_slots(cuts,mapping):
+    """Attach overlapping lyrics and vocal sections without changing the supplied cuts."""
     slots = []
     for index,(start,end) in enumerate(zip(cuts,cuts[1:])):
         left,right = start/24,end/24

@@ -17,6 +17,7 @@ from studio.atomic_write import atomic_write_json, atomic_write_text
 from . import media
 from . import contracts
 from . import image_quality
+from .planning_context import read_reply
 from . import lora_binding, workflows
 from .comfy import Client, Pending, Uncertain, outputs_of
 
@@ -49,6 +50,7 @@ def bind(value: Any, context: dict) -> Any:
 
 class LiveEngine:
     supports_storyline = True
+    auto_recovery = True
     requires_single_view_references = True
     def __init__(self, root: Path, config: dict) -> None:
         self.root, self.config = root, {**config, "llm_python":config.get("llm_python") or sys.executable}
@@ -143,7 +145,7 @@ class LiveEngine:
             return json.loads(result.read_text(encoding='utf-8'))
         return image_quality.validate(json.loads(result.read_text(encoding='utf-8')))
 
-    def survey_cast(self, job, images):
+    def survey_cast(self, job, images, solo=False):
         config = self.config.get("image_quality", {})
         if not config.get("enabled") or not all(Path(config.get(k, "")).is_file() for k in ("model","mmproj")):
             raise ValueError("Enable a working local vision model to check the visible cast.")
@@ -151,7 +153,12 @@ class LiveEngine:
                   "partially visible or back-facing figures. Is any human present in any frame? "
                   "Return JSON with people equal to present, absent or uncertain, and evidence "
                   "describing the location and appearance of each figure or the empty space.")
-        return self._vision(job, {**config, "survey_cast":True}, prompt, images, director=True)
+        if solo:
+            prompt = ("Count all visible human figures in this single picture. Inspect both edges, doorways, "
+                      "the space behind the main subject and the far distance. Count small, blurry or partly "
+                      "obscured people too. Describe where each person is. Return JSON with people equal to "
+                      "none, one, multiple or uncertain and a short evidence string. Do not guess.")
+        return self._vision(job, {**config, "survey_cast":True,"solo":solo}, prompt, images, director=True)
 
     def director_review(self, job, prompt, images):
         config = self.config.get('image_quality', {})
@@ -232,7 +239,7 @@ class LiveEngine:
         directory = self.directory(job)
         result = directory / "reply.json"
         if result.exists():
-            return json.loads(result.read_text(encoding="utf-8"))
+            return read_reply(json.loads(result.read_text(encoding="utf-8")))
         started = directory / "started.json"
         self._recover_worker(started, result)
         if started.exists():
@@ -244,13 +251,14 @@ class LiveEngine:
             raise ValueError("Configure the ComfyUI Python executable and local GGUF model path.")
         context = int(self.config.get("llm_context", 16384))
         max_tokens = int(job.get("llm_output", self.config.get("llm_output", 5000)))
-        # Character counts are not token counts, especially for English prompts.
-        # The worker checks the actual GGUF tokenizer after loading the model.
-        if len(instruction) > context * 6:
-            raise ValueError("Planning input is unusually large. Split the story into a smaller planning section.")
+        cap = int(self.config.get("llm_context_max", max(context, 32768)))
         self.client.request("/free", {"unload_models": True, "free_memory": True})
         request = {"model": model, "prompt": instruction, "context": context,
+                   "context_max": min(cap, job.get("context_limit", cap)),
                    "gpu_layers": self.config.get("llm_gpu_layers", -1), "max_tokens": max_tokens}
+        if job.get("progress_id"):
+            request["progress"] = str(self.directory({**job, "id": job["progress_id"]}) / "planning_progress.json")
+            request["section"] = job.get("section", "")
         if job.get("json_schema"):
             request["json_schema"] = job["json_schema"]
         atomic_write_json(str(directory / "request.json"), request)
@@ -267,7 +275,7 @@ class LiveEngine:
                 raise ValueError("Local planning exceeded 20 minutes; the owned subprocess was stopped. See the job log.") from exc
         if process.returncode or not result.exists():
             raise ValueError("Local planning failed: " + (directory / "llm.log").read_text(encoding="utf-8", errors="replace")[-2000:])
-        return json.loads(result.read_text(encoding="utf-8"))
+        return read_reply(json.loads(result.read_text(encoding="utf-8")))
 
     def profile(self, job: dict, name: str, context: dict, extensions: tuple) -> Path:
         configured = self.config.get("profiles", {}).get(name)
@@ -493,6 +501,19 @@ class LiveEngine:
             request = {**self.config["video"], "i2v_prompt":shot["motion_prompt"],
                        "fps":fps, "width":1024, "height":576, "seed":shot.get("seed",42),
                        "output_prefix":f'creative_studio/{job["project_id"]}/{job["id"]}/result'}
+            if (shot.get("empty_end_guide") or shot.get("lock_projection")) and not previous and self.client.request("/object_info/LTXVAddGuide").get("LTXVAddGuide"):
+                if shot.get("lock_projection"):
+                    # Anchor the wall early, leaving the ending free to deform or flash.
+                    request["end_guide"] = min(.65,.30+.08*shot.get("motion_retry",0))
+                    request["guide_frame"] = max(1, frames//3)
+                else:
+                    request["end_guide"] = shot["empty_end_guide"]
+                if shot.get("push_in") and self.client.request("/object_info/ImageCrop").get("ImageCrop"):
+                    from PIL import Image
+                    with Image.open(keyframe["path"]) as im:
+                        w,h = im.size
+                    dx,dy = w//16,h//16
+                    request["push_crop"] = [w-2*dx,h-2*dy,dx,dy]
             lora_binding.resolve(self.client, request)
             graph = workflows.video(request, keyframe["path"], prepared_audio, frames, previous, skip, overlap)
             lora_binding.verify_graph(graph, request, video=True)
@@ -522,7 +543,8 @@ class LiveEngine:
             raise ValueError("Rendered clip duration does not match the shot plan.")
         if not any(stream.get("codec_type") == "audio" for stream in info["streams"]):
             raise ValueError("Rendered clip is missing the required audio stream.")
-        frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration)
+        frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration,
+                                             detailed=bool(shot.get("detail_review")))
         return {"path": str(target), "duration": duration, "review_frames": frames,
                 "checks": {"duration": "pass", "audio_stream": "pass", "identity": "human_review_required",
                            "boundary": "human_review_required"}, "context_frames": overlap, "graph_path": str(graph_path),

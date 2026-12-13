@@ -98,11 +98,21 @@ def video(request, still, audio, frames, previous="", skip=0, overlap=9):
         ("second_pass_", source, 0, "0.909375, 0.725, 0.421875, 0.0"),
     ]
     for i,(prefix, guide_image, seed, schedule) in enumerate(stages, 1):
-        guide = add(f"guide_{i}", "CFGGuider", model=adapted(add,request,model,prefix),
-                    positive=pos, negative=neg, cfg=1.0)
         guided = add(f"image_{i}", "LTXVImgToVideoInplace", vae=vae, image=guide_image, latent=latent,
                      strength=float(request.get(f"pass{i}_inplace_strength",1)),
                      bypass=request.get(f"pass{i}_inplace_bypass",False))
+        if i==1 and not previous and request.get("end_guide"):
+            # Soft keyframe conditioning in the coarse pass. The existing crop
+            # removes the extra guide latent before upscaling and decoding.
+            end = source
+            if request.get("push_crop"):
+                width,height,x,y = request["push_crop"]
+                end = add("closer_view","ImageCrop",image=source,width=width,height=height,x=x,y=y)
+            pos = add("end_guide","LTXVAddGuide",positive=pos,negative=neg,vae=vae,latent=guided,
+                      image=end,frame_idx=request.get("guide_frame",-1),strength=request["end_guide"])
+            neg, guided = ["end_guide",1], ["end_guide",2]
+        guide = add(f"guide_{i}", "CFGGuider", model=adapted(add,request,model,prefix),
+                    positive=pos, negative=neg, cfg=1.0)
         av = add(f"av_{i}", "LTXVConcatAVLatent", video_latent=guided, audio_latent=soundtrack)
         sampler = add(f"sampler_{i}", "KSamplerSelect",
                       sampler_name=request.get(f"pass{i}_sampler_name","euler_ancestral"))

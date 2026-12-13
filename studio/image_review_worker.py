@@ -24,9 +24,10 @@ def main():
         print('Inspecting reference images and candidate',flush=True)
         output = {'type':'json_object'}
         if request.get('survey_cast'):
+            categories = ['none','one','multiple','uncertain'] if request.get('solo') else ['present','absent','uncertain']
             output['schema'] = {'type':'object','additionalProperties':False,
                 'required':['people','evidence'],'properties':{
-                    'people':{'type':'string','enum':['present','absent','uncertain']},
+                    'people':{'type':'string','enum':categories},
                     'evidence':{'type':'string','minLength':1}}}
         elif request.get('describe'):
             output['schema'] = {'type':'object','additionalProperties':False,'required':['description'],

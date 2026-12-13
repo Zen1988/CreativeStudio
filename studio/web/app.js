@@ -80,19 +80,21 @@ function showScreening(p){
   const session=p.screening, panel=$('#screening');
   if(!session||!panel)return;
   const interrupted=['failed','uncertain'].includes(session.status);
-  const stage=session.status==='completed'?(p.director?.issue?'Director needs your input':'Cut finished'):
+  const stage=session.status==='completed'?(p.director?.issue?.replacement?'Replacement ready for review':p.director?.issue?'Director needs your input':'Cut finished'):
     session.progress?.stage||'Preparing the cut';
   const status=p.paused?'Paused':interrupted?'Interrupted':session.status==='completed'?'Your review':session.status==='queued'?'Queued':'In progress';
   const total=session.total||session.progress?.total_shots;
   const count=total?`${session.passed??session.progress?.completed_shots??0} / ${total} shots passed`:'';
   const banner=`<div class="row"><strong>${status}</strong>
-    <span>${esc(stage.replace(/shot_0*(\d+)/gi,'Shot $1').replace(/(\d)\/3/,'$1 of 3'))}</span>
+    <span>${esc(stage.replace(/shot_0*(\d+)/gi,'Shot $1').replace(/take (\d+)\/(\d+)/,'take $1 of $2'))}</span>
     <span class="pill">${count}</span>${session.saved?'<span class="muted">Checkpoint saved</span>':''}</div>
+    ${session.deferred?.length?'<p>'+esc(session.deferred.map(shotLabel).join(', '))+' · '+(session.status==='running'?'Set aside for repair. Independent scenes can continue.':'Still needs repair.')+'</p>':''}
+    ${!p.paused&&session.status==='running'&&['repair','uncertain'].includes(session.clips.at(-1)?.decision)?'<p>Director is handling the rejected take. No action needed.</p>':''}
     ${interrupted?`<p>${esc(session.error?.startsWith('Submission has no queue')?'ComfyUI lost this render. Studio will check for an existing result before retrying the same take.':session.error)}</p>
       ${button('resume_director','Resume saved take',session.id,'class="primary"')}` : ''}`;
   if(panel.lastBanner!==banner){$('#screeningStatus').innerHTML=banner;panel.lastBanner=banner;}
   const clips=session.clips.slice().reverse();
-  const key=JSON.stringify([clips,session.still,session.target,session.references]);
+  const key=JSON.stringify([clips,session.still,session.target,session.references,session.status]);
   if(panel.clipKey===key)return;
   panel.clipKey=key;
   const player=$('#screeningPlayer'), select=$('#screeningSelect');
@@ -108,7 +110,8 @@ function showScreening(p){
   }
   $('#screeningTools').hidden=false;
   if(select.parentElement)select.parentElement.hidden=false;
-  const label=r=>`${shotLabel(r.id)} · Take ${r.attempt} · ${verdict(r)}`;
+  const running=session.status==='running';
+  const label=r=>`${shotLabel(r.id)} · Take ${r.attempt} · ${running&&r.decision==='repair'?'Rejected by director':verdict(r)}`;
   const previous=clips.findIndex(r=>r.path===panel.path);
   select.innerHTML=clips.map((r,i)=>`<option value="${i}">${i?'':'Latest · '}${esc(label(r))}</option>`).join('');
   function choose(i){
@@ -129,7 +132,9 @@ function showScreening(p){
   select.onchange=()=>{panel.pinned=select.value!=='0';choose(Number(select.value));};
   $('#screeningLatest').onclick=()=>{panel.pinned=false;choose(0);};
   const playing=player.querySelector('video');
-  choose(previous>=0&&(panel.pinned||(playing&&!playing.paused&&!playing.ended))?previous:0);
+  const passed=clips.findIndex(r=>r.decision==='pass');
+  const preferred=running&&passed>=0&&['repair','uncertain'].includes(clips[0].decision)?passed:0;
+  choose(previous>=0&&(panel.pinned||(playing&&!playing.paused&&!playing.ended))?previous:preferred);
 }
 function modelPicker(family){
   return `<div class="row"><select data-model aria-label="Replacement model"><option value="">Keep current model</option></select>
@@ -138,6 +143,31 @@ function modelPicker(family){
 function referencePanel(refs){
   return '<b>Keyframe references</b>'+ (refs.length?refs.map(ref=>
     `<figure>${image(ref)}<figcaption>${esc(ref.name)} · ${esc((ref.role||'reference').replaceAll('_',' '))}</figcaption></figure>`).join(''):'<p>No reference record for this guide.</p>');
+}
+function musicSequence(rows){
+  const time=s=>{const cs=Math.round(s*100);return Math.floor(cs/6000)+':'+((cs%6000)/100).toFixed(2).padStart(5,'0');};
+  const groups=[];
+  for(const r of rows){
+    const g=r.scene_bible;
+    if(g.part===1)groups.push({g,start:r.start,lyrics:new Map(),sections:new Set(),actions:[]});
+    const group=groups[groups.length-1];
+    if(!group)return '';
+    group.end=r.start+r.duration;
+    group.actions.push(r.summary);
+    for(const name of r.song_sections||[])group.sections.add(name);
+    for(const [i,line] of (r.lyric_ids||[]).entries())group.lyrics.set(line,(r.lyric_text||'').split(' / ')[i]||'');
+  }
+  const last=groups[groups.length-1];
+  return `<div class="sequenceSummary"><h3>Music sequence ready</h3>
+    <p>${groups.length} scenes · ${rows.length} clips · ${time(last.end)} total. Longer scenes continue across clips.</p>
+    <p>Final scene · <b>${esc(last.g.name)}</b> · ${time(last.start)}–${time(last.end)}</p>
+    <p>${esc(last.g.direction.motion)}</p>
+    <details><summary>View scenes, lyrics and timing</summary>
+    <div class="sequenceList">${groups.map(({g,start,end,sections,lyrics,actions})=>`<article>
+      <div><b>${esc(g.number)} · ${esc(g.name)}</b><br><small>${time(start)}–${time(end)} · ${actions.length} clip${actions.length>1?'s':''}</small></div>
+      <div>${esc(g.direction.motion)}<br><small>${esc([...sections].join(' · '))}</small></div>
+      <div>${esc([...lyrics.values()].join(' / ')||'Instrumental')}</div></article>`).join('')}</div></details>
+    <p>Direct and render full film uses this sequence. Individual clip approval is optional in director mode.</p></div>`;
 }
 function directorPanel(p){
   const session=p.screening;
@@ -148,8 +178,9 @@ function directorPanel(p){
   const published=Object.values(p.assets).filter(a=>a.approved).length;
   let html=`<section class="director"><div class="row"><h2>Film director</h2><span class="pill">${published} published bibles</span>
     ${rows.length?`<span>${rows.length} shots</span>`:''}${seconds?`<span>${seconds.toFixed(1)} s</span>`:''}</div>
-    <p class="muted">Use the current story, bibles and planned shots. The director checks frames and clips, retries defects up to twice and assembles a cut for your review.</p>
+    <p class="muted">The director checks frames and clips, changes the approach on retries and returns to difficult shots after independent scenes. Only reviewed clips enter the cut.</p>
     <div id="directorProgress" role="status"></div>`;
+  if(!session&&rows.length&&rows.every(r=>r.directed_action)&&p.song_timing_current)html+=musicSequence(rows);
   if(p.opening?.length&&!session){
     html+='<div class="grid opening">'+p.opening.map(row=>`<article class="card">
       <h3>${esc(shotLabel(row.id))}</h3><p>${esc(row.summary)}</p>
@@ -172,13 +203,14 @@ function directorPanel(p){
     if(cut.direction)html+=`<details><summary>Film direction</summary>${Object.entries(cut.direction).map(([k,v])=>`<h4>${esc(k.replaceAll('_',' '))}</h4><p>${esc(v)}</p>`).join('')}</details>`;
     if(cut.issue&&cut.current){
       const issue=cut.issue;
-      html+=`<h3>${esc(issue.id||'Planning')} · ${esc(issue.family)} needs your input</h3>
+      html+=`<h3>${esc(shotLabel(issue.id||'Planning'))} · ${issue.replacement?'Replacement keyframe':esc(issue.family)+' needs your input'}</h3>
         <p>${esc(issue.reason)}</p>
+        ${issue.replacement?`<div class="grid"><article class="card">${image(issue.replacement)}</article><article class="card"><p>Resume to check this image before animation. Earlier passed shots and the soundtrack stay in place. New notes or a model change request a fresh render instead.</p>${referencePanel(issue.references||[])}</article></div>`:''}
         ${['image','video','planner'].includes(issue.family)?'<p>Would you like to change the model for the remaining work on this cut?</p>':''}
         ${issue.preview?.endsWith('.mp4')?(session?.clips.length?'':`<video controls src="${esc(mediaUrl(issue.preview))}"></video>`):image({path:issue.preview})}
         ${['image','video','planner'].includes(issue.family)?modelPicker(issue.family):''}
-        <label>Revised direction or correction<textarea id="takeNotes" rows="2"></textarea></label>
-        ${button('direct','Resume from checkpoint','','class="primary" data-resume="yes"')}`;
+        <label>Optional direction<textarea id="takeNotes" rows="2"></textarea></label>
+        ${button('direct',issue.replacement?'Check replacement and continue':'Resume from checkpoint','','class="primary" data-resume="yes"')}`;
     }
     if(cut.film){
       html+=`<h3>${cut.sign_off?'Approved film':'Final review'}</h3><video id="directorFilm" controls preload="metadata" src="${esc(mediaUrl(cut.film.path))}"></video>
@@ -209,7 +241,7 @@ function draw(p){
   let out=`<section><div class="row"><h2>${esc(p.title)}</h2><span class="pill">${esc(p.mode)}</span><span class="pill">revision ${p.revision}</span></div>`;
   out+=button('pause',p.paused?'Resume production':'Pause after active work','',`data-paused="${!p.paused}"`);
   out+='</section>'+directorPanel(p);
-  out+=`<details id="library" ${p.screening||p.director||p.opening?.length?'':'open'}><summary>Production library · ${Object.values(p.assets).filter(a=>a.approved).length} published bibles · ${p.shots.length} planned shots · Manual controls</summary><section>`;
+  out+=`<details id="library" ${p.screening||p.director||p.opening?.length||p.storyline?.[0]?.directed_action?'':'open'}><summary>Production library · ${Object.values(p.assets).filter(a=>a.approved).length} published bibles · ${p.shots.length} planned shots · Manual controls</summary><section>`;
   out+=button('autobuild','Run automatically until review');
   if(p.image_model)out+=`<p class="muted">当前图像模型：${esc(p.image_model)}</p>`;
   if(p.waiting)out+=`<p class="success">${esc(p.waiting)}</p>`;
@@ -476,7 +508,7 @@ function biblePreview(doc){
   return `<p>${esc(doc.style)}</p><div class="bible-grid">
     ${Object.values(doc.assets).map(a=>`<article><b>${esc(a.name)}</b> · ${esc(a.form==='shadow'?'shadow':a.kind)}
       <div>${pictures(a)||'Text only · draft'}</div><p>${esc(a.description)}</p></article>`).join('')}
-    ${Object.entries(doc.scenes).map(([number,s])=>`<article><b>Shot ${number} · ${esc(s.name)}</b><div>${pictures(s)}</div>
+    ${Object.entries(doc.scenes).map(([number,s])=>`<article><b>Scene ${number} · ${esc(s.name)}</b>${s.timing?`<p>${s.timing.start.toFixed(2)}–${s.timing.end.toFixed(2)} s · ${s.timing.clips} clip(s)</p>`:""}<div>${pictures(s)}</div>
       ${s.images.length?(s.use==='start'?'Animate this still':'Guide the composition'):'Direction only'}<p>${esc(s.fields.motion)}</p></article>`).join('')}
     ${doc.titles.map(t=>`<article><b>${esc(t.text)}</b><p>${t.start}–${t.end} s · ${esc(t.look)}</p></article>`).join('')}
     </div>`;

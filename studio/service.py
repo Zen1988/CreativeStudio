@@ -73,12 +73,15 @@ class Studio:
                 assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
                 if not all(assets.values()):
                     continue
-                _, refs = shot_conditioning.image_inputs(shot,assets,project["style"])
+                scene = bible.scene_for(project,i)
+                _, refs = shot_conditioning.image_inputs(shot,assets,project["style"],int(bool(scene.get("image"))))
+                if scene.get("image"):
+                    refs.append(scene["image"])
                 labels = director.reference_labels({"conditioning":{"references":refs}},assets)
                 guide = shot.get("keyframe") or shot.get("candidate_image") or {}
                 opening.append({"id":shot["id"],"references":labels,
                                 "summary":project["storyline"][i]["summary"] if i<len(project["storyline"]) else shot["motion_prompt"],
-                                "guide":guide.get("path") if director.matching_references(guide,shot,assets,project["style"]) else None})
+                                "guide":guide.get("path") if director.matching_references(guide,shot,assets,project["style"],scene) else None})
             project["opening"] = opening
         if latest and latest["status"] != "cancelled":
             try:
@@ -268,7 +271,7 @@ class Studio:
                     proposal[index] = edited
                     if index+1 < len(rows) and (proposal[index+1]["location_id"] != edited["location_id"] or proposal[index+1]["cast"] != edited["cast"]):
                         proposal[index+1]["relation"] = "new_scene"
-                    slots = [{key: row[key] for key in ("id", "start", "duration")} for row in rows]
+                    slots = [{"id":row["id"],**storyline.slot_metadata(row)} for row in rows]
                     checked = storyline.validate({"shots": proposal}, slots, p["assets"])
                     for i, row in enumerate(checked):
                         row["approved"] = rows[i].get("approved", False) if i != index and proposal[i] == {key: rows[i][key] for key in storyline.FIELDS} else False
@@ -806,8 +809,8 @@ class Studio:
                     result["source"] = "director_previous_take"
                 result["asset_snapshot"] = approved
                 return result
-            prompt, references = shot_conditioning.image_inputs(shot, approved, project['style'])
             scene = bible.scene_for(project,index)
+            prompt, references = shot_conditioning.image_inputs(shot, approved, project['style'],int(bool(scene.get("image"))))
             if scene.get("image"):
                 if len(references)>=contracts.CAPABILITIES["image_references"]:
                     raise ValueError("A scene guide needs one free image slot. Use at most three other pictured assets.")
@@ -862,8 +865,7 @@ class Studio:
             request = copy.deepcopy(shot)
             if job.get("director"):
                 request["seed"] = job["payload"]["options"]["seed"]
-            request['motion_prompt'] += '\n'+shot_conditioning.constraints(shot,approved)
-            request["motion_prompt"] += "\nCorrection from preceding review: " + shot["repair_notes"] if shot["repair_notes"] else ""
+            request["motion_prompt"] = shot_conditioning.video_prompt(shot, approved)
             result = self.engine.video(job, request, shot["keyframe"], media.verify(shot["audio"]), previous)
             result = self._managed(project["id"], result, "video")
             result["asset_snapshot"] = approved
@@ -902,7 +904,8 @@ class Studio:
                 if isinstance(result, dict) and result.get("stage") == "storyline":
                     if p["shots"] or p.get("storyline"):
                         p.setdefault("plan_history", []).append({"shots": copy.deepcopy(p["shots"]), "storyline": copy.deepcopy(p.get("storyline", [])), "job_id": job["id"]})
-                    p["storyline"], p["shots"] = result["storyline"], []
+                    p["storyline"] = result["storyline"]
+                    p["shots"] = self.initialize_shots(copy.deepcopy(result.get("arranged_shots",[])))
                     p["storyline_music_map"] = result.get("music_map_signature")
                     p["storyline_approved"], p["plan_approved"] = False, False
                     p["waiting"] = "Complete storyline ready. Review, edit, replace or approve individual story beats."
@@ -1019,6 +1022,8 @@ class Studio:
                 return "", "", f"Review and publish the approved bible for {asset['name']}."
         if project.get("storyline"):
             if not project.get("storyline_approved"):
+                if all(r.get("directed_action") for r in project["storyline"]):
+                    return "", "", "Music sequence ready. Use Direct and render full film to run the entire sequence, or review it in the production library."
                 return "", "", "Review the full storyline; approve, edit or replace individual story beats."
             if len(project["shots"]) < len(project["storyline"]):
                 return "detail_plan", "", ""

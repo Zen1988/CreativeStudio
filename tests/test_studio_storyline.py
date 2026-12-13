@@ -6,6 +6,7 @@ import tempfile
 import uuid
 import unittest
 from studio import storyline
+from studio.planning_context import PlanningOverflow
 from studio.service import Studio
 from studio.store import Store
 from tests.test_studio_production import FakeEngine, extracted, STORY
@@ -80,6 +81,24 @@ class StorylineTests(unittest.TestCase):
             self.studio.tick()
         latest = next(j for j in self.store.jobs(self.pid) if j["kind"] == "detail_plan")
         self.assertEqual(latest["status"], "completed", latest["error"])
+
+    def test_auto_split_storyline_and_details_keep_all_ids_and_continuity(self):
+        original = self.engine.text
+        small = []
+        def limited(job, prompt):
+            count = job["json_schema"]["properties"]["shots"]["maxItems"]
+            if count > 2:
+                raise PlanningOverflow({"required":18000,"context_max":16384})
+            small.append(job["id"])
+            return original(job,prompt)
+        self.engine.text = limited
+        p = self.generate()
+        self.action("approve_storyline")
+        self.finish_details()
+        shots = self.store.get(self.pid)["shots"]
+        self.assertEqual(len(shots),41)
+        self.assertEqual([s["id"] for s in shots], [r["id"] for r in p["storyline"]])
+        self.assertEqual(len(set(small)),42)
 
     def test_full_music_timeline_is_reviewed_then_expanded_in_resumable_batches(self):
         p = self.generate()

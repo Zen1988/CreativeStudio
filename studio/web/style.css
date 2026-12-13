@@ -41,3 +41,9 @@ header h1,#production>section:first-child h2{margin:0}
 #setupReport code{color:#abdae2;white-space:normal}
 @media(max-width:580px){#setupReport article{display:block}#setupReport b{display:block}}
 @media(max-width:800px){body{padding:12px}.screeningGrid{grid-template-columns:100%}#screeningTools{max-height:none}section,details{padding:12px}}
+
+.sequenceSummary{border-left:3px solid #58bcb7;padding-left:16px;margin:16px 0}
+.sequenceList{max-height:52vh;overflow:auto}
+.sequenceList article{display:grid;grid-template-columns:1fr 1.6fr 1.4fr;gap:16px;padding:12px 0;border-bottom:1px solid #304154;overflow-wrap:anywhere}
+.sequenceList small{color:#a8c8d7}
+@media(max-width:720px){.sequenceList article{grid-template-columns:1fr;gap:6px}}

@@ -30,6 +30,20 @@ class IndependenceTests(unittest.TestCase):
         for file in Path("studio").glob("*.py"):
             self.assertNotIn("/vrgdg/",file.read_text(encoding="utf8").lower())
 
+    def test_repair_endpoint_guides_only_the_coarse_pass(self):
+        v=dict(self.config["video"],i2v_prompt="empty setting",width=1024,height=576,fps=24,
+               seed=1,output_prefix="test",end_guide=.57,push_crop=[896,504,64,36])
+        g=workflows.video(v,"start.png","audio.wav",137)
+        self.assertEqual(g["end_guide"]["inputs"]["image"],["closer_view",0])
+        self.assertEqual(g["guide_1"]["inputs"]["positive"],["end_guide",0])
+        self.assertEqual(g["av_1"]["inputs"]["video_latent"],["end_guide",2])
+        self.assertEqual(g["guide_2"]["inputs"]["positive"],["crop",0])
+        self.assertNotIn("end_guide",workflows.video(v,"start.png","audio.wav",137,"previous.mp4"))
+        del v["push_crop"]
+        g=workflows.video(dict(v,guide_frame=45),"start.png","audio.wav",137)
+        self.assertEqual(g["end_guide"]["inputs"]["frame_idx"],45)
+        self.assertEqual(g["end_guide"]["inputs"]["image"],["still",0])
+
     def test_two_independent_passes_and_overlap(self):
         self.config["video"].update(use_custom_loras=True,lora_count=1,lora_1="a.safetensors",
                                     first_pass_strength_1=.4,second_pass_strength_1=.8)
@@ -155,6 +169,57 @@ class OpeningTests(unittest.TestCase):
         engine.director_review.side_effect=verdict
         result = director.inspect(engine,{},[],{"required_people":["Lin"]})
         self.assertEqual(result["decision"],"uncertain")
+
+    def test_animal_identity_and_anatomy_are_critical_but_not_human_wardrobe(self):
+        self.assets["lin"].update(design_spec={"species":"dog"})
+        self.shot.update(asset_ids=["lin"], image_prompt="Dog at the gate",motion_prompt="Ears rise, then a bark.")
+        self.assertEqual(shot_conditioning.required_people(self.shot,self.assets),[])
+        self.assertEqual(shot_conditioning.visible_characters(self.shot,self.assets),["lin"])
+        self.assertNotIn("closed lips",shot_conditioning.constraints(self.shot,self.assets))
+        project={"style":"","shots":[self.shot],"assets":{"lin":{"approved":self.assets["lin"]}}}
+        engine=Mock()
+        for field,decision in (("wardrobe","pass"),("identity","uncertain"),("anatomy","uncertain")):
+            def verdict(job,prompt,images):
+                checks=dict.fromkeys(job["checks"],"pass")
+                checks[field]="not_applicable"
+                return dict(checks=checks,evidence="Visible dog at gate",correction="none")
+            engine.director_review.side_effect=verdict
+            result=director.check_take(engine,{},self.shot,project,{"image":{}},"image",None)
+            self.assertEqual(result["decision"],decision)
+            self.assertEqual(result["correction"],"")
+        engine.survey_cast.assert_not_called()
+
+    def test_surface_recovery_restores_authored_picture_and_requires_review(self):
+        self.shot.update(asset_ids=["street"],image_prompt="正对灰泥的近景，中央明亮留空。",motion_prompt="背景由明转黑。")
+        self.shot["incoming"]["cast"]=self.shot["outgoing"]["cast"]=[]
+        street={"kind":"location","name":"street","description":"lane","images":[{"path":"wide"}]}
+        scene={"use":"start","image":{"path":"plaster","sha256":"test"}}
+        p={"bible":{"scenes":{"1":scene}},"assets":{"street":{"approved":street}}}
+        item={"image":{"path":"alley"},"image_pass":True,"motion_checks":{"framing":"fail"}}
+        director.prepare_recovery(item,self.shot,p,0)
+        self.assertEqual(item["image"],scene["image"])
+        self.assertNotIn("image_pass",item)
+        prompt,refs=shot_conditioning.image_inputs(self.shot,{"street":street},"",1)
+        self.assertEqual(refs,[])
+        self.assertNotIn("establishing view",prompt)
+        self.assertIn("surface",prompt)
+
+    def test_projection_and_prop_transfer_have_distinct_rules(self):
+        self.shot.update(image_prompt="第一人称，墙面占满，角影",motion_prompt="定机。角影拉长。")
+        self.assets["lin"].update(form="shadow")
+        rules=shot_conditioning.constraints(self.shot,self.assets)
+        self.assertIn("Tripod locked",rules)
+        self.assertNotIn("closed lips",rules)
+        self.assertNotIn("observer",rules)
+        self.shot.update(image_prompt="从摊主手里接热饮",motion_prompt="接过杯子后离开。")
+        self.assertIn("recipient",shot_conditioning.direction_rules(self.shot,self.assets))
+        engine=Mock()
+        def verdict(job,prompt,images):
+            checks=dict.fromkeys(job["checks"],"pass")
+            checks["action"]="not_applicable"
+            return dict(checks=checks,evidence="Cup hidden")
+        engine.director_review.side_effect=verdict
+        self.assertEqual(director.inspect(engine,{},[],{"shot_rules":"transfer"},True)["decision"],"uncertain")
 
     def test_black_ending_and_intentional_fade(self):
         with tempfile.TemporaryDirectory() as tmp:

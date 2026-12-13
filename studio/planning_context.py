@@ -2,6 +2,21 @@
 import copy
 
 
+class PlanningOverflow(ValueError):
+    """A preflight decision, never a partial model answer."""
+
+    def __init__(self, result):
+        self.limit = result["context_max"]
+        super().__init__(f"Planning requires {result['required']:,} tokens including the reply. "
+                         f"The available context is {self.limit:,} tokens.")
+
+
+def read_reply(result):
+    if result.get("needs_split"):
+        raise PlanningOverflow(result)
+    return result
+
+
 def sample(values, limit):
     if not isinstance(values, list):
         return []

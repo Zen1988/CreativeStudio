@@ -30,6 +30,10 @@ Copy-Item -LiteralPath studio/config.example.json -Destination studio/config.loc
 
 Create the local configuration once. Keep it private. Install your preferred compatible llama-cpp-python build in the worker environment. If you already have a working ComfyUI Python environment with that package, set `llm_python` to its full executable path. An empty value uses Studio's Python. Set `llm_model`, `image_quality.model` and `image_quality.mmproj` to full local paths. JSON paths can use forward slashes.
 
+The local text planner counts the formatted prompt with the GGUF vocabulary before loading the weights. It reserves the requested reply plus 512 tokens and grows from `llm_context` (default 16384) up to `llm_context_max` (default 32768 or the configured starting size if larger). It respects the model's declared training length and skips growth if that length is unknown. To conserve memory, set both values to the same size.
+
+When a whole-film treatment cannot fit, the director plans consecutive shot ranges separately and combines their direction in order. Storyline and detailed shot batches also shrink automatically. Each completed part is saved in the current job. A single indivisible input that still exceeds capacity may require a larger context or a shorter brief.
+
 Start ComfyUI, then double-click **Start Creative Studio.cmd** or run the following commands.
 
 ```powershell
@@ -72,10 +76,24 @@ For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3v
 1. Choose silent, dialogue or music mode. Import a bible or enter a story. Supply the audio in Studio for music mode. Check the timing map when lyrics are included.
 2. Review each character and location. In a Character section with three inline pictures, add `Views: portrait, front, back` in the same order. Other supported views are `profile`, `three quarter` and `closeup`. Use one label per picture. Without this field Studio treats the first picture as the identity photo. A rear tracking shot uses the labelled back view first. Keep a projected shadow in its own section.
 3. Check the opening storyboard and selected references. An empty Cast field specifies an empty scene. For a tracking shot, name the character and specify “from behind”. A first-person observer is off camera.
-4. Choose **Direct and render full film**. The director reviews a keyframe before animation, then samples the start, middle and end of each clip. A failed check can trigger two retries. If the problem persists, review the evidence and change the direction or choose a compatible model.
+4. Choose **Direct and render full film**. The director reviews a keyframe before animation, then samples the start, middle and end of each clip. It changes staging or motion on retries. After three unsuccessful takes, it saves the problem, continues independent scenes, then makes up to two more attempts per stage. Dependent cuts and continuations wait for their source. If a shot still fails, the director asks for help before assembly. Equipment and model errors can stop work earlier.
 5. Use **Watch a take** to compare saved clips. Take 3 of 3 means the last attempt is being used. A review verdict is recorded separately. Review the assembled movie and sign off or request a retake.
 
 Checkpoints and media live under the selected library. Keep the whole directory and its path stable. On restart, the director reconciles the saved ComfyUI prompt before retrying a missing render. **Resume saved take** is available after interruption. Resume older workflows with their original installation. A new standalone cut should use a separate library with the relevant source assets. Avoid sharing one mutable library between two servers.
+
+## Scene timing and automatic repairs
+
+Use the [18-second silent mirror example](examples/mirror-ending-18s.rtf) to test three six-second shots without audio. Add your own inline pictures in Word or prepare the designs in Studio. The included file contains direction only.
+
+For automatic music timing, number scenes consecutively from 1. In each scene, include `Location`, `Cast` (empty for no visible characters), `Image prompt` and `Motion`. Leave times out. After song-map approval Studio places the scenes in order using lyric matches, numbered chorus groups, titles and detected beats. Use headings like `Chorus 1` or `第一轮 · 轮廓` for a chorus sequence. The last scene extends to the end of the song. An omitted scene number keeps the older sparse mode, where Shot points to an individual generated clip.
+
+The director shows scene timing and lyrics under **View scenes, lyrics and timing**. Choose **Direct and render full film** to use the prepared shots together. If you change an existing project, use **Plan complete storyline · new revision** to retain the old plan and rebuild the sequence. Automatic matching uses text and timing cues and can miss a metaphor. Review the arrangement before a long render.
+
+To lock timing, give each scene a `Duration` in seconds or contiguous `Start` and `End` fields in seconds or mm:ss. Cover the entire film or music track from zero. A 38-second scene becomes five connected clips at 24 fps. The next scene still starts at 38 seconds. The director uses the scene picture for the first clip and passes video context to the following clips. Lyrics and vocal sections are attached to each overlapping clip.
+
+Studio reserves a picture slot for each primary reference and the scene guide, then uses free slots for alternate views of the same cast. For a solo human shot, the director also checks the starting image for additional people before animating. If a video fails a cast or appearance check, the director can rebuild its starting image. A motion-only failure reuses the guide. Retries are limited and unresolved shots stay available for review. A saved replacement still requires review before animation.
+
+When a scene has its own picture of a wall detail, that framing takes priority over a wide location view. A locked wall projection uses an early visual guide when ComfyUI supports it. Studio samples five frames for these projections and object handoffs, including the quarter points where a transfer or camera move can go wrong. Animal characters need identity and anatomy checks, and their motion must pass review. A human wardrobe verdict is optional for an animal. Sampled frames can still miss brief errors, so watch the assembled cut before approval.
 
 ## Test and develop
 

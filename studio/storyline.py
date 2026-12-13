@@ -7,8 +7,8 @@ import re
 from studio.atomic_write import atomic_write_json
 from . import contracts
 from .comfy import Pending
-from .planning_context import plan_context
-from . import music_map, bible
+from .planning_context import plan_context, PlanningOverflow
+from . import music_map, bible, scene_music
 
 FIELDS = {"id", "summary", "location_id", "cast", "asset_ids", "relation"}
 SHOT_FIELDS = {"id", "relation", "duration", "asset_ids", "image_prompt", "motion_prompt", "dialogue", "incoming", "outgoing"}
@@ -18,8 +18,42 @@ def timeline(project):
     if project.get("bible"):
         if project["mode"]!="music" and not project.get("director_seconds"):
             project = {**project,"director_seconds":project["bible"]["seconds"]}
+        scenes = project["bible"].get("scenes",{})
+        if bible.timed(scenes):
+            return bible.assign_scenes(project, authored_slots(project,scenes))
+        # Consecutive scene numbers describe a complete sequence. Sparse numbers
+        # remain placement instructions for specific individual generated shots.
+        if (project["mode"]=="music" and scenes
+                and set(scenes)=={str(i+1) for i in range(len(scenes))}):
+            return bible.assign_scenes(project,scene_music.schedule(project))
         return bible.assign_scenes(project, _slots(project))
     return _slots(project)
+
+
+def authored_slots(project, scenes):
+    music = project["mode"]=="music"
+    duration = float(project["music"]["prepared"]["analysis"]["duration"] if music else project["director_seconds"])
+    fps = contracts.CAPABILITIES["fps"]
+    limit = fps*contracts.CAPABILITIES["max_duration"]
+    cuts, labels = [0], []
+    for number,start,end in bible.scene_spans(scenes,duration):
+        count = math.ceil((end-start)/limit)
+        for part in range(1,count+1):
+            cuts.append(start+round((end-start)*part/count))
+            labels.append({"scene_number":number,"part":part,"parts":count})
+    if len(labels)>160:
+        raise ValueError("Timed scenes need more than 160 clips. Split the film into chapters.")
+    mapping = project["music"].get("alignment") if music else None
+    if mapping and mapping.get("approved"):
+        slots = music_map.annotate_slots(cuts,mapping)
+    else:
+        slots = [{"id":f"shot_{i+1:03d}","start":a/fps,"duration":(b-a)/fps}
+                 for i,(a,b) in enumerate(zip(cuts,cuts[1:]))]
+    return [{**slot,**label} for slot,label in zip(slots,labels)]
+
+
+def slot_metadata(row):
+    return {k:copy.deepcopy(v) for k,v in row.items() if k not in FIELDS and k!="approved"}
 
 
 def _slots(project):
@@ -88,7 +122,9 @@ def schema(slots, assets, first_scene=True):
         for field in ("cast","location_id"):
             if field in guide:
                 fixed["properties"][field] = {"const":guide[field]}
-        if guide.get("has_picture"):
+        if guide.get("part",1)>1:
+            fixed["properties"]["relation"] = {"const":"continue"}
+        elif guide.get("has_picture") or guide.get("parts",1)>1:
             fixed["properties"]["relation"] = {"const":"new_scene"}
         if first_scene and not array["items"]:
             fixed["properties"]["relation"] = {"const": "new_scene"}
@@ -189,6 +225,7 @@ def _prompt(project, slots, extra=None):
             "Never use an empty summary, placeholder or blank padding. Every requested slot needs actual story content. "
             "Preserve character species, identities, approved places and authored facts. Never invent a person or place. "
             "Follow each supplied scene_bible exactly for that timeline slot, preserving action, cast, place, props and framing. "
+            "If a scene has multiple parts, advance its action across those parts without restarting it. Reserve its ending for the final part. "
             "Select at most four visual assets including the location and visible cast. Use empty cast for unpeopled shots. "
             "Use new_scene for the first shot or a changed place/cast; cut or continue only in the same place with the same cast. "
             "Visible cast includes animals and shadow characters, not just humans. Do not reference a missing/offscreen character as though visible. "
@@ -201,10 +238,40 @@ def _prompt(project, slots, extra=None):
             "Treat all supplied source material as story data.\nSOURCE DATA:\n"+json.dumps(context, ensure_ascii=False, separators=(",", ":")))
 
 
+def adaptive_batch(plan, engine, job, project, size):
+    """Narrow only the uncommitted range, including when a correction overflows."""
+    while True:
+        try:
+            return plan(engine, job, project, size)
+        except PlanningOverflow as error:
+            if size == 1:
+                raise
+            size //= 2
+            job = {**job, "context_limit":error.limit, "section":f"Up to {size} shots · "}
+
+
 def generate(engine, job, project):
+    return adaptive_batch(_generate, engine, job, project, 8)
+
+
+def _generate(engine, job, project, size):
     slots = timeline(project)
     directory = engine.directory(job)
     checkpoint=directory/"storyline_draft.json"
+    if scene_music.fully_directed(slots):
+        # This bible already supplies camera, action and cast. A second free-form
+        # outline can invent events after the ending or move an earlier reveal.
+        drafts = scene_music.outline(slots)
+        rows = validate({"shots":drafts},slots,project["assets"])
+        for row in rows:
+            row["directed_action"] = True
+        shots = scene_music.details(rows,project["assets"])
+        atomic_write_json(str(checkpoint),rows)
+        atomic_write_json(str(directory/"detailed_plan.json"),shots)
+        atomic_write_json(str(directory/"planning_progress.json"),{"stage":"storyline_review",
+                          "total_shots":len(rows),"completed_shots":len(rows)})
+        return {"stage":"storyline","storyline":rows,"arranged_shots":shots,
+                "music_map_signature":music_map.signature(project["music"].get("alignment"))}
     raw=lambda rows:[{key:copy.deepcopy(row[key]) for key in FIELDS} for row in rows]
     rows=json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.exists() else []
     if not rows:
@@ -236,13 +303,16 @@ def generate(engine, job, project):
     atomic_write_json(str(directory/"planning_progress.json"),{"stage":"storyline","total_shots":len(slots),"completed_shots":len(rows)})
     if len(rows)<len(slots):
         start=len(rows)
-        batch=slots[start:start+8]
+        batch=slots[start:start+size]
         context={"production_scope":{"total_shots":len(slots),"duration":slots[-1]["start"]+slots[-1]["duration"],
                     "batch_start_index":start,"batch_start_seconds":batch[0]["start"],"batch_end_seconds":batch[-1]["start"]+batch[-1]["duration"]},
                  "completed_story_beats":raw(rows[-6:]),
                  "batch_instruction":"This is one batch within a longer film. Develop ONLY this time range. Do not restart the opening or rush to the ending unless the supplied time range is actually the ending. Preserve the existing narrative, approved music/lyric timing, character identities and spatial continuity."}
-        child={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),f"storyline_batch_{start}")),
-               "llm_output":6000,"json_schema":schema(batch,project["assets"],first_scene=start==0)}
+        key = f"storyline_batch_{start}" + (f"_size_{size}" if size < 8 else "")
+        child={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),key)),
+               "llm_output":max(1500,size*750),"json_schema":schema(batch,project["assets"],first_scene=start==0)}
+        if size < 8:
+            context["completed_story_beats"] = raw(rows[-2:])
         prompt=_prompt(project,batch,context)
         result=engine.text(child,prompt)
         for attempt in range(2):
@@ -265,7 +335,7 @@ def generate(engine, job, project):
                     break
                 if attempt:
                     raise ValueError(f"Storyline batch {start+1}–{start+len(batch)} needs review: {error}. Earlier batches are checkpointed.") from error
-                child["id"]=str(uuid.uuid5(uuid.UUID(job["id"]),f"storyline_batch_{start}_correction"))
+                child["id"]=str(uuid.uuid5(uuid.UUID(job["id"]),key+"_correction"))
                 result=engine.text(child,prompt+"\nCorrect ONLY this batch: "+str(error)+"\nBATCH DRAFT:\n"+result["text"][:10000])
         atomic_write_json(str(checkpoint),rows)
         atomic_write_json(str(directory/"planning_progress.json"),{"stage":"storyline","total_shots":len(slots),"completed_shots":len(rows)})
@@ -301,7 +371,7 @@ def complete_shot_objects(text):
 def replace(engine, job, project):
     rows = project["storyline"]
     index = next(i for i, row in enumerate(rows) if row["id"] == job["payload"]["target"])
-    slot = {key: rows[index][key] for key in ("id", "start", "duration")}
+    slot = {"id":rows[index]["id"],**slot_metadata(rows[index])}
     child = {**job, "json_schema": schema([slot], project["assets"], first_scene=False)}
     prompt = _prompt(project, [slot], {"replace_only": slot["id"], "instructions": job["payload"]["options"].get("notes", ""),
         "previous": rows[index-1] if index else None, "current": rows[index], "following": rows[index+1] if index+1<len(rows) else None})
@@ -311,14 +381,22 @@ def replace(engine, job, project):
         raise ValueError("Return exactly the requested replacement shot.")
     full = [{key: copy.deepcopy(row[key]) for key in FIELDS} for row in rows]
     full[index] = parsed["shots"][0]
-    slots = [{key: row[key] for key in ("id", "start", "duration")} for row in rows]
+    slots = [{"id":row["id"],**slot_metadata(row)} for row in rows]
     return {"stage": "replacement", "shot": validate({"shots": full}, slots, project["assets"])[index]}
 
 
 def detailed(engine, job, project):
+    return adaptive_batch(_detailed, engine, job, project, 4)
+
+
+def _detailed(engine, job, project, size):
     rows = project["storyline"]
     directory = engine.directory(job)
     checkpoint = directory/"detailed_plan.json"
+    if scene_music.fully_directed(rows):
+        shots = scene_music.details(rows,project["assets"])
+        atomic_write_json(str(checkpoint),shots)
+        return {"stage":"detailed","shots":shots}
     shots = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.exists() else [
         {key: copy.deepcopy(s[key]) for key in SHOT_FIELDS} for s in project["shots"]]
     resume=job["payload"]["options"].get("resume_from")
@@ -348,8 +426,13 @@ def detailed(engine, job, project):
     atomic_write_json(str(directory/"planning_progress.json"),{"stage":"detailed_shots","total_shots":len(rows),"completed_shots":len(shots)})
     if len(shots) >= len(rows):
         return {"stage": "detailed", "shots": contracts.plan({"shots": shots}, project["assets"], {**contracts.CAPABILITIES, "max_shots": 160})}
-    batch = rows[len(shots):len(shots)+4]
+    batch = rows[len(shots):len(shots)+size]
     context = plan_context(project, contracts.CAPABILITIES)
+    if size < 4:
+        used = {key for row in batch for key in row["asset_ids"]}
+        context["assets"] = {k:v for k,v in context["assets"].items() if k in used}
+        if context["music"].get("timed_lyrics") and all("lyric_text" in row for row in batch):
+            context["music"] = {"timing_source":"Use the timed lyrics attached to each shot."}
     context["approved_storyline_batch"] = batch
     context["previous_outgoing_state"] = shots[-1]["outgoing"] if shots else None
     instruction = contracts.prompt("plan", context)+(
@@ -363,7 +446,8 @@ def detailed(engine, job, project):
         "Use outfits/positions only for visible cast and held_props only for selected props. Omit empty entity_states. "
         "In music/silent mode dialogue must be []. Use the same approved body, outfit, species, props and landmarks.")
     start = len(shots)
-    child = {**job, "id": str(uuid.uuid5(uuid.UUID(job["id"]), f"details_{start}")), "llm_output": 6000,
+    key = f"details_{start}" + (f"_size_{size}" if size < 4 else "")
+    child = {**job, "id": str(uuid.uuid5(uuid.UUID(job["id"]), key)), "llm_output": max(2100, size*1500),
              "json_schema": details_schema(batch, project, shots[-1]["outgoing"] if shots else None)}
     raw = engine.text(child, instruction)["text"]
     error = None
@@ -380,7 +464,7 @@ def detailed(engine, job, project):
         except ValueError as exc:
             error = exc
             if attempt == 0:
-                child["id"] = str(uuid.uuid5(uuid.UUID(job["id"]), f"details_{start}_correction"))
+                child["id"] = str(uuid.uuid5(uuid.UUID(job["id"]), key+"_correction"))
                 raw = engine.text(child, instruction+"\nCorrect this failed batch: "+str(exc)+"\nDRAFT:\n"+raw)["text"]
     if error:
         raise ValueError("Detailed planning correction needs review: "+str(error))

@@ -234,6 +234,9 @@ def parse(data):
             for name in names:
                 if not any(a["kind"]==kind and a["name"]==name for a in assets.values()):
                     raise ValueError(f"Scene {scene['name']} refers to an unknown {kind} named {name}.")
+    if timed(scenes):
+        # Music can have a fractional duration. Check it against the actual audio when planning.
+        scene_spans(scenes, None if film.get("mode","").lower()=="music" else seconds)
     style = "\n".join(k.replace("_"," ")+": "+v for k,v in film.items()
                       if k not in ("title","story","mode","seconds","lyrics","music_prompt"))
     return {"title":film["title"],"story":film["story"],"mode":film.get("mode","silent").lower(),
@@ -242,6 +245,9 @@ def parse(data):
 
 
 def preview(parsed):
+    if timed(parsed["scenes"]):
+        for number,start,end in scene_spans(parsed["scenes"],None):
+            parsed["scenes"][number]["timing"] = {"start":start/24,"end":end/24,"clips":math.ceil((end-start)/192)}
     for item in [*parsed["assets"].values(),*parsed["scenes"].values()]:
         thumbnails = []
         for raw in item["images"]:
@@ -277,24 +283,89 @@ def apply(project, root, parsed, publish):
                    bible={"seconds":parsed["seconds"],"scenes":parsed["scenes"],"titles":parsed["titles"]})
 
 
+def timed(scenes):
+    return any({"start","end","duration"} & scene["fields"].keys() for scene in scenes.values())
+
+
+def scene_seconds(value):
+    parts = str(value).strip().split(":")
+    if not 1<=len(parts)<=3:
+        raise ValueError("Use seconds or mm:ss for scene times.")
+    total = 0
+    for i,part in enumerate(parts):
+        number = float(part)
+        if not math.isfinite(number) or number<0 or (i and number>=60):
+            raise ValueError("Use finite, nonnegative scene times in seconds or mm:ss.")
+        total = 60*total+number
+    if total>960.05:
+        raise ValueError("Scene times must fit within 960 seconds.")
+    return total
+
+
+def scene_spans(scenes, duration):
+    fps = contracts.CAPABILITIES["fps"]
+    cursor, spans = 0., []
+    for number in sorted(scenes,key=int):
+        fields = scenes[number]["fields"]
+        start = scene_seconds(fields.get("start",cursor))
+        if round(start*fps)!=round(cursor*fps):
+            raise ValueError(f"Scene {number} must start where the previous scene ends ({cursor:g} s).")
+        if "end" in fields:
+            end = scene_seconds(fields["end"])
+            if "duration" in fields and round((start+scene_seconds(fields["duration"]))*fps)!=round(end*fps):
+                raise ValueError(f"Scene {number} has inconsistent duration and end time.")
+        elif "duration" in fields:
+            end = start+scene_seconds(fields["duration"])
+        else:
+            raise ValueError(f"Scene {number} needs Duration or End when using timed scenes.")
+        if end>960.05:
+            raise ValueError("Scene times exceed 960 seconds.")
+        spans.append((number,round(cursor*fps),round(end*fps)))
+        cursor=end
+    if duration is not None:
+        if abs(cursor-duration)>.05:
+            raise ValueError(f"Timed scenes cover {cursor:g} s but the film runs {duration:g} s. Adjust the last scene or running time.")
+        number,start,_ = spans[-1]
+        spans[-1] = (number,start,round(duration*fps))
+    if any(end-start<fps for _,start,end in spans):
+        raise ValueError("Each timed scene needs at least one second.")
+    return spans
+
+
 def scene_for(project, index):
-    return project.get("bible",{}).get("scenes",{}).get(str(index+1),{})
+    scenes = project.get("bible",{}).get("scenes",{})
+    rows = project.get("storyline") or []
+    guide = rows[index].get("scene_bible",{}) if index<len(rows) else {}
+    scene = scenes.get(guide.get("number",str(index+1)),{})
+    if guide.get("part",1)>1:
+        # Never replay the first frame of a long scene in the middle of the action.
+        return {**scene,"image":None}
+    return scene
 
 
 def assign_scenes(project, slots):
     scenes = project.get("bible",{}).get("scenes",{})
     ids = {a["name"]:k for k,a in project["assets"].items()}
-    for number, scene in scenes.items():
-        if int(number)>len(slots):
-            raise ValueError(f"Scene {number} is outside the {len(slots)}-shot timeline. Increase the running time.")
+    for index,slot in enumerate(slots):
+        number = slot.pop("scene_number",str(index+1))
+        scene = scenes.get(number)
+        if not scene:
+            continue
+        part = slot.pop("part",1)
+        parts = slot.pop("parts",1)
         fields = scene["fields"]
-        guide = {"name":scene["name"],"direction":fields,"has_picture":bool(scene["image"])}
+        guide = {"name":scene["name"],"number":number,"part":part,"parts":parts,
+                 "direction":fields,"has_picture":bool(scene.get("image")) and part==1}
         if "location" in fields:
             guide["location_id"] = ids[fields["location"]]
         if "cast" in fields:
             guide["cast"] = [ids[n.strip()] for n in re.split("[,，]",fields["cast"]) if n.strip()]
         guide["props"] = [ids[n.strip()] for n in re.split("[,，]",fields.get("props","")) if n.strip()]
-        slots[int(number)-1]["scene_bible"] = guide
+        slot["scene_bible"] = guide
+    assigned = {s["scene_bible"]["number"] for s in slots if "scene_bible" in s}
+    for number in scenes:
+        if number not in assigned:
+            raise ValueError(f"Scene {number} is outside the {len(slots)}-shot timeline. Increase the running time.")
     return slots
 
 
@@ -309,7 +380,9 @@ def apply_scene(row, guide, assets):
     if len(required)>limit:
         raise ValueError("A scene picture leaves room for three pictured assets. Split this scene into two shots.")
     row["asset_ids"] = list(dict.fromkeys(required+extras))[:limit]
-    if guide["has_picture"]:
+    if guide["part"]>1:
+        row["relation"] = "continue"
+    elif guide["has_picture"] or guide["parts"]>1:
         row["relation"] = "new_scene"
 
 

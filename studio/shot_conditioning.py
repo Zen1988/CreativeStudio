@@ -8,40 +8,159 @@ def empty_cast(shot):
             and not shot.get("outgoing", {}).get("cast"))
 
 
+def camera_only(shot):
+    if not empty_cast(shot):
+        return False
+    return bool(re.search(r"first.person|\bPOV\b|第一人[称稱]", shot["image_prompt"]+" "+shot["motion_prompt"], re.I))
+
+
+def forward_move(text):
+    return bool(re.search(r"向[内內前]走|走[进進入]|往[里裡前]走|前[进進推]|推[进進]|(?:walk|move|dolly|push)\w* (?:forward|in|into)|steps? forward",text,re.I))
+
+
+def empty_motion(shot):
+    """Describe optical motion positively. LTX can animate subjects in a negated caption."""
+    text = shot["motion_prompt"]
+    if camera_only(shot):
+        text = re.sub(r"第一人[称稱]", "摄影机视角", text)
+        text = re.sub(r"(?:向[内內前]|往[里裡前])走[一二两兩三几幾\d]*步?|走[进進入]", "摄影机平稳向前推进一小段", text)
+        text = re.sub(r"呼吸(?:带来|帶來)?", "镜头带有",text)
+        text = re.sub(r"视线|視線", "镜头焦点",text)
+        text = re.sub(r"向左[转轉]", "镜头向左摇",text)
+        text = re.sub(r"向右[转轉]", "镜头向右摇",text)
+        text = re.sub(r"first.person(?: view)?|\bPOV\b", "camera perspective", text, flags=re.I)
+        text = re.sub(r"(?:walk\w*|mov\w*) (?:forward|into)|(?:take\w* )?(?:two |a few )?steps? forward",
+                      "a slow forward camera dolly with natural parallax ", text, flags=re.I)
+        text = re.sub(r"breathing|footsteps?", "gentle camera sway ",text,flags=re.I)
+        text = re.sub(r"gaze", "camera focus ",text,flags=re.I)
+    text = re.sub(r"无人|無人|没有人|沒有人", "空旷寂静",text)
+    text = re.sub(r"no (?:people|persons?|humans?|figures?)\b", "empty",text,flags=re.I)
+    level = shot.get("motion_retry",0)
+    strategies = [
+        "One uninterrupted view of the empty setting. Keep the open space clear throughout.",
+        "Environmental detail study. The original surfaces fill the entire view from start to finish. The space stays completely deserted.",
+        "A single precise camera setup on the vacant location. Stable geometry, unobstructed sight lines and restrained continuous motion.",
+        "Preserve the opening composition as an empty architectural plate. Very gradual movement with a gentle stop.",
+        "Minimal continuous changes in light and texture across the original empty setting. Smooth, steady exposure."
+    ]
+    caption = strategies[min(level,len(strategies)-1)]
+    if camera_only(shot):
+        caption += " A slow forward camera dolly creates natural parallax and eases to a stop." if forward_move(shot["motion_prompt"]) else " The camera controls the viewpoint."
+    return caption+"\n"+text
+
+
+def video_prompt(shot, assets):
+    if shot.get("director_motion") and empty_cast(shot) and not any(a.get("form")=="shadow" for a in assets.values()):
+        prompt = empty_motion(shot)
+    else:
+        prompt = shot["motion_prompt"] + "\n" + constraints(shot,assets)
+    if shot.get("repair_notes"):
+        prompt += "\nCorrection from preceding review: " + shot["repair_notes"]
+    return prompt
+
+
 def rear_view(shot):
     return bool(re.search(r'from behind|rear view|back (?:to|towards?) (?:the )?camera|背影|背面|从背后|從背後',
                           shot['image_prompt'], re.I))
 
 
-def required_people(shot, assets):
+def visible_characters(shot, assets):
     cast = set(shot["incoming"]["cast"]) | set(shot["outgoing"]["cast"])
     pov = re.search(r'first.person|\bPOV\b|第一人稱|第一人称', shot['image_prompt']+' '+shot['motion_prompt'],re.I)
     return [key for key,a in assets.items() if key in cast and a['kind']=='character'
             and a.get('form')!='shadow' and (not pov or a['name'].casefold() in shot['image_prompt'].casefold())]
 
 
+def nonhuman(asset):
+    species = str((asset.get("design_spec") or {}).get("species") or "").strip().lower()
+    if species in {"human","person","人","人类","人類"}:
+        return False
+    return bool(re.search(r'\b(dog|canine|cat|feline|wolf|animal|horse|bird|robot|monster|creature)\b|狗|犬|猫|貓|狼|兽|獸|馬|马|鸟|鳥',
+                          species or asset.get("description",""),re.I))
+
+
+def required_people(shot, assets):
+    return [k for k in visible_characters(shot,assets) if not nonhuman(assets[k])]
+
+
+def surface_insert(shot):
+    text = shot.get("image_prompt","")
+    return bool(re.search(r"wall|plaster|stucco|墙|牆|灰泥|壁",text,re.I) and
+                re.search(r"close.up|detail|fill[s ]+.*frame|insert shot|近景|特写|特寫|占满|佔滿",text,re.I))
+
+
+def projected(shot,assets):
+    return any(a.get("form")=="shadow" for a in assets.values()) and bool(
+        re.search(r"wall|牆|墙|壁",shot["image_prompt"]+" "+shot["motion_prompt"],re.I))
+
+
+def locked_projection(shot,assets):
+    return projected(shot,assets) and bool(re.search(
+        r"定机|定機|锁机|鎖機|镜头不动|locked.off|fixed camera|static camera",shot["motion_prompt"],re.I))
+
+
+def handoff(shot):
+    text = shot["image_prompt"]+" "+shot["motion_prompt"]
+    return bool(re.search(r"hand(?:s|ing)? (?:over|a|the)|hand.?off|receiv(?:e|es|ing)|递给|遞給|接过|接過|手里接|手裡接|接热饮|接熱飲",text,re.I))
+
+
+def direction_rules(shot,assets):
+    rules = []
+    if surface_insert(shot):
+        rules.append("Frame the requested surface detail. The scene picture defines composition. The wider location supplies materials and light only. Keep off-frame landmarks outside the view.")
+    if locked_projection(shot,assets):
+        rules.append("Tripod locked for the entire shot. Plaster cracks and wall edges stay registered at fixed screen coordinates. Only the projected contour performs its scripted deformation. Preserve distinctive profile landmarks and the specified final light cue.")
+    if handoff(shot):
+        rules.append("Complete the handoff before the departure. Track one object through contact and release. It stays with the recipient. Preserve each visible face, accessories and wardrobe before and after occlusion. Only the scripted subjects leave.")
+    return " ".join(rules)
+
+
 def check_framing(shot, assets):
     text = shot["image_prompt"]+" "+shot["motion_prompt"]
     if (re.search(r'first.person|\bPOV\b|第一人稱|第一人称',text,re.I)
             and re.search(r'follow(?:s|ing)? (?:a |the )?(?:man|woman|person)|跟随一|跟隨一',text,re.I)
-            and not required_people(shot,assets)):
+            and not visible_characters(shot,assets)):
         raise ValueError("The camera is first-person but also follows an unnamed figure. Name the visible character in the image prompt or remove the figure.")
+
+
+def solo(shot, assets):
+    text = shot['image_prompt']+' '+shot['motion_prompt']
+    if re.search(r'\b(crowd|extras|passers.by|pedestrians|bystanders|onlookers|mirror|reflection of|audience|disappears?|leaves the frame|enters the frame|hand only|insert shot)\b|人群|路人|群众|鏡|镜|消失|走出画面|手部特写|微距|侧脸局部|第一人称|第一人稱',text,re.I):
+        return False
+    visible = required_people(shot,assets)
+    if len(visible)!=1 or shot["incoming"]["cast"]!=shot["outgoing"]["cast"]:
+        return False
+    return len(visible_characters(shot,assets))==1
 
 
 def constraints(shot, assets):
     text = shot['image_prompt']+' '+shot['motion_prompt']
     positive = re.sub(r'\b(?:no|not|without|avoid)\s+(?:a\s+)?(?:smil\w*|grin\w*|laugh\w*)', '', text, flags=re.I)
-    smile = bool(re.search(r'\b(?:smil\w*|grin\w*|laugh\w*)\b|微笑|邪笑|獰笑|狞笑', positive, re.I))
-    rules = []
+    smile = bool(re.search(r'\b(?:smil\w*|grin\w*|laugh\w*)\b|微笑|邪笑|獰笑|狞笑|笑意', positive, re.I))
+    special = direction_rules(shot,assets)
+    rules = [special] if special else []
+    if re.search(r'镜前空无一人|仅在玻璃内|镜外没有身体|reflection only|only (?:the |his |her )?reflection',text,re.I):
+        rules.append("Only the reflection is visible within the glass. Keep the space outside the mirror empty, including the foreground. Preserve the exact mirror framing.")
+    elif re.search(r'真人静止|only the reflection smiles',text,re.I):
+        rules.append("Keep the real person motionless. Only the reflected face changes expression.")
+    people = required_people(shot,assets)
+    if solo(shot, assets):
+        rules.append("Only one person in the entire frame. The foreground and distant background remain otherwise deserted throughout.")
     if empty_cast(shot):
         rules.append("Unpopulated shot. Keep the setting empty throughout. No people or animals enter the frame.")
+    elif not people and projected(shot,assets):
+        pass  # A shadow has no human expression or wardrobe.
+    elif not people and visible_characters(shot,assets):
+        rules.append("Keep the referenced species, markings, proportions and attached accessories. Follow the scripted animal movement in order.")
     elif rear_view(shot):
         rules.append("REAR VIEW: follow behind the subject. Match the approved back view, hair, build, wardrobe and footwear. Keep the face out of view.")
+    elif shot.get("relation")=="continue" and not smile:
+        rules.append("Keep the expression from the previous ending unless this action changes it. Preserve differences between a person and a reflection.")
     elif not smile:
         rules.append('EXPRESSION FOR THIS SHOT: neutral or serious, relaxed closed lips, level mouth corners, natural unposed face. No smile, grin, laughter or exposed teeth. A smile described elsewhere in the story belongs only to that later shot; never inherit expressions from reference images.')
     else:
         rules.append('EXPRESSION FOR THIS SHOT: apply the scripted expression only to the subject explicitly named in this shot. A smiling reflection does not make the real person smile.')
-    if re.search(r'first.person|\bPOV\b|第一人稱|第一人称', text, re.I):
+    if not projected(shot,assets) and re.search(r'first.person|\bPOV\b|第一人稱|第一人称', text, re.I):
         rules.append('CAMERA: first-person viewpoint through the observer\'s eyes. The observer is behind the camera, not a person walking toward it. No visible observer face or full body.')
     shadow = [a for a in assets.values() if a.get('form') == 'shadow']
     if shadow and re.search(r'wall|牆|墙|壁', text, re.I):
@@ -49,12 +168,15 @@ def constraints(shot, assets):
     return '\n'.join(rules)
 
 
-def image_inputs(shot, assets, style):
+def image_inputs(shot, assets, style, reserve=0):
     text = shot['image_prompt']+' '+shot['motion_prompt']
     pov = bool(re.search(r'first.person|\bPOV\b|第一人稱|第一人称', text, re.I))
     visible = set(shot['incoming']['cast']) | set(shot['outgoing']['cast'])
-    references, labels = [], []
+    references, labels, secondary = [], [], []
     for key, asset in assets.items():
+        if reserve and asset["kind"]=="location" and surface_insert(shot):
+            # Do not condition a close-up on a competing wide establishing image.
+            continue
         projected = asset.get('form') == 'shadow' and bool(re.search(r'shadow|silhouette|影',text,re.I))
         observer = pov and asset['name'].casefold() not in shot['image_prompt'].casefold()
         if not asset.get('images') or (asset['kind']=='character' and not projected and (key not in visible or observer)):
@@ -68,6 +190,8 @@ def image_inputs(shot, assets, style):
                 roles = ('identity_photo','face_closeup','full_body_front','full_body_three_quarter') if close else ('identity_photo','full_body_front','full_body_three_quarter','face_closeup')
                 if rear_view(shot):
                     roles = ('full_body_back', *roles)
+                elif re.search(r'\bprofile\b|侧面|側面',shot["image_prompt"],re.I):
+                    roles = ('full_body_profile', *roles)
             elif asset['kind']=='location':
                 roles = ('establishing_wide','reverse_view')
             else:
@@ -75,19 +199,48 @@ def image_inputs(shot, assets, style):
             item = next((image for role in roles for image in asset['images'] if image.get('role')==role),asset['images'][0])
             label = f"{asset['name']}: {asset['description']}; {asset.get('design_notes','')}"
             if asset['kind']=='character':
-                if item.get('role')=='identity_photo':
+                if re.search(r'\bmirror\b|镜|鏡',text,re.I):
+                    extra = ('identity_photo','face_closeup','full_body_back','full_body_front')
+                elif rear_view(shot):
+                    extra = ('full_body_profile','full_body_three_quarter')
+                elif item.get("role") in ("face_closeup","identity_photo"):
+                    extra = ('full_body_front','full_body_three_quarter','full_body_profile')
+                else:
+                    extra = ('identity_photo','face_closeup','full_body_three_quarter','full_body_front')
+                if not shot.get("simplify_cast"):
+                    secondary.append((asset,extra,len(references)+1))
+                if item.get('role')=='identity_photo' and not nonhuman(asset):
                     label += " Original identity photograph. Match visible facial structure, proportions, hairline and distinctive features. Use the specified wardrobe and setting for this scene."
-                label += ' ONE individual only. Preserve this person\'s own face, hair and clothing from this reference. Do not transfer their clothing or features to another person.'
+                if nonhuman(asset):
+                    label += " Preserve this subject's distinct markings, body proportions and accessories."
+                else:
+                    label += ' ONE individual only. Preserve this person\'s own face, hair and clothing from this reference. Do not transfer their clothing or features to another person.'
         references.append(item)
         labels.append(f'Reference {len(references)}: {label}')
+    # Reserve the scene guide and every primary asset before filling spare slots.
+    from .contracts import CAPABILITIES
+    for asset, roles, primary in secondary:
+        if len(references) >= CAPABILITIES["image_references"]-reserve:
+            break
+        other = next((r for role in roles for r in asset['images'] if r.get('role')==role
+                      and all((r.get("sha256") or r["path"]) != (x.get("sha256") or x["path"]) for x in references)), None)
+        if other:
+            references.append(other)
+            labels.append(f"Reference {len(references)}: alternate {other['role'].replace('_',' ')} of the SAME {asset['name']} as reference {primary}. Use for appearance only. Show that subject once, in the requested pose.")
     # Clarification answers may describe events at a different point in the story.
     # They inform planning, but must not be pasted into every character appearance.
     prompt = f"{shot['image_prompt']}\n{constraints(shot,assets)}\nShared style: {style}\n"+'\n'.join(labels)
     prompt += '\nIncoming scene state: '+json.dumps(shot['incoming'],ensure_ascii=False)
     people = [assets[key]['name'] for key in required_people(shot, assets)]
     if people:
-        prompt += '\nNAMED CAST: '+', '.join(people)+'. Show exactly ONE of each named individual. Each has a separate, anatomically coherent face and body. No duplicates, twins, merged faces, overlapping heads or borrowed facial features. Background extras, only if the shot requires them, remain distant and do not resemble the named cast.'
-    if empty_cast(shot):
+        prompt += '\nNAMED CAST: '+', '.join(people)+'. Show exactly ONE of each named individual.'
+        if solo(shot,assets):
+            prompt += ' One solitary subject. Keep the entire background empty.'
+        else:
+            prompt += ' Preserve each person’s own anatomy, face and clothing.'
+    if empty_cast(shot) and surface_insert(shot):
+        prompt += '\nUnoccupied surface insert. Retain the requested crop without widening the view.'
+    elif empty_cast(shot):
         prompt += '\nEmpty establishing view. Use only the architecture, setting and light from the references. Keep the entire frame unoccupied.'
     else:
         prompt += '\nPreserve identity and spatial landmarks. Reference sheets depict ONE individual, not multiple subjects. Render only this shot\'s requested camera view, never a reference-sheet layout. Scene appearance and expression override reference poses and expressions.'
