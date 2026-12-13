@@ -70,6 +70,14 @@ class VisibilityTests(unittest.TestCase):
         for missing in (None,{},{"a":observed("uncertain")},{"a":{"first":"clear"}}):
             self.assertEqual(fv.verify(policy,missing,True)[0],"uncertain")
 
+    def test_survey_distinguishes_rim_light_without_disclosing_target(self):
+        policy = self.policy()
+        question, schema = fv.survey(policy,True)
+        self.assertEqual((question,schema),fv.survey({"a":{"mode":"visible"}},True))
+        self.assertIn("rim light only",question)
+        for level, decision in (("obscured","pass"),("features","fail"),("clear","fail")):
+            self.assertEqual(fv.verify(policy,{"a":observed(level)},True)[0],decision)
+
     def test_blind_report_can_veto_otherwise_passing_take(self):
         engine = Mock()
         policy = self.policy()

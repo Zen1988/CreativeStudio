@@ -130,8 +130,10 @@ def survey(policy, solo):
     prompt = ("Inspect only these candidate images, including both edges, dim areas, reflections and partial profiles. "
               "For each subject report the FIRST image and the MOST exposed facial detail anywhere in the sequence. "
               "absent = face completely outside the image or entirely turned away. obscured = head visible but "
-              "no readable facial detail. mouth_only = isolated lips or teeth. features = even one discernible "
-              "eye, nose, cheek or partly lit profile. clear = recognizable fully readable face. If unsure use uncertain. "
+              "no readable facial detail. A solid black silhouette with rim light only on the outer outline "
+              "(including a side contour of the chin or nose) is obscured. Inspect INSIDE the contour. "
+              "mouth_only = isolated lips or teeth. features = even one eye, nose, cheek or partly lit facial "
+              "surface discernible inside the outline. clear = recognizable fully readable face. If unsure use uncertain. "
               "Cite frame number, location and specific visible detail. Never infer hidden features. Subjects: "+str(subjects))
     level = {"type":"string","enum":["absent","obscured","mouth_only","features","clear","uncertain"]}
     item = {"type":"object","additionalProperties":False,"required":["evidence","first","most_visible"],
