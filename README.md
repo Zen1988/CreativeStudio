@@ -97,7 +97,9 @@ When a scene has its own picture of a wall detail, that framing takes priority o
 
 The director checks visible proportions in perspective, tracks joints and limb scale through movement, and compares visible faces with the original published portraits when available. Supply a portrait and a full-body view for each character. The reviewer can use both even when the image generator has filled its reference slots. For each video, the local vision model first describes the candidate frames without seeing the script. It then checks the action and ending against the planned shot. Missing evidence blocks approval. These are sampled visual judgments and can miss brief errors, so watch the assembled cut before sign-off.
 
-If a single character's proportions fail and a full-body reference is available, the director can rebuild the pose using that reference in place of the scene picture. It retains the location and prop references and checks the character's build separately. This applies to fresh keyframes. Continuations still use the preceding clip.
+Every named human gets a separate build check from the first keyframe through video review, including group shots. In Word, put height and proportions in **Body** or use individual **Age**, **Height**, **Stature** and **Build** fields. Explicit short stature and other distinctive proportions take priority. The director judges visible proportions in perspective and compares relative heights when people stand at similar depth. A single frame cannot verify exact height in centimetres.
+
+When a build check fails and a full-body reference is available, the director can rebuild the pose using that reference in place of the scene picture. It retains the location and prop references. Continuations still use the preceding clip.
 
 ## Test and develop
 

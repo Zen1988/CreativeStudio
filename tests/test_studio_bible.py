@@ -28,7 +28,7 @@ def package():
     with ZipFile(stream,"w") as archive:
         parts, links = [], []
         for value in ["[Film]","Title: 饕餮","Seconds: 12","Story: Lin arrives.","Mood: Rain",
-                      "Shooting direction: Wide","[Character: Lin]",1,"[Location: Gate]",2,
+                      "Shooting direction: Wide","[Character: Lin]","Age: 38","Height: 125 cm","Build: short adult",1,"[Location: Gate]",2,
                       "[Scene: Arrival]","Shot: 1","Location: Gate","Cast: Lin","Motion: Turn left",3,
                       "[Scene: Gate]","Shot: 2","Location: Gate","Cast: Lin","Use: reference",4]:
             if isinstance(value,int):
@@ -96,6 +96,9 @@ class BibleTests(unittest.TestCase):
             engine.guides,engine.starts = [],[]
             studio = Studio(Store(root),engine)
             doc = bible.parse(package())
+            body=doc["assets"]["asset_001"]["design_spec"]["body"]
+            self.assertIn("125 cm",body)
+            self.assertIn("short adult",body)
             self.assertEqual(doc["title"],"饕餮")
             self.assertIn("Wide",doc["style"])
             project = studio.create({**doc,"publish_references":True},doc)

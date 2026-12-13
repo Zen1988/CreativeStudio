@@ -40,11 +40,15 @@ def instructions(spec, temporal):
             "cite head width relative to shoulder span and the visible knee-to-ankle and shoulder-to-hip "
             "segments. Reject a compressed torso or shortened legs that change the apparent build. "
             "Assess local ratios on inserts. Cite visible landmarks, never infer hidden limbs.")
-        if spec.get("body_restage"):
-            rules["build_match"] = (
-                "Compare the character's build to the full-body view. Cite head-to-shoulder scale, trunk "
-                "length and visible leg segments in the clearest frame. Account for pose and camera angle. "
-                "Do not rely on the hands or face alone. Reject a shortened frame that changes apparent age.")
+        for i,name in enumerate(spec["required_people"],1):
+            key = "build_match" if i==1 else f"build_match_{i}"
+            rules[key] = (
+                f"Assess {name} individually against the published build profile and original views. "
+                "Cite visible head/shoulder scale, trunk and leg lengths in the clearest view. "
+                "Respect stated age, short stature, dwarfism and individual proportions only as specified. "
+                "Do not infer a condition. Reject adult heads on child-sized bodies or a conflicting build. "
+                "Compare heights only at matching depth and stance. Never infer height in cm from a crop. "
+                "For an intentional insert assess visible anatomy only.")
         if spec.get("face_references"):
             rules["face_match"] = (
                 "Compare each visible face to its named original portrait, never just the starting guide. "
@@ -62,6 +66,11 @@ def instructions(spec, temporal):
             "Starting a gesture is insufficient. Fail a contradictory ending. Mark an unverified event uncertain. "
             "For a hold verify that it lasts. Do not require a subsequent edit or shot.")
     return rules
+
+
+def build_problem(checks):
+    return any(value!="pass" for key,value in checks.items()
+               if key=="proportions" or key=="build_match" or key.startswith("build_match_"))
 
 
 def ground_cues(text):

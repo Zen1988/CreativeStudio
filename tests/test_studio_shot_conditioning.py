@@ -1,5 +1,5 @@
 import unittest
-from studio.shot_conditioning import constraints, image_inputs, restage_body
+from studio.shot_conditioning import constraints, image_inputs, restage_body, build_profiles, video_prompt
 from tests.test_studio_production import shot_plan
 
 
@@ -67,3 +67,18 @@ class ConditioningTests(unittest.TestCase):
         self.assertIn("staggered legs",prompt)
         self.shot["relation"]="continue"
         self.assertFalse(restage_body(self.shot,self.assets))
+
+    def test_first_take_uses_published_height_and_build_in_both_prompts(self):
+        actor=self.assets["lin"]
+        actor.update(description="成年侦探，约 164 厘米。 Visible reference details (written direction takes priority): guessed tall.",
+                     design_spec={"body":"slight build"})
+        for caption in (image_inputs(self.shot,self.assets,"")[0],video_prompt(self.shot,self.assets)):
+            self.assertIn("slight build",caption)
+            self.assertIn("164 厘米",caption)
+        self.assertNotIn("guessed",str(build_profiles(self.shot,self.assets)))
+        actor.update(description="Adult with dwarfism.",design_spec={},design_notes="height: 125 cm\nbuild: short limbs")
+        prompt=video_prompt(self.shot,self.assets)
+        self.assertIn("125 cm",prompt)
+        self.assertIn("short limbs",prompt)
+        self.assertIn("dwarfism",prompt)
+        self.assertNotIn("164",prompt)

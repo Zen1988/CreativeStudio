@@ -135,6 +135,16 @@ class VisualReviewTests(unittest.TestCase):
         self.spec["body_restage"]=True
         self.assertEqual(self.review({"build_match":"fail"})["decision"],"repair")
 
+    def test_build_is_mandatory_from_first_frame_for_each_person(self):
+        self.spec["required_people"]=["Lin","Kai"]
+        for temporal in (True,False):
+            for key in ("build_match","build_match_2"):
+                for verdict in ("uncertain","fail","not_applicable"):
+                    outcome=self.review({key:verdict},temporal=temporal)
+                    self.assertNotEqual(outcome["decision"],"pass")
+                    self.assertTrue(director.guide_failure(outcome))
+                self.assertTrue(director.guide_failure(self.review(missing=key,temporal=temporal)))
+
     def test_retake_fenced_by_digest_and_continuity(self):
         state = {"shots":[{"id":k,"relation":"new_scene"} for k in ("A","B","C")],
                  "takes":{"A":{"video_pass":True},"B":{"video_pass":True,"video":{"sha256":"old"},

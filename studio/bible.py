@@ -207,6 +207,11 @@ def parse(data):
         if any(a["name"].casefold()==name.casefold() for a in assets.values()):
             raise ValueError("Use a unique name for each asset, including "+name)
         spec = {k:v for k,v in fields.items() if k in ("face","hair","body","outfit","species","rendering","layout","lighting","landmarks","materials","access","exact_text")}
+        if kind=="character":
+            # Keep optional Word fields editable in the existing Body field.
+            details = [k+": "+fields[k] for k in ("age","height","stature","build","proportions") if fields.get(k)]
+            if details:
+                spec["body"] = "\n".join(details+[spec.get("body","")]).strip()
         views = []
         if kind=="character" and fields.get("views"):
             names = [v.strip().lower() for v in re.split("[,，]",fields["views"])]

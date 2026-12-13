@@ -83,6 +83,40 @@ def required_people(shot, assets):
     return [k for k in visible_characters(shot,assets) if not nonhuman(assets[k])]
 
 
+def build_profiles(shot, assets):
+    """Use published facts, excluding the director's generated scene observations."""
+    profiles = {}
+    for key in required_people(shot,assets):
+        asset = assets[key]
+        body = (asset.get("design_spec") or {}).get("body","").strip()
+        if not body:
+            # Older imports kept separate Word fields only in design_notes.
+            body = " ".join(line.strip() for line in asset.get("design_notes","").splitlines()
+                           if re.match(r"\s*(age|height|stature|build|proportions|body)\s*[:：]",line,re.I))
+        description = asset.get("description","").split(" Visible reference details (written direction takes priority):")[0]
+        profiles[key] = {"name":asset["name"],"body":body[:600],"description":description[:500]}
+    return profiles
+
+
+def build_direction(shot, assets):
+    profiles = build_profiles(shot,assets)
+    if not profiles:
+        return ""
+    # Keep story events and reference expressions out of the motion caption.
+    facts = []
+    for profile in profiles.values():
+        traits = [s for s in re.split(r"[。；;\n]|(?<!\d)\.(?!\d)",profile["description"])
+                  if re.search(r"\d\s*(?:cm|m\b|ft|years?|岁|歲|厘米|公分|米)|\badult\b|stature|dwarfism|"
+                               r"\b(?:tall|short|lean|stocky|slender|child|teenager|elderly)\b|"
+                               r"成年|成人|儿童|兒童|少年|矮|侏儒|高大|清瘦|健壮|纤细|微驼",s,re.I)]
+        details = " ".join([profile["body"]," ".join(traits)[:180]]).strip()
+        facts.append(profile["name"]+" — "+(details or "published appearance"))
+    return ("Match each character's published age, stature, head-to-shoulder scale, torso and limb proportions. "
+            "Preserve individual builds and relative heights at equal depth throughout movement. "
+            "Adults retain mature skeletal proportions at their specified height. Follow each character's own age and anatomy. "
+            "Allow perspective and bent joints without shortening bones. "+" | ".join(facts))
+
+
 def surface_insert(shot):
     text = shot.get("image_prompt","")
     return bool(re.search(r"wall|plaster|stucco|墙|牆|灰泥|壁",text,re.I) and
@@ -144,6 +178,8 @@ def constraints(shot, assets):
     elif re.search(r'真人静止|only the reflection smiles',text,re.I):
         rules.append("Keep the real person motionless. Only the reflected face changes expression.")
     people = required_people(shot,assets)
+    if people:
+        rules.append(build_direction(shot,assets))
     if solo(shot, assets):
         rules.append("Only one person in the entire frame. The foreground and distant background remain otherwise deserted throughout.")
     if empty_cast(shot):
@@ -173,9 +209,7 @@ def restage_body(shot, assets):
     if not shot.get("body_restage") or shot.get("relation")=="continue":
         return False
     people = required_people(shot,assets)
-    if len(people)!=1:
-        return False
-    return any((i.get("role") or "").startswith("full_body_") for i in assets[people[0]]["images"])
+    return any((i.get("role") or "").startswith("full_body_") for k in people for i in assets[k]["images"])
 
 
 def image_inputs(shot, assets, style, reserve=0):
@@ -257,7 +291,7 @@ def image_inputs(shot, assets, style, reserve=0):
             prompt += ('\nUse the full-body view for skeletal scale, shoulder width, torso length and long bone lengths. '
                        'Match the character’s age and build. Use the portrait for facial features only. '
                        'Preserve the scripted pose in perspective with distinct, readable joint positions.')
-            if re.search(r"蹲|crouch|squat",shot["image_prompt"],re.I):
+            if len(people)==1 and re.search(r"蹲|crouch|squat",shot["image_prompt"],re.I):
                 prompt += (' Show the crouch with staggered legs, one knee forward, hips lifted clear of the heels, '
                            'and the chest lifted clear of the thighs. Keep the head aligned above the shoulders.')
         if solo(shot,assets):
