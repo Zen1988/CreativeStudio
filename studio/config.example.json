@@ -1,0 +1,50 @@
+{
+  "comfy_url": "http://127.0.0.1:8188",
+  "llm_python": "",
+  "llm_model": "",
+  "llm_context": 16384,
+  "llm_output": 5000,
+  "llm_gpu_layers": -1,
+  "voxcpm_python": "",
+  "voxcpm_model": "",
+  "ffmpeg": "ffmpeg",
+  "ffprobe": "ffprobe",
+  "image": {
+    "unet_name": "flux-2-klein-4b-fp8.safetensors",
+    "clip_name": "qwen_3_4b.safetensors",
+    "vae_name": "flux2-vae.safetensors"
+  },
+  "video": {
+    "ltx_version": "2.5",
+    "model_mode": "diffusion_model",
+    "diffusion_model_name": "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "vae_name": "ltx-2.5-video-vae-bf16.safetensors",
+    "audio_vae_name": "ltx-2.5-audio-vae-bf16.safetensors",
+    "clip_name1": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+    "upscale_model_name": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+  },
+  "lora_training": {
+    "verified": false,
+    "python": "",
+    "toolkit": "",
+    "revision": "",
+    "comfy_lora_dir": "",
+    "default_family": "flux2_klein_4b",
+    "model_paths": {}
+  },
+  "profiles": {
+    "speech_reference": "",
+    "music": "",
+    "vision_review": ""
+  },
+  "image_quality": {
+    "enabled": true,
+    "model": "",
+    "mmproj": ""
+  },
+  "music_analysis": {
+    "python": "",
+    "demucs_model": "",
+    "whisper_model": ""
+  }
+}

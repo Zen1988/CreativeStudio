@@ -1,0 +1,1071 @@
+"""Production state machine: user approvals, frozen jobs and bounded retries."""
+
+import copy
+import json
+import secrets
+import uuid
+import threading
+import urllib.error
+from pathlib import Path
+from typing import Any
+
+from studio.atomic_write import atomic_write_json, atomic_write_text
+
+from . import contracts, media
+from .comfy import Pending, Uncertain
+from .store import Conflict, Store
+from .planning_context import music_summary, plan_context
+from . import storyline, director, bible
+from . import music_map
+from . import shot_conditioning
+from . import image_quality
+from . import release_control
+from . import lora_training
+
+
+class Studio:
+    def __init__(self, store: Store, engine) -> None:
+        self.store, self.engine = store, engine
+        self._bulk_lock = threading.Lock()
+
+    def project_root(self, project_id: str) -> Path:
+        # Validate ID against the database before forming any filesystem path.
+        self.store.get(project_id)
+        path = self.store.root / "projects" / project_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def status(self, project_id: str) -> dict:
+        positions = self.store.queue_positions()
+        jobs = []
+        root = self.project_root(project_id)
+        for job in self.store.summaries(project_id):
+            brief = {key: job[key] for key in ("id", "kind", "status", "error", "created")}
+            brief.update(payload={"target": job["target"] or ""}, queue_position=positions.get(job["id"]))
+            progress = root/"jobs"/job["id"]/"planning_progress.json"
+            if progress.exists():
+                try:
+                    brief["progress"] = json.loads(progress.read_text(encoding="utf-8"))
+                except (ValueError, OSError):
+                    pass
+            audio_progress = root/"jobs"/job["id"]/"analysis_progress.json"
+            if audio_progress.exists():
+                try:
+                    brief["progress"] = json.loads(audio_progress.read_text(encoding="utf-8"))
+                except (ValueError,OSError):
+                    pass
+            training_progress=root/'jobs'/job['id']/'training_progress.json'
+            if training_progress.exists():
+                try: brief['progress']=json.loads(training_progress.read_text(encoding='utf-8'))
+                except (ValueError,OSError): pass
+            if job['kind']=='train_lora':
+                log=root/'jobs'/job['id']/'training.log'
+                if log.exists():
+                    with log.open('rb') as source:
+                        source.seek(max(0,log.stat().st_size-4000))
+                        brief['log_tail']=source.read().decode('utf-8',errors='replace')
+            jobs.append(brief)
+        project = self.store.get(project_id)
+        latest = next((j for j in jobs if j["kind"]=="direct"), None)
+        if not latest and project.get("plan_approved"):
+            opening = []
+            for i,shot in enumerate(project["shots"][:2]):
+                assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
+                if not all(assets.values()):
+                    continue
+                _, refs = shot_conditioning.image_inputs(shot,assets,project["style"])
+                labels = director.reference_labels({"conditioning":{"references":refs}},assets)
+                guide = shot.get("keyframe") or shot.get("candidate_image") or {}
+                opening.append({"id":shot["id"],"references":labels,
+                                "summary":project["storyline"][i]["summary"] if i<len(project["storyline"]) else shot["motion_prompt"],
+                                "guide":guide.get("path") if director.matching_references(guide,shot,assets,project["style"]) else None})
+            project["opening"] = opening
+        if latest and latest["status"] != "cancelled":
+            try:
+                project["screening"] = director.screening(root/"jobs"/latest["id"], latest)
+            except (OSError, ValueError, KeyError):
+                project["screening"] = {**latest, "clips":[], "saved":False,
+                                        "error":"Could not read the director checkpoint."}
+        if project.get("director"):
+            project["director"]["current"] = project["director"]["basis"] == director.basis(project)
+        mapping = project["music"].get("alignment") or {}
+        project['release_audit']=release_control.audit(project)
+        project['trainer_status']=lora_training.backend_status(getattr(self.engine,'config',{}).get('lora_training',{}))
+        project['image_model']=getattr(self.engine,'config',{}).get('image',{}).get('unet_name','')
+        for shot in project['shots']:
+            try:
+                release_control.require_keyframe(shot)
+                shot['keyframe_review_current']=True
+            except ValueError:
+                shot['keyframe_review_current']=False
+        project["song_timing_current"] = project["mode"] != "music" or not project["music"].get("lyrics_applicable") or bool(mapping.get("approved") and project.get("storyline_music_map") == music_map.signature(mapping))
+        return {"project": project, "jobs": jobs,
+                "capabilities": contracts.CAPABILITIES}
+
+    def create(self, data: dict, imported=None) -> dict:
+        music = copy.deepcopy(data.get("music"))
+        if data.get("mode") == "music":
+            if not isinstance(music, dict) or music.get("source") not in {"external", "generate"}:
+                raise ValueError("Music intake: choose external music or generation first.")
+            if music.get("lyrics_applicable") and not str(music.get("lyrics", "")).strip():
+                raise ValueError("Provide lyrics, or mark lyrics not applicable.")
+            if music["source"] == "external" and not music.get("input_path"):
+                raise ValueError("Choose the external music file before visual planning.")
+            if music["source"] == "generate" and not str(music.get("generation_prompt", "")).strip():
+                raise ValueError("Describe the music to generate.")
+            music["prepared"] = None
+        def initialize(project):
+            root = self.store.root / "projects" / project["id"]
+            if project["mode"] == "music" and music["source"] == "external":
+                music["input"] = media.import_file(root, music["input_path"], "audio")
+            if imported:
+                bible.apply(project, root, imported, data.get("publish_references") is True)
+        return self.store.create(data.get("title", ""), data.get("story", ""), data.get("mode", "dialogue"), music, initialize)
+
+    def command(self, project_id: str, data: dict) -> dict:
+        project = self.store.get(project_id)
+        # A new independently named asset does not overwrite any existing asset.
+        # Validate and insert it against the current document, even if GPU results
+        # advanced the revision while its form was open.
+        if data.get("revision") != project["revision"] and data.get("action") != "add_asset":
+            raise Conflict("Project changed. Refresh before applying this action.")
+        action = data.get("action")
+        if action == "resume_director":
+            job = self.store.job(data["target"])
+            if job["project_id"] != project_id or job["kind"] != "direct" or job["payload"]["basis"] != director.basis(project):
+                raise Conflict("This cut no longer matches the production. Start a new cut.")
+            return {"job":self.store.resume_director(project_id, job["id"], project["revision"])}
+        if action not in {"pause","cancel_job","direct"} and any(
+                j["kind"]=="direct" and j["status"] in {"queued","running","uncertain"}
+                for j in self.store.jobs(project_id)):
+            raise Conflict("A director cut is in progress. Pause it and remove the waiting job before editing the production.")
+        if action == "direct":
+            return {"job": director.queue(self, project, data)}
+        if action == "sign_off":
+            return {"project": director.sign_off(self, project, data)}
+        if action=='stop_lora_training':
+            job=self.store.job(data.get('target',''))
+            if job['project_id']!=project_id or job['kind']!='train_lora' or job['status']!='running':
+                raise ValueError('Choose this project\'s running LoRA training job to stop.')
+            atomic_write_json(str(self.project_root(project_id)/'jobs'/job['id']/'cancel_training.json'),{'requested_by':'user'})
+            return {'project':project}
+        if action in {'train_lora','evaluate_lora'}:
+            return {'job':self.queue(project,action,data.get('target',''),data)}
+        if action == 'queue_keyframes':
+            jobs, skipped = [], []
+            with self._bulk_lock:
+                project = self.store.get(project_id)
+                for index, shot in enumerate(project['shots']):
+                    active = any(j['kind']=='shot_image' and j['payload'].get('target')==shot['id'] and j['status'] in {'queued','running','uncertain'} for j in self.store.jobs(project_id))
+                    reason = ('already generated' if shot.get('candidate_image') or shot.get('keyframe') or shot.get('accepted') else
+                              'already queued' if active else 'shot plan needs approval' if not shot.get('planning_approved') else
+                              'needs preceding accepted clip' if index and shot['relation']=='continue' and not project['shots'][index-1].get('accepted') else '')
+                    if reason:
+                        skipped.append({'id':shot['id'],'reason':reason})
+                        continue
+                    jobs.append(self.queue(project,'shot_image',shot['id'],{}))
+            return {'jobs':jobs,'skipped':skipped,'project':project}
+        if action == "cancel_job":
+            self.store.cancel_queued(project_id, data.get("target", ""))
+            return {"project": project}
+        if action in {"analyze", "plan", "detail_plan", "replace_storyline", "prepare_music", "align_music", "voice_sample", "asset_image", "shot_audio", "shot_image", "shot_video", "review", "export"}:
+            return {"job": self.queue(project, action, data.get("target", ""), data)}
+
+        def mutate(p: dict) -> None:
+            if action in {'save_lora_dataset','import_training_image','publish_lora'}:
+                asset=p['assets'].get(data.get('target'))
+                if not asset or asset['kind']!='character' or not asset.get('approved'):
+                    raise ValueError('Publish the character design before preparing its training dataset.')
+                if any(j['kind'] in {'train_lora','evaluate_lora'} and j['payload'].get('target')==asset['id'] and j['status'] in {'queued','running','uncertain'} for j in self.store.jobs(project_id)):
+                    raise ValueError('Wait for this character training/evaluation job before editing its dataset or binding.')
+                if action=='import_training_image':
+                    item=media.import_file(self.project_root(project_id),str(data.get('path','')),'image')
+                    if any(i['sha256']==item['sha256'] for i in asset.get('training_images',[])):
+                        raise ValueError('This training image is already imported.')
+                    asset.setdefault('training_images',[]).append({**item,'role':'training_reference'})
+                elif action=='save_lora_dataset':
+                    spec=lora_training.settings(data,asset)
+                    if any(other['id']!=asset['id'] and spec['trigger'] in {(other.get('lora_training') or {}).get('trigger'),(other.get('active_lora') or {}).get('trigger')} for other in p['assets'].values()):
+                        raise ValueError('Each character needs a different LoRA trigger; this trigger belongs to another character.')
+                    asset['lora_training']=spec
+                else:
+                    if not all(data.get(key) is True for key in ('reviewed_identity','reviewed_anatomy','reviewed_consistency')):
+                        raise ValueError('Review identity, face anatomy and all four evaluation scenes before publishing a LoRA.')
+                    if any(s.get('accepted') and asset['id'] in s['asset_ids'] for s in p['shots']):
+                        raise ValueError('Accepted clips use this identity. Start a new storyline revision before changing its LoRA.')
+                    run=next((r for r in asset.get('lora_runs',[]) if r['job_id']==data.get('run_id')),None)
+                    if not run or run['source_basis']!=lora_training.fingerprint(asset):
+                        raise ValueError('The dataset changed; train and evaluate its current version first.')
+                    binding=lora_training.publish(self.engine.config,asset,run)
+                    asset.setdefault('lora_versions',[]).append(binding)
+                    asset['active_lora']=binding
+                    for shot in p['shots']:
+                        if asset['id'] in shot['asset_ids']:
+                            shot.update(keyframe=None,candidate_image=None,candidate_video=None)
+                return
+            if action in {"save_music_alignment", "approve_music_alignment"}:
+                mapping = copy.deepcopy(p["music"].get("alignment"))
+                if not mapping:
+                    raise ValueError("Run vocal separation and lyric alignment first.")
+                if "lines" in data:
+                    edits = {row["id"]: row for row in data["lines"]}
+                    if set(edits) != {row["id"] for row in mapping["lines"]}:
+                        raise ValueError("Keep all supplied lyric lines when editing their timestamps.")
+                    for row in mapping["lines"]:
+                        edit = edits[row["id"]]
+                        if row["start"] != float(edit["start"]) or row["end"] != float(edit["end"]):
+                            row.update(start=float(edit["start"]),end=float(edit["end"]),source="human_timing_edit",word_times_stale=True)
+                            row["review_flags"] = [flag for flag in row.get("review_flags",[]) if flag not in {"collapsed_lyric_timing","zero_duration","no_acoustic_word_anchor"}]
+                if "sections" in data:
+                    edits = {row["id"]: row for row in data["sections"]}
+                    if set(edits) != {row["id"] for row in mapping["sections"]}:
+                        raise ValueError("Keep section IDs when adjusting section names and boundaries.")
+                    for row in mapping["sections"]:
+                        edit = edits[row["id"]]
+                        if any(str(row[key]) != str(edit[key]) for key in ("label","start","end")):
+                            row.update(label=str(edit["label"]),start=float(edit["start"]),end=float(edit["end"]),source="human_section_edit")
+                mapping = music_map.validate(mapping,p["music"]["prepared"]["analysis"]["duration"])
+                if action == "approve_music_alignment" and any(row.get("review_flags") for row in mapping["lines"]) and not data.get("reviewed_flags"):
+                    raise ValueError("Listen to the flagged lyric lines, then tick the reviewed-flags checkbox before approving this map.")
+                mapping["approved"] = action == "approve_music_alignment"
+                mapping["uncertainty_reviewed"] = bool(data.get("reviewed_flags"))
+                p["music"]["alignment"] = mapping
+                p["waiting"] = "Song map approved. Replan the storyline with actual lyric timing; the existing plot is kept as a guide." if mapping["approved"] else "Review lyric timing and proposed song sections, then approve the song map."
+                return
+            if action == "new_storyline_revision":
+                music_map.require_approved(p)
+                if p["paused"]:
+                    raise ValueError("Resume the production before starting a storyline revision.")
+                if any(j["status"] in {"queued", "running", "uncertain"} for j in self.store.jobs(project_id)):
+                    raise ValueError("Finish or reconcile active jobs before starting a new storyline revision.")
+                p.setdefault("plan_history", []).append({"shots": copy.deepcopy(p["shots"]),
+                    "storyline": copy.deepcopy(p.get("storyline", [])), "plan_approved": p["plan_approved"],
+                    "storyline_approved": p.get("storyline_approved", False), "export": copy.deepcopy(p.get("export")),
+                    "revision": project["revision"], "reason": "User requested a revised complete storyline"})
+                p.update(shots=[], storyline=[], plan_approved=False, storyline_approved=False, export=None,
+                         waiting="Planning a complete storyline revision; the previous plan is retained in history.")
+                return
+            if action in {"approve_storyline", "approve_storyline_shot", "edit_storyline_shot"}:
+                if action != "edit_storyline_shot":
+                    music_map.require_approved(p,planned=True)
+                rows = p.get("storyline", [])
+                if not rows:
+                    raise ValueError("Generate the complete storyline first.")
+                if action == "approve_storyline":
+                    for row in rows:
+                        row["approved"] = True
+                elif action == "approve_storyline_shot":
+                    row = next(row for row in rows if row["id"] == data["target"])
+                    row["approved"] = True
+                else:
+                    index = next(i for i, row in enumerate(rows) if row["id"] == data["target"])
+                    storyline.invalidate_after(p, index)
+                    edited = {key: copy.deepcopy(rows[index][key]) for key in storyline.FIELDS}
+                    for key in ("summary", "location_id", "cast", "asset_ids", "relation"):
+                        if key in data:
+                            edited[key] = copy.deepcopy(data[key])
+                    proposal = [{key: copy.deepcopy(row[key]) for key in storyline.FIELDS} for row in rows]
+                    proposal[index] = edited
+                    if index+1 < len(rows) and (proposal[index+1]["location_id"] != edited["location_id"] or proposal[index+1]["cast"] != edited["cast"]):
+                        proposal[index+1]["relation"] = "new_scene"
+                    slots = [{key: row[key] for key in ("id", "start", "duration")} for row in rows]
+                    checked = storyline.validate({"shots": proposal}, slots, p["assets"])
+                    for i, row in enumerate(checked):
+                        row["approved"] = rows[i].get("approved", False) if i != index and proposal[i] == {key: rows[i][key] for key in storyline.FIELDS} else False
+                    p["storyline"] = checked
+                    rows = checked
+                p["storyline_approved"] = all(row.get("approved") for row in rows)
+                p["waiting"] = "Storyline approved; detailed shot planning will follow." if p["storyline_approved"] else "Review each story beat; edit or replace any shot before approving."
+                return
+            if action == "approve_shot_plan":
+                if p.get("storyline") and (not p.get("storyline_approved") or len(p["shots"]) != len(p["storyline"])):
+                    raise ValueError("Finish the approved storyline's detailed sequence first.")
+                shot = next(s for s in p["shots"] if s["id"] == data["target"])
+                shot["planning_approved"] = True
+                p["plan_approved"] = bool(p["shots"]) and all(s.get("planning_approved") for s in p["shots"])
+                return
+            if action == "add_asset":
+                if p["shots"] or p.get("storyline_approved"):
+                    raise ValueError("Add designs before shot planning; planned bibles are frozen.")
+                name = str(data.get("name", "")).strip()
+                kind = data.get("kind", "character")
+                parent = str(data.get("identity_id", ""))
+                form = str(data.get("form", "standard"))
+                if not name or len(name) > 200 or kind not in contracts.KINDS or form not in {"standard", "shadow", "transformed"}:
+                    raise ValueError("Provide a design name, valid asset kind and form.")
+                if parent and (kind != "character" or parent not in p["assets"] or p["assets"][parent]["kind"] != "character"):
+                    raise ValueError("A character variant must link to an existing character.")
+                base = p["assets"].get(parent, {})
+                key = "design_" + uuid.uuid4().hex[:12]
+                p["assets"][key] = {"id": key, "name": name, "kind": kind,
+                    "description": str(data.get("description", "")), "suggestions": "", "evidence": ["User-added design: " + name],
+                    "design_notes": "", "design_spec": copy.deepcopy(base.get("design_spec", {})),
+                    "identity_id": parent, "form": form, "images": [], "voice": copy.deepcopy(base.get("voice")),
+                    "version": 0, "versions": [], "approved": None}
+                if base.get("voice_sample"):
+                    p["assets"][key]["voice_sample"] = copy.deepcopy(base["voice_sample"])
+                return
+            if action == "autobuild":
+                p["autobuild"] = bool(data.get("enabled", True))
+                jobs = self.store.jobs(project_id)
+                p["auto_ack"] = jobs[0]["id"] if jobs else ""
+                p["waiting"] = ""
+                return
+            if action == "pause":
+                p["paused"] = bool(data.get("paused", True))
+                return
+            if action == "answers":
+                if p["shots"] or p.get("storyline_approved"):
+                    raise ValueError("Answers are frozen after planning. Create a new project/plan revision for story changes.")
+                answers = data.get("answers", {})
+                ids = {q["id"] for q in p["questions"]}
+                if not isinstance(answers, dict) or any(k not in ids or not isinstance(v, str) for k, v in answers.items()):
+                    raise ValueError("Answer the known clarification questions with text.")
+                p["answers"].update(answers)
+                style = str(data.get("style", p["style"]))
+                for asset in p["assets"].values():
+                    clarifications = {q["id"]: {"question": q["text"], "answer": p["answers"][q["id"]]}
+                        for q in p["questions"] if q["asset_id"] in {asset["id"], ""} and p["answers"].get(q["id"])}
+                    if clarifications != asset.get("clarifications", {}) or style != p["style"]:
+                        asset["approved"] = None
+                    asset["clarifications"] = clarifications
+                p["style"] = style
+                return
+            if action in {"edit_published_asset", "edit_asset", "approve_asset", "import_reference", "approve_asset_candidate", "approve_voice", "apply_prop_label"}:
+                if p["shots"] or p.get("storyline_approved"):
+                    raise ValueError("Assets are frozen for this planned project. Fork a new project for a new bible revision.")
+                asset = p["assets"][data["target"]]
+                if action == "edit_published_asset":
+                    asset["approved"] = None
+                    return
+                if action == "edit_asset":
+                    asset["description"] = str(data.get("description", asset["description"]))
+                    asset["design_notes"] = str(data.get("design_notes", asset.get("design_notes", "")))
+                    if "design_spec" in data:
+                        spec = data["design_spec"]
+                        allowed = {"species", "face", "body", "hair", "outfit", "rendering", "layout", "landmarks", "materials", "lighting", "access", "exact_text", "label_box", "text_font", "text_layout"}
+                        if not isinstance(spec, dict) or set(spec) - allowed or any(not isinstance(v, str) or len(v) > 3000 for v in spec.values()):
+                            raise ValueError("Use short text in the supported character or location design fields.")
+                        asset["design_spec"] = copy.deepcopy(spec)
+                        if spec.get("text_font", "kaishu") not in {"kaishu", "heiti", "sans"} or spec.get("text_layout", "horizontal") not in {"horizontal", "vertical"}:
+                            raise ValueError("Choose a supported font and horizontal or vertical text layout.")
+                        if spec.get("exact_text"):
+                            if len(spec["exact_text"]) > 120 or len(spec["exact_text"].splitlines()) > 4:
+                                raise ValueError("Exact label text supports up to 120 characters and four lines.")
+                            from .prop_design import label_box
+                            label_box(spec.get("label_box") or "0.25,0.18,0.5,0.16")
+                    if "voice" in data:
+                        voice = copy.deepcopy(data["voice"])
+                        if voice.get("engine") not in {"windows_sapi", "comfy_reference", "local_voxcpm", "none"}:
+                            raise ValueError("Unsupported voice source.")
+                        if voice.get("engine") in {"comfy_reference", "local_voxcpm"}:
+                            path = voice.pop("reference_path", "")
+                            if path:
+                                voice["reference"] = media.import_file(self.project_root(project_id), path, "audio")
+                            elif asset.get("voice", {}) and asset["voice"].get("reference"):
+                                voice["reference"] = copy.deepcopy(asset["voice"]["reference"])
+                            elif not voice.get("reference"):
+                                raise ValueError("Reference voice needs your audio sample file.")
+                        voice["adapter_fingerprint"] = self.engine.voice_fingerprint(voice)
+                        old = {k: v for k, v in (asset.get("voice") or {}).items() if k not in {"approved", "audition_sha256"}}
+                        if voice != old:
+                            voice["approved"] = False
+                            asset["voice"] = voice
+                            asset.pop("voice_sample", None)
+                elif action == "apply_prop_label":
+                    from .prop_design import render_label
+                    candidate = asset.get("candidate") or next((i for i in asset["images"] if i.get("unlettered_path")), {})
+                    spec = asset.get("design_spec") or {}
+                    if asset["kind"] != "prop" or not candidate.get("unlettered_path") or not spec.get("exact_text", "").strip():
+                        raise ValueError("Generate a blank prop candidate and save exact label text first.")
+                    media.verify(candidate)
+                    root = self.project_root(project_id).resolve()
+                    source = Path(candidate["unlettered_path"]).resolve()
+                    if not source.is_relative_to(root) or not source.is_file():
+                        raise ValueError("The original blank prop image is not available in this project.")
+                    output = root / ("label_" + uuid.uuid4().hex + ".png")
+                    box = spec.get("label_box") or "0.25,0.18,0.5,0.16"
+                    font = getattr(self.engine, "config", {}).get("label_font", r"C:\Windows\Fonts\msyh.ttc")
+                    render_label(source, output, spec["exact_text"], box, font)
+                    asset["candidate"] = {**candidate, **self._managed(project_id, {"path": str(output)}, "image"),
+                        "exact_text": spec["exact_text"], "label_box": box, "text_method": "font_composite",
+                        "design_basis": self.basis(p, "asset_image", asset["id"])}
+                elif action == "import_reference":
+                    image = media.import_file(self.project_root(project_id), data["path"], "image")
+                    image["role"] = str(data.get("view", "main"))
+                    asset["images"] = [i for i in asset["images"] if i["role"] != image["role"]] + [image]
+                elif action == "approve_asset_candidate":
+                    candidate = asset.get("candidate")
+                    if candidate and candidate.get("handoff"):
+                        raise ValueError("Complete the outstanding design views before accepting the set.")
+                    if not candidate:
+                        raise ValueError("Generate a candidate first.")
+                    if candidate.get("design_basis") and candidate["design_basis"] != self.basis(p, "asset_image", asset["id"]):
+                        raise ValueError("This candidate uses older design inputs. Generate a new set using your saved design edits.")
+                    image = copy.deepcopy(candidate)
+                    views = image.pop("views", [])
+                    image["role"] = "design_sheet" if views else str(data.get("view", "main"))
+                    replacements = [image] + views
+                    roles = {item["role"] for item in replacements}
+                    for item in replacements:
+                        media.verify(item)
+                    asset["images"] = replacements + [i for i in asset["images"] if i["role"] not in roles]
+                    asset.pop("candidate", None)
+                elif action == "approve_voice":
+                    if not asset.get("voice_sample"):
+                        raise ValueError("Generate and listen to a voice audition before approving it.")
+                    media.verify(asset["voice_sample"])
+                    asset["voice"]["approved"] = True
+                    asset["voice"]["audition_sha256"] = asset["voice_sample"]["sha256"]
+                elif action == "approve_asset":
+                    if asset.get("approved"):
+                        return  # Publishing an already-published version is idempotent.
+                    if not asset["description"].strip():
+                        raise ValueError("Write a fixed visual description first.")
+                    if asset["kind"] != "mechanism" and not asset["images"]:
+                        raise ValueError("Approve at least one visual reference first.")
+                    if asset["kind"] in {"character", "location"} and not any(i["role"] == "design_sheet" or i.get("source")=="bible" for i in asset["images"]):
+                        raise ValueError("Review a multi-angle design set before publishing this character or location. Generate the design set or import a reviewed design_sheet.")
+                    for image in asset["images"]:
+                        media.verify(image)
+                    asset["version"] += 1
+                    snapshot = {key: copy.deepcopy(asset.get(key)) for key in
+                                ("id", "kind", "name", "description", "design_notes", "design_spec", "identity_id", "form", "clarifications", "images", "voice", "version")}
+                    asset["approved"] = snapshot
+                    asset["versions"].append(copy.deepcopy(snapshot))
+                    return
+                asset["approved"] = None
+                return
+            if action == "save_plan":
+                if p["plan_approved"] or any(s.get("candidate_video") for s in p["shots"]):
+                    raise ValueError("An approved/rendered plan is frozen. Start a new project to replan.")
+                checked = contracts.plan(data["plan"], p["assets"])
+                if p.get("storyline"):
+                    storyline.match_details(checked, p["storyline"])
+                p["shots"] = self.initialize_shots(checked)
+                return
+            if action == "approve_plan":
+                music_map.require_approved(p,planned=bool(p.get("storyline")))
+                if not p["shots"]:
+                    raise ValueError("Generate a shot plan first.")
+                self.validate_voice_and_mode(p)
+                if p.get("storyline") and (not p.get("storyline_approved") or len(p["shots"]) != len(p["storyline"])):
+                    raise ValueError("Approve the complete storyline and finish all detailed shots first.")
+                for shot in p["shots"]:
+                    shot["planning_approved"] = True
+                p["plan_approved"] = True
+                return
+            shot = next((s for s in p["shots"] if s["id"] == data.get("target")), None)
+            if not shot:
+                raise ValueError("Unknown project action or shot.")
+            if action == "edit_shot_prompts":
+                index = p["shots"].index(shot)
+                if any(s.get("accepted") for s in p["shots"][index:]):
+                    raise ValueError("Accepted clips depend on this shot. Revise only unaccepted shots.")
+                for key in ("image_prompt", "motion_prompt"):
+                    value = data.get(key, shot[key])
+                    if not isinstance(value, str) or not value.strip() or len(value) > 20000:
+                        raise ValueError("Image and motion prompts need nonempty text.")
+                    shot[key] = value
+                shot["planning_approved"] = False
+                p["plan_approved"] = False
+                for following in p["shots"][index:]:
+                    following.update(keyframe=None, candidate_image=None, candidate_video=None)
+            elif action == "adjust_timing":
+                index = p["shots"].index(shot)
+                if any(s["accepted"] for s in p["shots"][index:]):
+                    raise ValueError("Accepted clips depend on this timing. Start a new project before changing it.")
+                shot["duration"] = data["duration"]
+                shot["dialogue"] = data.get("dialogue", shot["dialogue"])
+                keys = {"id", "relation", "duration", "asset_ids", "image_prompt", "motion_prompt", "dialogue", "incoming", "outgoing"}
+                contracts.plan({"shots": [{k: v for k, v in item.items() if k in keys} for item in p["shots"]]}, p["assets"])
+                self.validate_voice_and_mode(p)
+                for item in p["shots"][index:]:
+                    item["audio"] = None
+                    item["candidate_video"] = None
+                shot["history"].append({"event": "timing_adjusted_by_user", "duration": shot["duration"], "dialogue": copy.deepcopy(shot["dialogue"])})
+            elif action == "approve_image":
+                if not shot.get("candidate_image"):
+                    raise ValueError("Generate a shot image first.")
+                media.verify(shot["candidate_image"])
+                image_quality.require_approval(shot['candidate_image'],data.get('reviewed_image_quality') is True)
+                shot["keyframe"] = copy.deepcopy(shot["candidate_image"])
+                shot['keyframe']['human_quality_reviewed'] = data.get('reviewed_image_quality') is True
+                shot['keyframe']['quality_review'] = release_control.record(shot,shot['candidate_image'],{'image_quality':True})
+            elif action == "approve_video":
+                candidate = shot.get("candidate_video")
+                if not candidate:
+                    raise ValueError("Render a clip before reviewing it.")
+                if not data.get("reviewed_identity") or not data.get("reviewed_boundary") or not data.get("reviewed_audio"):
+                    raise ValueError("Review identity, incoming/outgoing continuity and audio before accepting.")
+                media.verify(candidate)
+                image_quality.require_approval(shot.get('keyframe') or {},(shot.get('keyframe') or {}).get('human_quality_reviewed') is True)
+                release_control.require_keyframe(shot)
+                if (candidate.get('machine_review') or {}).get('decision')=='repair':
+                    raise ValueError('The clip failed automated review. Regenerate it before accepting.')
+                actual = data.get("actual_outgoing", shot["outgoing"])
+                if actual != shot["outgoing"]:
+                    raise ValueError("The observed ending differs from the plan. Reject/regenerate this shot rather than falsely declaring continuity.")
+                shot["accepted"] = {**copy.deepcopy(candidate), "actual_outgoing": copy.deepcopy(actual),
+                                    "review_notes": str(data.get("notes", "")), "reviewed_by": "user",
+                                    'quality_review':release_control.record(shot,candidate,{'identity':True,'boundary':True,'audio':True})}
+            elif action == "reject_video":
+                if not str(data.get("notes", "")).strip():
+                    raise ValueError("Record what failed so the retry has a repair direction.")
+                index = p["shots"].index(shot)
+                if any(s.get("accepted") for s in p["shots"][index+1:]):
+                    raise ValueError("Later accepted clips already depend on this one. Start a new project to revise their input.")
+                shot["repair_notes"] = data["notes"]
+                shot["accepted"] = None
+                shot["candidate_video"] = None
+            else:
+                raise ValueError("Unknown project action.")
+
+        updated = self.store.update(project_id, project["revision"], mutate)
+        if action == "new_storyline_revision":
+            return {"project": updated, "job": self.queue(updated, "plan", "", {})}
+        if action in {"approve_storyline", "approve_storyline_shot"} and updated.get("storyline_approved") and len(updated["shots"]) < len(updated["storyline"]):
+            active = any(j["kind"] == "detail_plan" and j["status"] in {"queued", "running", "uncertain"} for j in self.store.jobs(project_id))
+            if not active and not updated["paused"]:
+                return {"project": updated, "job": self.queue(updated, "detail_plan", "", {})}
+        return {"project": updated}
+
+    @staticmethod
+    def initialize_shots(shots: list) -> list:
+        for shot in shots:
+            shot.update({"keyframe": None, "audio": None, "candidate_image": None,
+                         "candidate_video": None, "accepted": None, "attempts": 0, "repair_notes": "", "history": [], "planning_approved": False})
+        return shots
+
+    @staticmethod
+    def validate_voice_and_mode(project: dict) -> None:
+        if project["mode"] == "music" and project["music"].get("prepared"):
+            if sum(s["duration"] for s in project["shots"]) > project["music"]["prepared"]["analysis"]["duration"] + 0.05:
+                raise ValueError("Shot plan is longer than the prepared music. Replan timing before rendering.")
+        for shot in project["shots"]:
+            if project["mode"] in {"silent", "music"} and shot["dialogue"]:
+                raise ValueError("Silent/music mode does not add character speech. Select dialogue mode for spoken lines.")
+            for line in shot["dialogue"]:
+                voice = project["assets"][line["speaker_id"]]["approved"].get("voice")
+                if not voice or not voice.get("approved") or voice.get("engine") == "none":
+                    raise ValueError(f"Approve a locked voice audition for {line['speaker_id']} before rendering dialogue.")
+
+    @staticmethod
+    def basis(project: dict, kind: str, target: str) -> str:
+        if kind == "direct":
+            return director.basis(project)
+        if kind == "prepare_music":
+            return contracts.digest({k: v for k, v in project["music"].items() if k != "prepared"})
+        if kind == "align_music":
+            return contracts.digest(project["music"])
+        if kind == "analyze":
+            return contracts.digest([project["story"], project["answers"], project["mode"], project["music"]])
+        if kind == "plan":
+            return contracts.digest([project["story"], project["answers"], project["assets"], project["style"], project["music"]])
+        if kind in {"detail_plan", "replace_storyline"}:
+            return contracts.digest([project.get("storyline"), project["assets"], project["style"], project["mode"], project["answers"], project["music"]])
+        if kind in {"asset_image", "voice_sample"}:
+            asset = project["assets"][target]
+            return contracts.digest({k: v for k, v in asset.items() if k not in {"candidate", "voice_sample"}})
+        if kind in {'train_lora','evaluate_lora'}:
+            asset=project['assets'][target]
+            return contracts.digest([lora_training.fingerprint(asset),[(r['job_id'],r['weights']['sha256']) for r in asset.get('lora_runs',[])] if kind=='evaluate_lora' else None])
+        if kind == "export":
+            return contracts.digest([s["accepted"] for s in project["shots"]])
+        shot = next(s for s in project["shots"] if s["id"] == target)
+        if kind == "review":
+            return contracts.digest([shot["candidate_video"], shot["incoming"], shot["outgoing"]])
+        return contracts.digest([{k: v for k, v in shot.items() if k not in {"candidate_image", "candidate_video", "audio", "history"}},
+                                 {k:project['assets'][k].get('active_lora') for k in shot['asset_ids']}])
+
+    def queue(self, project: dict, kind: str, target: str, options: dict) -> dict:
+        if project["paused"]:
+            raise ValueError("Resume this project before queueing new work.")
+        if kind in {'train_lora','evaluate_lora'}:
+            asset=project['assets'].get(target)
+            if not asset or asset['kind']!='character' or not asset.get('approved') or not asset.get('lora_training'):
+                raise ValueError('Save a reviewed training dataset for this published character first.')
+            if any(j['kind'] in {'train_lora','evaluate_lora'} and j['payload'].get('target')==target and j['status'] in {'queued','running','uncertain'} for j in self.store.jobs(project['id'])):
+                raise ValueError('This character already has a queued/running training task.')
+            if kind=='train_lora':
+                if not lora_training.backend_status(getattr(self.engine,'config',{}).get('lora_training',{}))['ready']:
+                    raise ValueError('The local LoRA trainer is not ready. Complete trainer setup first.')
+                lora_training.settings({**asset['lora_training'],'reviewed_dataset':True},asset)
+                lora_training.require_models(self.engine.config['lora_training'],asset['lora_training']['family'])
+            elif not any(r['job_id']==options.get('run_id') for r in asset.get('lora_runs',[])):
+                raise ValueError('Choose a completed training run for evaluation.')
+        elif kind == "analyze":
+            if project.get("bible"):
+                raise ValueError("This production already has an imported bible. Edit its designs directly.")
+            if any(a.get("approved") for a in project["assets"].values()):
+                raise ValueError("Analysis cannot overwrite approved bibles. Create a new project for a changed story.")
+            if project["mode"] == "music" and not project["music"].get("prepared"):
+                raise ValueError("Prepare/analyze the music before visual planning.")
+        elif kind == "plan":
+            music_map.require_approved(project)
+            if project["plan_approved"]:
+                raise ValueError("Approved plans are frozen.")
+            if any(not project["answers"].get(q["id"], "").strip() for q in project["questions"]):
+                raise ValueError("Answer the clarification questions before planning.")
+            if not project["assets"] or any(not a.get("approved") for a in project["assets"].values()):
+                raise ValueError("Approve the bibles before planning.")
+            if project["mode"] == "dialogue":
+                for asset in project["assets"].values():
+                    if asset["kind"] == "character" and not (asset["approved"].get("voice") or {}).get("approved"):
+                        raise ValueError("Approve character voice auditions before planning a dialogue production.")
+        elif kind in {"detail_plan", "replace_storyline"}:
+            music_map.require_approved(project,planned=True)
+            if not project.get("storyline"):
+                raise ValueError("Generate a complete storyline first.")
+            if kind == "detail_plan" and not project.get("storyline_approved"):
+                raise ValueError("Approve the storyline shots before detailed planning.")
+            if kind == "replace_storyline":
+                index = next(i for i, row in enumerate(project["storyline"]) if row["id"] == target)
+                if not str(options.get("notes", "")).strip():
+                    raise ValueError("Describe what should change in this story beat.")
+                if any(s.get("accepted") for s in project["shots"][index:]):
+                    raise ValueError("Later accepted clips depend on this story beat.")
+        elif kind == "align_music":
+            if project["mode"] != "music" or not project["music"].get("prepared") or not project["music"].get("lyrics", "").strip():
+                raise ValueError("Prepare music and supply its lyrics before vocal/lyric alignment.")
+        elif kind == "prepare_music":
+            if project["mode"] != "music" or project["shots"]:
+                raise ValueError("Music preparation belongs before music-video shot planning.")
+        elif kind in {"asset_image", "voice_sample"}:
+            if project["shots"] or project.get("storyline_approved"):
+                raise ValueError("Assets are frozen after planning.")
+            asset = project["assets"].get(target)
+            if not asset:
+                raise ValueError("Unknown asset.")
+            if kind == "voice_sample" and (project["mode"] != "dialogue" or asset["kind"] != "character"):
+                raise ValueError("Voice auditions apply only to dialogue characters.")
+        elif kind == "export":
+            if not project["shots"] or not all(s["accepted"] for s in project["shots"]):
+                raise ValueError("Accept every clip before exporting the sequence.")
+            release_control.require_ready(project)
+        else:
+            music_map.require_approved(project,planned=bool(project.get("storyline")))
+            self.validate_voice_and_mode(project)
+            index = next((i for i, shot in enumerate(project["shots"]) if shot["id"] == target), -1)
+            if index < 0:
+                raise ValueError("Unknown shot.")
+            shot = project["shots"][index]
+            if not shot.get("planning_approved"):
+                raise ValueError("Approve this shot's plan first; other shots can remain unapproved.")
+            if shot["accepted"]:
+                raise ValueError("Accepted shots are immutable. Start a new project to revise them.")
+            if index and shot["relation"] == "continue" and kind in {"shot_image", "shot_video"} and not project["shots"][index-1]["accepted"]:
+                raise ValueError("Accept the preceding clip before building the next shot.")
+            if kind == "shot_video":
+                if not shot["keyframe"] or not shot["audio"]:
+                    raise ValueError("Approve the keyframe and prepare audio before rendering video.")
+                image_quality.require_approval(shot['keyframe'],shot['keyframe'].get('human_quality_reviewed') is True)
+                release_control.require_keyframe(shot)
+                attempts = sum(j["kind"] == "shot_video" and j["payload"].get("target") == target for j in self.store.jobs(project["id"]))
+                if attempts >= 3:
+                    raise ValueError("Three render attempts used. Review/replan instead of looping automatically.")
+            if kind == "review" and not shot["candidate_video"]:
+                raise ValueError("Render a candidate before requesting visual review.")
+        options = copy.deepcopy(options)
+        if kind=="asset_image":
+            options.pop("selected_bundle",None)
+            options.pop("replacement",None)
+            if options.get("assisted") is True:
+                if asset["kind"]!="character" or asset.get("form")=="shadow":
+                    raise ValueError("Directed turnaround requires a physical character.")
+                candidate = asset.get("candidate") or {}
+                handoff = candidate.get("handoff") or {}
+                if handoff and candidate.get("design_basis") != self.basis(project,kind,target):
+                    asset.pop("candidate",None)
+                    handoff = {}
+                options["local_only"] = options.get("local_only") is not False
+                if options.get("model"):
+                    options["selected_bundle"] = director.select_model(self.engine,"image",options["model"])
+                if options.get("replacement_path"):
+                    if not handoff:
+                        raise ValueError("Choose an outstanding view to replace.")
+                    options["replacement"] = media.import_file(self.project_root(project["id"]),options["replacement_path"],"image")
+        if kind in {"plan","detail_plan"}:
+            options.pop("resume_from",None)
+            previous=next((j for j in self.store.jobs(project["id"]) if j["kind"]==kind and j["status"]=="failed" and j["payload"].get("basis")==self.basis(project,kind,"")),None)
+            if previous:
+                options["resume_from"]=previous["id"]
+        if kind in {"asset_image", "shot_image"}:
+            options["seed"] = secrets.randbits(48)
+        payload = {"target": target, "options": options, "basis": self.basis(project, kind, target),
+                   "snapshot": copy.deepcopy(project)}
+        return self.store.enqueue(project["id"], kind, payload)
+
+    def _managed(self, project_id: str, output: dict, kind: str) -> dict:
+        imported = media.import_file(self.project_root(project_id), output["path"], kind)
+        return {**output, **imported}
+
+    def execute(self, job: dict) -> Any:
+        project, target = job["payload"]["snapshot"], job["payload"]["target"]
+        kind = job["kind"]
+        if kind == "direct":
+            return director.run(self, job)
+        if kind=='train_lora':
+            return lora_training.train(self.engine,job,project['assets'][target])
+        if kind=='evaluate_lora':
+            asset=project['assets'][target]
+            run=next(r for r in asset['lora_runs'] if r['job_id']==job['payload']['options']['run_id'])
+            return lora_training.evaluate(self.engine,job,asset,run)
+        if kind in {"plan", "detail_plan", "replace_storyline"} and self.basis(self.store.get(job["project_id"]), kind, target) != job["payload"]["basis"]:
+            raise Conflict("Storyline inputs changed. Saved planning work was retained; submit a new planning job for the revised shots.")
+        if kind == "analyze":
+            source = project["story"]
+            if project["answers"]:
+                source += "\n\nUser clarification answers:\n" + "\n".join(f"{key}: {value}" for key, value in project["answers"].items())
+            result = self.engine.text(job, contracts.prompt("analyze", {"story_and_user_clarifications": source, "mode": project["mode"], "music": music_summary(project["music"])}))
+            return contracts.analysis(contracts.parse_reply(result["text"]), source)
+        if kind == "plan":
+            if getattr(self.engine, "supports_storyline", False):
+                return storyline.generate(self.engine, job, project)
+            data = plan_context(project, contracts.CAPABILITIES)
+            result = self.engine.text(job, contracts.prompt("plan", data))
+            try:
+                parsed = contracts.parse_reply(result["text"])
+                shots = contracts.plan(parsed, project["assets"])
+            except ValueError as exc:
+                # A separate durable ID keeps the correction's subprocess and
+                # result distinct across polls/restarts. Never loop indefinitely.
+                repair = {**job, "id": str(uuid.uuid5(uuid.UUID(job["id"]), "plan_correction_1"))}
+                correction = {**data, "draft_to_correct": result["text"], "validation_error": str(exc),
+                    "instruction": "Correct this draft against the exact schema using only approved asset IDs. Return the entire corrected shots object. Do not use none/null for a scene location. Both state locations must be included in that shot's asset_ids. Preserve story facts."}
+                revised = self.engine.text(repair, contracts.prompt("plan", correction))
+                try:
+                    shots = contracts.plan(contracts.parse_reply(revised["text"]), project["assets"])
+                except ValueError as failed:
+                    raise ValueError(f"Planner correction still needs review: {failed}. The original and correction are retained in the job files.") from failed
+            return self.initialize_shots(shots)
+        if kind == "detail_plan":
+            return storyline.detailed(self.engine, job, project)
+        if kind == "replace_storyline":
+            return storyline.replace(self.engine, job, project)
+        if kind == "prepare_music":
+            return self._managed(project["id"], self.engine.music(job, project["music"]), "audio")
+        if kind == "align_music":
+            result = self.engine.align_music(job,project["music"])
+            result["vocal_audio"] = self._managed(project["id"],result["vocal_audio"],"audio")
+            return result
+        if kind == "voice_sample":
+            asset = project["assets"][target]
+            voice = asset.get("voice") or {}
+            text = job["payload"]["options"].get("text") or "This is my voice. I will remain the same character throughout this story."
+            result = self.engine.speech(job, [{"speaker_id": target, "text": text}], {target: voice})
+            return self._managed(project["id"], result, "audio")
+        if kind == "asset_image":
+            asset = project["assets"][target]
+            if asset["kind"] == "character":
+                from .character_design import generate
+                return generate(self.engine, job, asset, project, self._managed)
+            if asset["kind"] == "location":
+                from .location_design import generate
+                return generate(self.engine, job, asset, project, self._managed)
+            if asset["kind"] == "prop":
+                from .prop_design import generate
+                return generate(self.engine, job, asset, project, self._managed)
+            if asset["kind"] == "style" and (asset.get("design_spec") or {}).get("exact_text"):
+                from .typography import generate
+                return generate(self.engine, job, asset, project, self._managed)
+            refs = asset["images"][:1]
+            prompt = (f"Create a single clean {job['payload']['options'].get('view', 'main')} reference view. "
+                      f"Asset: {asset['name']}. Fixed description: {asset['description']}. "
+                      f"Design direction: {asset.get('design_notes', '')}. Shared style: {project['style']}. "
+                      f"User clarifications: {json.dumps(asset.get('clarifications', {}), ensure_ascii=False)}. "
+                      "If a reference is provided, preserve that exact individual's identity or location landmarks. No text labels or collage.")
+            prompt += " Requested changes: " + str(job["payload"]["options"].get("correction", ""))
+            result = self.engine.image(job, prompt, refs, seed=job["payload"]["options"].get("seed", 42))
+            return self._managed(project["id"], result, "image")
+        if kind == "export":
+            release_report=release_control.require_ready(project)
+            music = media.verify(project["music"]["prepared"]) if project["mode"] == "music" else ""
+            result = self.engine.export(job, [media.verify(s["accepted"]) for s in project["shots"]], music)
+            result = self._managed(project["id"], result, "video")
+            manifest = {"schema_version": 2, "project": project, "film": result,'release_quality':release_report}
+            target_path = self.project_root(project["id"]) / "production_manifest.json"
+            atomic_write_json(str(target_path), manifest)
+            result["manifest_path"] = str(target_path)
+            return result
+        return self.render_shot(job, project, target)
+
+    def render_shot(self, job, project, target, previous_take=None):
+        kind = job["kind"]
+        index = next(i for i, s in enumerate(project["shots"]) if s["id"] == target)
+        shot = project["shots"][index]
+        approved = {key: copy.deepcopy(project["assets"][key]["approved"]) for key in shot["asset_ids"]}
+        if kind == "review":
+            references = [a["images"][0] for a in approved.values() if a["images"]]
+            return contracts.video_review(self.engine.review(job, shot["candidate_video"], references, shot))
+        if kind == "shot_image":
+            if shot["relation"] == "continue":
+                previous = media.verify(previous_take or project["shots"][index-1]["accepted"])
+                result = self._managed(project["id"], self.engine.context_preview(job, previous), "image")
+                if previous_take:
+                    result["source"] = "director_previous_take"
+                result["asset_snapshot"] = approved
+                return result
+            prompt, references = shot_conditioning.image_inputs(shot, approved, project['style'])
+            scene = bible.scene_for(project,index)
+            if scene.get("image"):
+                if len(references)>=contracts.CAPABILITIES["image_references"]:
+                    raise ValueError("A scene guide needs one free image slot. Use at most three other pictured assets.")
+                references.append(scene["image"])
+                prompt += f"\nReference {len(references)} guides composition and lighting. Keep each character's own identity reference."
+            previous_quality=(shot.get('candidate_image') or {}).get('quality') or {}
+            if previous_quality.get('decision')=='repair' and not job.get("director"):
+                prompt+='\nCorrect the previous failed candidate. Observed defects: '+json.dumps(previous_quality.get('issues',[]),ensure_ascii=False)
+            if getattr(self.engine,'requires_single_view_references',False):
+                if any(ref.get('role')=='design_sheet' and any(ref in a.get('images',[]) and a['kind'] in {'character','location'} for a in approved.values()) for ref in references):
+                    raise ValueError('Single-view approved references are required for scene generation. A multi-view design sheet cannot be used as a scene reference.')
+            manifest=image_quality.manifest(shot,approved,references)
+            atomic_write_json(str(self.engine.directory(job)/'conditioning_manifest.json'),manifest)
+            image_job = {**job, 'image_size': [1536,864]} if len(shot['incoming']['cast']) > 1 else job
+            visible=set(shot['incoming']['cast'])|set(shot['outgoing']['cast'])
+            bindings=[project['assets'][key]['active_lora'] for key in shot['asset_ids'] if project['assets'][key].get('active_lora') and key in visible]
+            if bindings:
+                overrides={'use_custom_loras':True,'lora_count':len(bindings)}
+                for index,binding in enumerate(bindings,1):
+                    if binding['family']!=lora_training.model_family(self.engine.config['image']['unet_name']):
+                        raise ValueError('Character LoRA is incompatible with the selected image model family.')
+                    media.verify(binding)
+                    overrides.update({f'lora_{index}':binding['name'],f'strength_{index}':binding['strength']})
+                    prompt+='\nIdentity trigger: '+binding['trigger']
+                image_job={**image_job,'image_overrides':overrides}
+            if job.get("director"):
+                image_job={**image_job,"full_scene_caption":True}
+            result = self._managed(project["id"], self.engine.image(image_job, prompt, references, seed=job["payload"]["options"].get("seed", 42)), "image")
+            result["asset_snapshot"] = approved
+            result['conditioning']=manifest
+            if not job.get("director"):
+                result['quality']=self.engine.review_image(job,result,references,{**shot,'image_prompt':prompt}) if hasattr(self.engine,'review_image') else {'decision':'not_checked','issues':[],'reason':'Human review required.'}
+            return result
+        if kind == "shot_audio":
+            if project["mode"] == "music":
+                start = sum(s["duration"] for s in project["shots"][:index])
+                source = media.verify(project["music"]["prepared"])
+                if start + shot["duration"] > project["music"]["prepared"]["analysis"]["duration"] + 0.05:
+                    raise ValueError("The shot plan extends past the supplied music. Replan or provide a longer track.")
+                result = self.engine.music_segment(job, source, start, shot["duration"])
+            elif shot["dialogue"]:
+                voices = {line["speaker_id"]: approved[line["speaker_id"]]["voice"] for line in shot["dialogue"]}
+                result = self.engine.speech(job, shot["dialogue"], voices, duration=shot["duration"])
+                result["voice_snapshot"] = copy.deepcopy(voices)
+            else:
+                path = self.engine.directory(job) / "silent.wav"
+                media.silence(str(path), shot["duration"])
+                result = {"path": str(path), "duration": shot["duration"]}
+            return self._managed(project["id"], result, "audio")
+        if kind == "shot_video":
+            previous = media.verify(previous_take or project["shots"][index-1]["accepted"]) if index and shot["relation"] == "continue" else ""
+            request = copy.deepcopy(shot)
+            if job.get("director"):
+                request["seed"] = job["payload"]["options"]["seed"]
+            request['motion_prompt'] += '\n'+shot_conditioning.constraints(shot,approved)
+            request["motion_prompt"] += "\nCorrection from preceding review: " + shot["repair_notes"] if shot["repair_notes"] else ""
+            result = self.engine.video(job, request, shot["keyframe"], media.verify(shot["audio"]), previous)
+            result = self._managed(project["id"], result, "video")
+            result["asset_snapshot"] = approved
+            result["audio_snapshot"] = copy.deepcopy(shot["audio"])
+            result["review_frames"] = [media.import_file(self.project_root(project["id"]), p, "image") for p in result.get("review_frames", [])]
+            return result
+        raise ValueError("Unknown job kind.")
+
+    def apply_result(self, job: dict, result: Any) -> None:
+        project = self.store.get(job["project_id"])
+        if job["id"] in project["events"]:
+            return
+        if job["kind"] in {"plan", "detail_plan"} and project.get("plan_approved"):
+            raise Conflict("This plan was approved while planning ran. The newer draft is retained without replacing it.")
+        if self.basis(project, job["kind"], job["payload"]["target"]) != job["payload"]["basis"]:
+            raise Conflict("Project inputs changed while this job ran. Result is retained in job files but not applied.")
+
+        def mutate(p: dict) -> None:
+            kind, target = job["kind"], job["payload"]["target"]
+            if kind == "direct":
+                p["director"] = result
+                p["autobuild"] = False
+                p["waiting"] = result["message"]
+            elif kind=='train_lora':
+                p['assets'][target].setdefault('lora_runs',[]).append(result)
+            elif kind=='evaluate_lora':
+                run=next(r for r in p['assets'][target]['lora_runs'] if r['job_id']==result['job_id'])
+                run['evaluation']=result
+            elif kind == "analyze":
+                p["assets"] = {a["id"]: {**a, "design_notes": "", "images": [], "voice": None,
+                    "version": 0, "versions": [], "approved": None} for a in result["assets"]}
+                p["questions"], p["style"] = result["questions"], result["style"]
+                p["analyzed"] = True
+                p["analysis_answers_hash"] = contracts.digest(p["answers"])
+            elif kind == "plan":
+                if isinstance(result, dict) and result.get("stage") == "storyline":
+                    if p["shots"] or p.get("storyline"):
+                        p.setdefault("plan_history", []).append({"shots": copy.deepcopy(p["shots"]), "storyline": copy.deepcopy(p.get("storyline", [])), "job_id": job["id"]})
+                    p["storyline"], p["shots"] = result["storyline"], []
+                    p["storyline_music_map"] = result.get("music_map_signature")
+                    p["storyline_approved"], p["plan_approved"] = False, False
+                    p["waiting"] = "Complete storyline ready. Review, edit, replace or approve individual story beats."
+                else:
+                    p["shots"] = result
+            elif kind == "detail_plan":
+                existing = {s["id"]: s for s in p["shots"]}
+                p["shots"] = self.initialize_shots(result["shots"])
+                for index, shot in enumerate(p["shots"]):
+                    if shot["id"] in existing:
+                        p["shots"][index] = existing[shot["id"]]
+                p["waiting"] = "Detailed shot sequence ready. Review and approve individual shots or the whole plan."
+            elif kind == "replace_storyline":
+                index = next(i for i, row in enumerate(p["storyline"]) if row["id"] == target)
+                storyline.invalidate_after(p, index)
+                p["storyline"][index] = result["shot"]
+                if index+1 < len(p["storyline"]):
+                    following = p["storyline"][index+1]
+                    if following["location_id"] != result["shot"]["location_id"] or following["cast"] != result["shot"]["cast"]:
+                        following.update(relation="new_scene", approved=False)
+                p["waiting"] = "Replacement ready. Review this shot; unchanged story beats retain their approvals."
+            elif kind == "prepare_music":
+                p["music"]["prepared"] = result
+            elif kind == "align_music":
+                p["music"]["alignment"] = result
+                p["waiting"] = "Vocal and lyric timing map ready for review. Existing story beats are unchanged until you approve timing and replan."
+            elif kind == "voice_sample":
+                p["assets"][target]["voice_sample"] = result
+                p["assets"][target]["voice"]["approved"] = False
+                p["assets"][target]["approved"] = None
+            elif kind == "asset_image":
+                p["assets"][target]["candidate"] = {**result, "design_basis": job["payload"]["basis"]}
+            elif kind == "export":
+                p["export"] = result
+            else:
+                shot = next(s for s in p["shots"] if s["id"] == target)
+                if kind == "shot_image":
+                    shot["candidate_image"] = result
+                elif kind == "shot_audio":
+                    shot["audio"] = result
+                elif kind == "shot_video":
+                    shot["attempts"] += 1
+                    shot["candidate_video"] = result
+                    shot["history"].append({"job_id": job["id"], "result": result})
+                elif kind == "review":
+                    shot["candidate_video"]["machine_review"] = result
+                    if result["decision"] == "repair":
+                        shot["repair_notes"] = "\n".join(issue["category"] + ": " + issue["detail"] for issue in result["issues"])
+                        shot["candidate_video"] = None
+            p["events"].append(job["id"])
+        self.store.update(project["id"], project["revision"], mutate)
+
+    def tick(self) -> bool:
+        job = self.store.claim()
+        if not job:
+            return self.auto_next()
+        try:
+            if job["id"] in self.store.get(job["project_id"])["events"]:
+                self.store.finish(job["id"], "completed", {"recovered": True})
+                return True
+            result = self.execute(job)
+            self.apply_result(job, result)
+            self.store.finish(job["id"], "completed", result)
+        except Pending:
+            return False
+        except lora_training.TrainingCancelled as exc:
+            self.store.finish(job['id'],'cancelled',error=str(exc))
+        except Uncertain as exc:
+            self.store.finish(job["id"], "uncertain", error=str(exc))
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+            if job["kind"] == "direct" and not isinstance(exc, urllib.error.HTTPError):
+                return False
+            self.store.finish(job["id"], "failed", error=f"{type(exc).__name__}: {exc}")
+        except Exception as exc:
+            self.store.finish(job["id"], "failed", error=f"{type(exc).__name__}: {exc}")
+        return True
+
+    def next_stage(self, project: dict) -> tuple:
+        if project["mode"] == "music" and not project["music"].get("prepared"):
+            return "prepare_music", "", ""
+        if project["mode"] == "music" and project["music"].get("lyrics_applicable"):
+            if not project["music"].get("alignment"):
+                return "align_music", "", ""
+            if not project["music"]["alignment"].get("approved"):
+                return "", "", "Review and approve the lyric timing and section map."
+            if project.get("storyline") and project.get("storyline_music_map") != music_map.signature(project["music"]["alignment"]):
+                return "", "", "Replan the storyline using the approved song map. The current plot is retained as a guide."
+        if not project.get("analyzed"):
+            return "analyze", "", ""
+        if any(not project["answers"].get(q["id"], "").strip() for q in project["questions"]):
+            return "", "", "Answer the clarification questions, then save answers and style."
+        if not project["assets"]:
+            if contracts.digest(project["answers"]) != project.get("analysis_answers_hash"):
+                return "analyze", "", ""
+            return "", "", "No reusable assets were confirmed. Add clarification answers or create a project with a fuller story."
+        for asset in project["assets"].values():
+            if project["mode"] == "dialogue" and asset["kind"] == "character":
+                voice = asset.get("voice") or {}
+                if not voice.get("approved"):
+                    if voice.get("engine") not in {"windows_sapi", "comfy_reference", "local_voxcpm"}:
+                        return "", "", f"Choose a voice or import a voice sample for {asset['name']}."
+                    if not asset.get("voice_sample"):
+                        return "voice_sample", asset["id"], ""
+                    return "", "", f"Listen to and approve {asset['name']}'s voice audition."
+            if not asset.get("approved"):
+                if asset["kind"] in {"character", "location"} and not any(i["role"] == "design_sheet" for i in asset["images"]):
+                    if not (asset.get("candidate") or {}).get("views"):
+                        return "asset_image", asset["id"], ""
+                    return "", "", f"Review all angles and accept {asset['name']}'s complete design set."
+                if not asset["images"] and asset["kind"] != "mechanism":
+                    if not asset.get("candidate"):
+                        return "asset_image", asset["id"], ""
+                    return "", "", f"Review and accept {asset['name']}'s candidate image."
+                return "", "", f"Review and publish the approved bible for {asset['name']}."
+        if project.get("storyline"):
+            if not project.get("storyline_approved"):
+                return "", "", "Review the full storyline; approve, edit or replace individual story beats."
+            if len(project["shots"]) < len(project["storyline"]):
+                return "detail_plan", "", ""
+        if not project["shots"]:
+            return "plan", "", ""
+        for shot in project["shots"]:
+            if shot["accepted"]:
+                continue
+            if not shot.get("planning_approved"):
+                return "", "", f"Review and approve {shot['id']}'s plan; the rest of the plan can remain unapproved."
+            if not shot["audio"]:
+                return "shot_audio", shot["id"], ""
+            if not shot["candidate_image"]:
+                return "shot_image", shot["id"], ""
+            if not shot["keyframe"]:
+                return "", "", f"Review and approve {shot['id']}'s starting frame."
+            if not shot["candidate_video"]:
+                return "shot_video", shot["id"], ""
+            if getattr(self.engine, "can_review", False) and not shot["candidate_video"].get("machine_review"):
+                return "review", shot["id"], ""
+            return "", "", f"Review identity, continuity and audio for {shot['id']}; accept or record a repair."
+        if not project["export"]:
+            report=release_control.audit(project)
+            if not report['ready']:
+                return '', '', 'Release quality gate: '+report['issues'][0]['reason']
+            return "export", "", ""
+        return "", "", "Accepted sequence exported."
+
+    def auto_next(self) -> bool:
+        for summary in self.store.list():
+            project = self.store.get(summary["id"])
+            if not project.get("autobuild") or project["paused"]:
+                continue
+            jobs = self.store.jobs(project["id"])
+            if any(j["status"] in {"running", "queued", "uncertain"} for j in jobs):
+                continue
+            if jobs and jobs[0]["status"] == "failed" and jobs[0]["id"] != project.get("auto_ack"):
+                waiting = "The last job failed. Review its error; retry manually or explicitly run until review again."
+            else:
+                kind, target, waiting = self.next_stage(project)
+                if kind:
+                    try:
+                        self.queue(project, kind, target, {})
+                        return True
+                    except (ValueError, KeyError) as exc:
+                        waiting = str(exc)
+            if waiting != project.get("waiting"):
+                self.store.update(project["id"], project["revision"], lambda p: p.update(waiting=waiting))
+                return True
+        return False

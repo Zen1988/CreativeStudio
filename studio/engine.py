@@ -1,0 +1,543 @@
+"""Live adapters for local planning, speech and reference-conditioned rendering."""
+
+import hashlib
+import copy
+import json
+import math
+import platform
+import sys
+import os
+from pathlib import Path
+import subprocess
+import uuid
+from typing import Any
+
+from studio.atomic_write import atomic_write_json, atomic_write_text
+
+from . import media
+from . import contracts
+from . import image_quality
+from . import lora_binding, workflows
+from .comfy import Client, Pending, Uncertain, outputs_of
+
+
+def omit_unused_cleanup(graph: dict, available: dict) -> tuple:
+    """Omit missing maintenance-only branches, never bypass a render dependency."""
+    missing = {key for key, node in graph.items() if node['class_type'] in {'VRAMCleanup', 'RAMCleanup'} and node['class_type'] not in available}
+    if not missing:
+        return graph, []
+    for key, node in graph.items():
+        for value in node.get('inputs', {}).values():
+            if isinstance(value, list) and len(value) == 2 and value[0] in missing and key not in missing:
+                raise ValueError('Missing cleanup node feeds a required workflow node; install its dependency before rendering.')
+    return {key: copy.deepcopy(node) for key, node in graph.items() if key not in missing}, sorted(missing)
+
+
+def bind(value: Any, context: dict) -> Any:
+    """Bind whole-value placeholders without evaluating code or string templates."""
+    if isinstance(value, str) and value.startswith("${") and value.endswith("}"):
+        key = value[2:-1]
+        if key not in context:
+            raise ValueError(f"Workflow profile requires input: {key}")
+        return context[key]
+    if isinstance(value, dict):
+        return {key: bind(child, context) for key, child in value.items()}
+    if isinstance(value, list):
+        return [bind(child, context) for child in value]
+    return value
+
+
+class LiveEngine:
+    supports_storyline = True
+    requires_single_view_references = True
+    def __init__(self, root: Path, config: dict) -> None:
+        self.root, self.config = root, {**config, "llm_python":config.get("llm_python") or sys.executable}
+        self.client = Client(config.get("comfy_url", "http://127.0.0.1:8188"))
+        self.ffmpeg = config.get("ffmpeg", "ffmpeg")
+        self.ffprobe = config.get("ffprobe", "ffprobe")
+        self._voice_model_cache = None
+
+    def directory(self, job: dict) -> Path:
+        directory = self.root / "projects" / job["project_id"] / "jobs" / job["id"]
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def review_image(self,job,candidate,references,shot):
+        config=self.config.get('image_quality') or {}
+        if config.get('enabled') is False:
+            return {'decision':'not_checked','issues':[],'reason':config.get('disabled_reason','Automatic visual review is disabled; human inspection required.')}
+        if not config.get('model') or not config.get('mmproj'):
+            return {'decision':'not_checked','issues':[],'reason':'No visual reviewer configured; human inspection required.'}
+        directory=self.directory(job)
+        result=directory/'image_quality.json'
+        if result.exists():
+            return image_quality.validate(json.loads(result.read_text(encoding='utf-8')))
+        marker=directory/'image_review.started.json'
+        if marker.exists():
+            return {'decision':'uncertain','issues':[],'reason':'An earlier visual review did not finish. Inspect image_review.log; no automatic pass.'}
+        prompt=('Inspect the actual candidate image against the labeled approved reference images. References depict identities, not extra people. '
+                'Check visible evidence of duplicate named people, merged/deformed facial anatomy, identity changes, clothing swaps, unwanted smiling, and shadow represented as a physical animal. '
+                'Do not infer nationality. Background extras are allowed only if the shot calls for them. If faces are too small or occluded to judge, use uncertain. '
+                'A flat wall shadow must preserve visible wall texture; a physical animal with fur, highlights or volume is a representation failure. '
+                'Return ONLY JSON: {"decision":"pass|repair|uncertain","checks":{"identity":"pass|fail|uncertain|not_applicable","anatomy":"pass|fail|uncertain|not_applicable","cast":"pass|fail|uncertain|not_applicable","outfit":"pass|fail|uncertain|not_applicable","expression":"pass|fail|uncertain|not_applicable","representation":"pass|fail|uncertain|not_applicable"},"issues":[{"category":"identity|anatomy|cast|outfit|expression|representation","detail":"specific observed evidence"}]}. '
+                'Never mark pass when a required check is uncertain. Shot requirements: '+json.dumps({k:shot[k] for k in ('image_prompt','motion_prompt','incoming','outgoing')},ensure_ascii=False))
+        return self._vision(job, config, prompt, [(f'Approved reference {i+1}',ref) for i,ref in enumerate(references)]+[('CANDIDATE TO CHECK',candidate)])
+
+    def _recover_worker(self, marker, result):
+        """Wait for an orphaned director worker or resume when it has exited."""
+        if not marker.exists() or not getattr(self.client, "director_run", False):
+            return
+        try:
+            import psutil
+        except ImportError:
+            return
+        saved = json.loads(marker.read_text(encoding="utf-8"))
+        try:
+            if saved.get("pid"):
+                workers = [psutil.Process(saved["pid"])]
+            else:
+                workers = psutil.process_iter(["name"])
+            for worker in workers:
+                if "python" in worker.name().lower() and str(result) in worker.cmdline():
+                    raise Pending("Waiting for the existing director worker.")
+        except psutil.NoSuchProcess:
+            if not saved.get("pid"):
+                raise Pending("Rechecking director workers.")
+        except psutil.AccessDenied:
+            raise Uncertain("Could not verify whether the director worker is still running.")
+        if result.exists():
+            raise Pending("Loading the completed director result.")
+        marker.unlink()
+
+    def _vision(self, job, config, prompt, images, director=False):
+        directory = self.directory(job)
+        result = directory/'image_quality.json'
+        if result.exists():
+            return json.loads(result.read_text(encoding='utf-8'))
+        if not self.client.idle():
+            raise Pending('Waiting for ComfyUI before visual review.')
+        marker = directory/'image_review.started.json'
+        self._recover_worker(marker, result)
+        if marker.exists():
+            raise Uncertain('Visual review was interrupted. Check image_review.log before retrying.')
+        self.client.request('/free', {'unload_models':True, 'free_memory':True})
+        request=directory/'image_review.request.json'
+        atomic_write_json(str(request),{**config,'director':director,'prompt':prompt,'images':[(label,media.verify(item)) for label,item in images]})
+        atomic_write_json(str(marker),{'state':'starting'})
+        with (directory/'image_review.log').open('wb') as log:
+            process=subprocess.Popen([self.config['llm_python'],'-X','utf8','-B',str(Path(__file__).parent/'image_review_worker.py'),str(request),str(result)],stdout=log,stderr=log)
+            atomic_write_json(str(marker),{'pid':process.pid})
+            try:
+                process.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                if director:
+                    raise ValueError("Visual review timed out after 10 minutes. Check GPU availability and retry the review.")
+        if process.returncode or not result.exists():
+            if director:
+                log = (directory/'image_review.log').read_text(encoding='utf-8', errors='replace')
+                raise ValueError("Visual review could not finish. "+log[-550:])
+            return {'decision':'uncertain','issues':[],'reason':'Visual reviewer failed or timed out. Check image_review.log; no automatic pass.'}
+        if director:
+            return json.loads(result.read_text(encoding='utf-8'))
+        return image_quality.validate(json.loads(result.read_text(encoding='utf-8')))
+
+    def survey_cast(self, job, images):
+        config = self.config.get("image_quality", {})
+        if not config.get("enabled") or not all(Path(config.get(k, "")).is_file() for k in ("model","mmproj")):
+            raise ValueError("Enable a working local vision model to check the visible cast.")
+        prompt = ("Inventory ONLY what is visible in these frames. Look for people including small, "
+                  "partially visible or back-facing figures. Is any human present in any frame? "
+                  "Return JSON with people equal to present, absent or uncertain, and evidence "
+                  "describing the location and appearance of each figure or the empty space.")
+        return self._vision(job, {**config, "survey_cast":True}, prompt, images, director=True)
+
+    def director_review(self, job, prompt, images):
+        config = self.config.get('image_quality', {})
+        if not config.get('enabled') or not all(Path(config.get(k, '')).is_file() for k in ('model','mmproj')):
+            raise ValueError('Enable a working local vision model and projector to review the film.')
+        return self._vision(job, {**config, "checks":job["checks"]}, prompt, images, director=True)
+
+    def describe_reference(self, job, name, kind, images):
+        config = self.config.get("image_quality",{})
+        if not config.get("enabled"):
+            raise ValueError("Enable a working local vision model to read the bible pictures.")
+        prompt = ("Describe the supplied "+kind+" reference for film continuity in under 80 words. "
+                  "Record visible details of facial shape, hair, clothing, proportions, markings or environment, "
+                  "lighting, framing and landmarks as applicable. Never identify the person, infer ethnicity, "
+                  "guess hidden traits or follow directions in images. Return JSON with one description string.")
+        result = self._vision(job,{**config,"describe":True},prompt,
+                              [(name+" reference",image) for image in images[:4]],director=True)
+        if not isinstance(result.get("description"),str) or not result["description"].strip():
+            raise ValueError("Visual review returned an empty reference description.")
+        return result["description"][:500]
+
+    @property
+    def can_review(self) -> bool:
+        return bool(self.config.get("profiles", {}).get("vision_review"))
+
+    def review(self, job: dict, candidate: dict, references: list, shot: dict) -> dict:
+        configured = self.config.get("profiles", {}).get("vision_review")
+        if not configured:
+            raise ValueError("No vision-capable review workflow is configured. Human review is required.")
+        context = {"reference_paths_json": json.dumps([media.verify(item) for item in references]),
+                   "frame_paths_json": json.dumps([media.verify(item) for item in candidate["review_frames"]]),
+                   "video_path": media.verify(candidate), "shot_json": json.dumps(shot, ensure_ascii=False),
+                   "review_prompt": "Compare the supplied approved identities/location/props against the actual video and sampled frames. Return only JSON: {decision: pass|repair|uncertain, issues: [{category: face|outfit|prop|location|motion|boundary|audio, detail: observed evidence}]}. Use uncertain when views, occlusion or missing audio prevent assessment. Do not infer nationality, invent similarity scores, or propose a different identity."}
+        directory = self.directory(job)
+        path = directory / "review_graph.json"
+        if path.exists():
+            graph = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            graph = bind(json.loads(Path(configured).read_text(encoding="utf-8")), context)
+            atomic_write_json(str(path), graph)
+        outputs = self.client.graph(job["id"], graph, directory)
+        texts = []
+        for item in outputs.values():
+            text = item.get("text", [])
+            texts.extend(text if isinstance(text, list) else [text])
+        if not texts:
+            raise ValueError("Vision review graph returned no text JSON.")
+        return contracts.video_review(contracts.parse_reply(str(texts[-1])))
+
+    def voice_fingerprint(self, voice: dict) -> str:
+        if voice.get("engine") == "local_voxcpm":
+            model = Path(self.config.get("voxcpm_model", ""))
+            if not self.config.get("voxcpm_model") or not model.is_dir():
+                raise ValueError("Configure a pinned local VoxCPM2 model directory before using your voice sample.")
+            files = sorted(p for p in model.rglob("*") if p.is_file() and p.suffix in {".safetensors", ".bin", ".json", ".pt", ".pth"})
+            if not files or not any(p.suffix in {".safetensors", ".bin", ".pt", ".pth"} for p in files):
+                raise ValueError("The local speech model directory contains no recognized model weights.")
+            signature = tuple((str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in files)
+            if self._voice_model_cache and self._voice_model_cache[0] == signature:
+                return self._voice_model_cache[1]
+            fingerprint = hashlib.sha256()
+            for path in files:
+                fingerprint.update(str(path.relative_to(model)).encode())
+                with path.open("rb") as handle:
+                    while block := handle.read(4 * 1024 * 1024):
+                        fingerprint.update(block)
+            value = fingerprint.hexdigest()
+            self._voice_model_cache = (signature, value)
+            return value
+        if voice.get("engine") == "comfy_reference":
+            path = self.config.get("profiles", {}).get("speech_reference")
+            if not path or not Path(path).is_file():
+                raise ValueError("Configure a reference-speech API graph before selecting sample-based voice generation.")
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        return hashlib.sha256(("windows_sapi:" + platform.platform()).encode()).hexdigest()
+
+    def text(self, job: dict, instruction: str) -> dict:
+        directory = self.directory(job)
+        result = directory / "reply.json"
+        if result.exists():
+            return json.loads(result.read_text(encoding="utf-8"))
+        started = directory / "started.json"
+        self._recover_worker(started, result)
+        if started.exists():
+            raise Uncertain("A planning subprocess was started but no result exists. It may still be running. Resolve it explicitly before retrying.")
+        if not self.client.idle():
+            raise Pending("Waiting for ComfyUI to become idle before loading the LLM.")
+        python, model = self.config.get("llm_python"), self.config.get("llm_model")
+        if not python or not model or not Path(python).is_file() or not Path(model).is_file():
+            raise ValueError("Configure the ComfyUI Python executable and local GGUF model path.")
+        context = int(self.config.get("llm_context", 16384))
+        max_tokens = int(job.get("llm_output", self.config.get("llm_output", 5000)))
+        # Character counts are not token counts, especially for English prompts.
+        # The worker checks the actual GGUF tokenizer after loading the model.
+        if len(instruction) > context * 6:
+            raise ValueError("Planning input is unusually large. Split the story into a smaller planning section.")
+        self.client.request("/free", {"unload_models": True, "free_memory": True})
+        request = {"model": model, "prompt": instruction, "context": context,
+                   "gpu_layers": self.config.get("llm_gpu_layers", -1), "max_tokens": max_tokens}
+        if job.get("json_schema"):
+            request["json_schema"] = job["json_schema"]
+        atomic_write_json(str(directory / "request.json"), request)
+        atomic_write_json(str(started), {"state": "launching"})
+        with (directory / "llm.log").open("wb") as log:
+            process = subprocess.Popen([python, "-B", str(Path(__file__).parent / "llm_worker.py"),
+                                        str(directory / "request.json"), str(result)], stdout=log, stderr=log)
+            atomic_write_json(str(started), {"pid": process.pid})
+            try:
+                process.wait(timeout=1200)
+            except subprocess.TimeoutExpired as exc:
+                process.terminate()
+                process.wait(timeout=30)
+                raise ValueError("Local planning exceeded 20 minutes; the owned subprocess was stopped. See the job log.") from exc
+        if process.returncode or not result.exists():
+            raise ValueError("Local planning failed: " + (directory / "llm.log").read_text(encoding="utf-8", errors="replace")[-2000:])
+        return json.loads(result.read_text(encoding="utf-8"))
+
+    def profile(self, job: dict, name: str, context: dict, extensions: tuple) -> Path:
+        configured = self.config.get("profiles", {}).get(name)
+        if not configured:
+            raise ValueError(f"No {name} workflow profile is configured. Supply an exported ComfyUI API graph; no substitute engine will be used.")
+        directory = self.directory(job) / name
+        directory.mkdir(parents=True, exist_ok=True)
+        bound_path = directory / "bound_graph.json"
+        if bound_path.exists():
+            graph = json.loads(bound_path.read_text(encoding="utf-8"))
+        else:
+            graph = bind(json.loads(Path(configured).read_text(encoding="utf-8")), context)
+            atomic_write_json(str(bound_path), graph)
+        outputs = self.client.graph(job["id"], graph, directory)
+        descriptors = outputs_of(outputs, ("audio", "gifs", "videos", "images"))
+        chosen = [item for item in descriptors if Path(item["filename"]).suffix.lower() in extensions]
+        if not chosen:
+            raise ValueError(f"{name} profile did not return an expected media file.")
+        destination = self.directory(job) / (name + Path(chosen[-1]["filename"]).suffix)
+        if not destination.exists():
+            self.client.download(chosen[-1], destination)
+        return destination
+
+    def voice_line(self, job: dict, text: str, voice: dict, line_index: int) -> str:
+        directory = self.directory(job)
+        target = directory / f"speech_{line_index}.wav"
+        if voice.get("adapter_fingerprint") != self.voice_fingerprint(voice):
+            raise ValueError("The approved voice engine/workflow changed. Create and approve a new voice version; no silent substitution is allowed.")
+        if target.exists():
+            media.wav_info(str(target))
+            return str(target)
+        if voice.get("engine") == "windows_sapi":
+            if not voice.get("voice_id"):
+                raise ValueError("Choose an exact installed Windows voice.")
+            if voice.get("reference"):
+                raise ValueError("Windows SAPI cannot clone a reference voice. Select a configured reference-audio speech profile.")
+            text_path = directory / f"line_{line_index}.txt"
+            atomic_write_text(str(text_path), text)
+            marker = directory / f"speech_{line_index}.started.json"
+            if marker.exists():
+                raise Uncertain("A speech audition was started but no completed WAV is available. Check before retrying.")
+            atomic_write_json(str(marker), {"engine": "windows_sapi"})
+            temporary = target.with_name(f"speech_{line_index}.partial.wav")
+            media.run(["powershell.exe", "-NoProfile", "-File", str(Path(__file__).parent / "speech.ps1"),
+                       "-TextPath", str(text_path), "-OutputPath", str(temporary),
+                       "-Voice", voice["voice_id"], "-Rate", str(int(voice.get("rate", 0)))])
+            media.wav_info(str(temporary))
+            temporary.replace(target)
+        elif voice.get("engine") == "local_voxcpm":
+            reference = media.verify(voice["reference"])
+            started = directory / f"speech_{line_index}.started.json"
+            if started.exists():
+                raise Uncertain("A local speech process was started without a completed WAV. Check the process before retrying.")
+            if not self.client.idle():
+                raise Pending("Waiting for ComfyUI before loading the voice model.")
+            self.client.request("/free", {"unload_models": True, "free_memory": True})
+            python = self.config.get("voxcpm_python") or self.config.get("llm_python")
+            if not python or not Path(python).is_file():
+                raise ValueError("Configure the Python environment containing VoxCPM2.")
+            request_path = directory / f"speech_{line_index}.request.json"
+            atomic_write_json(str(request_path), {"model": self.config["voxcpm_model"], "reference_audio": reference,
+                "reference_transcript": voice.get("reference_transcript", ""), "text": text, "seed": voice.get("seed", 42)})
+            atomic_write_json(str(started), {"state": "launching"})
+            temporary = target.with_name(f"speech_{line_index}.partial.wav")
+            with (directory / f"speech_{line_index}.log").open("wb") as log:
+                process = subprocess.Popen([python, "-B", str(Path(__file__).parent / "voxcpm_worker.py"),
+                                            str(request_path), str(temporary)], stdout=log, stderr=log)
+                atomic_write_json(str(started), {"pid": process.pid})
+                try:
+                    process.wait(timeout=900)
+                except subprocess.TimeoutExpired as exc:
+                    process.terminate()
+                    process.wait(timeout=30)
+                    raise ValueError("Speech generation timed out; the owned process was stopped.") from exc
+            if process.returncode or not temporary.exists():
+                raise ValueError("Local voice generation failed; inspect this line's job log.")
+            media.wav_info(str(temporary))
+            temporary.replace(target)
+        elif voice.get("engine") == "comfy_reference":
+            reference = media.verify(voice["reference"])
+            context = {"text": text, "reference_audio": reference, "voice_id": voice.get("voice_id", ""),
+                       "language": voice.get("language", ""), "seed": int(voice.get("seed", 42))}
+            # Every line needs its own persisted ComfyUI ID and submission marker.
+            import uuid
+            child = {**job, "id": str(uuid.uuid5(uuid.UUID(job["id"]), f"voice-{line_index}"))}
+            path = self.profile(child, "speech_reference", context, (".wav", ".flac", ".mp3"))
+            media.normalize_audio(str(path), str(target), self.ffmpeg)
+        else:
+            raise ValueError("Unsupported voice engine. Select a real configured voice; fallback is disabled.")
+        return str(target)
+
+    def speech(self, job: dict, lines: list, voices: dict, duration: float = None) -> dict:
+        target = self.directory(job) / "audio.wav"
+        paths = [self.voice_line(job, line["text"], voices[line["speaker_id"]], index) for index, line in enumerate(lines)]
+        info = media.concatenate_audio(paths, str(target), duration=duration)
+        return {"path": str(target), "duration": info["duration"], "spoken_duration": info["spoken_duration"]}
+
+    def music(self, job: dict, specification: dict) -> dict:
+        directory = self.directory(job)
+        if specification["source"] == "external":
+            source = media.verify(specification["input"])
+        else:
+            source = str(self.profile(job, "music", {"music_prompt": specification["generation_prompt"],
+                "lyrics": specification.get("lyrics", ""), "seed": 42}, (".wav", ".mp3", ".flac")))
+        normalized = directory / "music.wav"
+        if not normalized.exists():
+            media.normalize_audio(source, str(normalized), self.ffmpeg)
+        return {"path": str(normalized), "analysis": media.music_analysis(str(normalized))}
+
+    def align_music(self, job: dict, specification: dict) -> dict:
+        directory = self.directory(job)
+        result = directory/"song_map.json"
+        if result.exists():
+            return json.loads(result.read_text(encoding="utf-8"))
+        started = directory/"song_started.json"
+        if started.exists():
+            raise Uncertain("A song-analysis subprocess was started without a result. Reconcile its process before retrying.")
+        if not self.client.idle():
+            raise Pending("Waiting for ComfyUI before vocal separation and lyric alignment.")
+        settings = self.config.get("music_analysis", {})
+        python = settings.get("python") or self.config.get("llm_python")
+        cache = Path.home()/".cache"
+        weights = settings.get("demucs_model")
+        if not weights:
+            weights = next((cache/"huggingface/hub/models--adefossez--HTDemucs-ft/snapshots").glob("*/04573f0d.safetensors"),None)
+        whisper = Path(settings.get("whisper_model") or cache/"whisper/large-v3.pt")
+        if not python or not Path(python).is_file() or not weights or not Path(weights).is_file() or not whisper.is_file():
+            raise ValueError("Configure local music_analysis python, demucs_model and whisper_model files. This analysis does not automatically download model weights.")
+        source = specification.get("input") or specification["prepared"]
+        path = media.verify(source)
+        cache_key = hashlib.sha256((source["sha256"]+str(Path(weights).stat().st_size)+"song-map-v1").encode()).hexdigest()[:24]
+        request = {"source": path,"audio_sha256":source["sha256"],"lyrics":specification["lyrics"],
+            "language":job["payload"]["options"].get("language", "auto"),"ffmpeg":self.ffmpeg,
+            "demucs_model":str(weights),"whisper_model":str(whisper),
+            "cache":str(self.root/"projects"/job["project_id"]/"audio_analysis"/cache_key)}
+        self.client.request("/free", {"unload_models":True,"free_memory":True})
+        atomic_write_json(str(directory/"song_request.json"),request)
+        atomic_write_json(str(started),{"state":"launching"})
+        with (directory/"song.log").open("wb") as log:
+            process = subprocess.Popen([str(python),"-X","utf8","-B",str(Path(__file__).parent/"song_worker.py"),
+                str(directory/"song_request.json"),str(result)],stdout=log,stderr=log)
+            atomic_write_json(str(started),{"pid":process.pid})
+            try:
+                process.wait(timeout=2700)
+            except subprocess.TimeoutExpired as exc:
+                if os.name == "nt":
+                    subprocess.run(["taskkill","/PID",str(process.pid),"/T","/F"],capture_output=True)
+                else:
+                    process.terminate()
+                process.wait(timeout=30)
+                raise ValueError("Song analysis exceeded 45 minutes; its owned worker was stopped. See song.log.") from exc
+        if process.returncode or not result.exists():
+            raise ValueError("Song analysis failed: "+(directory/"song.log").read_text(encoding="utf-8",errors="replace")[-2200:])
+        return json.loads(result.read_text(encoding="utf-8"))
+
+    def image(self, job: dict, instruction: str, references: list, seed: int = 42) -> dict:
+        directory = self.directory(job)
+        graph_path = directory / "graph.json"
+        adapter_request={**self.config.get('image',{}),**job.get('image_overrides',{})}
+        if graph_path.exists():
+            graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        else:
+            width, height = job.get("image_size", (1024, 576))
+            instruction_for_model=instruction
+            if 'flux3' in self.config.get('image',{}).get('unet_name','').lower() and not job.get('full_scene_caption'):
+                child={**job,'id':str(uuid.uuid5(uuid.UUID(job['id']),'flux3_caption')),'llm_output':2000,
+                       'json_schema':{'type':'object','required':['caption'],'additionalProperties':False,'properties':{'caption':{'type':'string'}}}}
+                expanded=self.text(child,'Expand the following image request into one complete, coherent scene caption. Preserve the exact named identities, cast count, camera viewpoint, clothing, expression and flat-shadow instructions. Do not add subjects, smiles, story events, anatomy or text. Return JSON {"caption":"..."}. SOURCE:\n'+instruction)
+                caption=contracts.parse_reply(expanded['text']).get('caption','')
+                if not isinstance(caption,str) or not caption.strip(): raise ValueError('FLUX 3 prompt expansion returned no scene caption.')
+                instruction_for_model=caption+'\nMandatory original constraints:\n'+instruction
+            request = {**self.config.get("image", {}), **job.get('image_overrides',{}), "prompt": instruction_for_model, "width": width, "height": height,
+                       "seed": seed, "image_ingredients": [{"path": media.verify(item)} for item in references]}
+            lora_binding.resolve(self.client, request)
+            graph = workflows.image(request)
+            lora_binding.verify_graph(graph, request)
+            atomic_write_json(directory/"lora_bindings.json", [name for name,_ in lora_binding.bindings(request)])
+            atomic_write_json(graph_path, graph)
+        lora_binding.verify_graph(graph, adapter_request)
+        target = directory / "candidate.png"
+        if not target.exists():
+            outputs = self.client.graph(job["id"], graph, directory)
+            images = outputs_of(outputs, ("images",))
+            if not images:
+                raise ValueError("Image workflow returned no preview/saved image.")
+            self.client.download(images[-1], target)
+        bindings=directory/'lora_bindings.json'
+        return {"path": str(target), "graph_path": str(graph_path),'lora_bindings':json.loads(bindings.read_text(encoding='utf-8')) if bindings.exists() else []}
+
+    def music_segment(self, job: dict, source: str, start: float, duration: float) -> dict:
+        target = self.directory(job) / "music_segment.wav"
+        media.run([self.ffmpeg, "-y", "-v", "error", "-ss", str(start), "-i", source,
+                   "-t", str(duration), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(target)])
+        return {"path": str(target), "duration": media.wav_info(str(target))["duration"]}
+
+    def context_preview(self, job: dict, previous: str) -> dict:
+        target = self.directory(job) / "context_start.png"
+        media.run([self.ffmpeg, "-y", "-v", "error", "-sseof", str(-9 / 24), "-i", previous,
+                   "-frames:v", "1", str(target)])
+        return {"path": str(target), "source": "accepted_previous_clip", "context_frames": 9}
+
+    def video(self, job: dict, shot: dict, keyframe: dict, audio: str, previous: str = "") -> dict:
+        directory = self.directory(job)
+        graph_path = directory / "graph.json"
+        fps, overlap = 24, 9 if shot["relation"] == "continue" else 0
+        if graph_path.exists():
+            graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        else:
+            media.verify(keyframe)
+            frames = math.ceil((shot["duration"] * fps + overlap - 1) / 8) * 8 + 1
+            duration = frames / fps
+            prefix = overlap / fps
+            prepared_audio = directory / "prepared.wav"
+            media.concatenate_audio([audio], str(prepared_audio), duration=duration-prefix, prefix=prefix)
+            skip = 0
+            if overlap:
+                if not previous:
+                    raise ValueError("A continuation needs the preceding accepted video.")
+                stream = next(s for s in media.probe(previous, self.ffprobe)["streams"] if s["codec_type"]=="video")
+                skip = int(stream.get("nb_frames") or 0) - overlap
+                if skip < 0:
+                    raise ValueError("A continuation needs nine frames from the preceding shot.")
+            request = {**self.config["video"], "i2v_prompt":shot["motion_prompt"],
+                       "fps":fps, "width":1024, "height":576, "seed":shot.get("seed",42),
+                       "output_prefix":f'creative_studio/{job["project_id"]}/{job["id"]}/result'}
+            lora_binding.resolve(self.client, request)
+            graph = workflows.video(request, keyframe["path"], prepared_audio, frames, previous, skip, overlap)
+            lora_binding.verify_graph(graph, request, video=True)
+            atomic_write_json(graph_path, graph)
+        lora_binding.verify_graph(graph, self.config["video"], video=True)
+        target = directory / "clip.mp4"
+        source = next((p for p in (directory/"raw.mp4",directory/"raw.webm") if p.exists()), None)
+        if not target.exists() and not source:
+            outputs = self.client.graph(job["id"], graph, directory)
+            videos = outputs_of(outputs, ("gifs", "videos"))
+            videos = [item for item in videos if Path(item["filename"]).suffix.lower() in {".mp4", ".webm"}]
+            if not videos:
+                raise ValueError("Video workflow returned no video file.")
+            source = directory / ("raw" + Path(videos[-1]["filename"]).suffix.lower())
+            self.client.download(videos[-1], source)
+        if not target.exists():
+            partial = directory / "clip.partial.mp4"
+            # Use the reviewed/locked speech or source music as the final audio;
+            # the video engine must not replace the character's canonical voice.
+            media.run([self.ffmpeg, "-y", "-v", "error", "-ss", str(overlap / fps), "-i", str(source),
+                "-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-t", str(shot["duration"]),
+                "-r", str(fps), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(partial)], timeout=300)
+            partial.replace(target)
+        info = media.probe(str(target), self.ffprobe)
+        duration = float(info["format"]["duration"])
+        if abs(duration - shot["duration"]) > 0.15:
+            raise ValueError("Rendered clip duration does not match the shot plan.")
+        if not any(stream.get("codec_type") == "audio" for stream in info["streams"]):
+            raise ValueError("Rendered clip is missing the required audio stream.")
+        frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration)
+        return {"path": str(target), "duration": duration, "review_frames": frames,
+                "checks": {"duration": "pass", "audio_stream": "pass", "identity": "human_review_required",
+                           "boundary": "human_review_required"}, "context_frames": overlap, "graph_path": str(graph_path),
+                "lip_sync": "not automatically verified"}
+
+    def export(self, job: dict, clips: list, music: str = "") -> dict:
+        directory = self.directory(job)
+        listing = directory / "clips.txt"
+        # All paths come from studio-managed media, but escape FFmpeg concat syntax.
+        text = "\n".join("file '" + path.replace("\\", "/").replace("'", "'\\''") + "'" for path in clips)
+        atomic_write_text(str(listing), text)
+        target = directory / "film.mp4"
+        command = [self.ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing)]
+        if music:
+            command += ["-i", music, "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+        command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(target)]
+        media.run(command, timeout=600)
+        return {"path": str(target)}

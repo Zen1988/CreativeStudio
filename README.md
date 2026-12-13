@@ -1,0 +1,99 @@
+# Creative Studio
+
+Creative Studio is a local filmmaking app for turning a story, song and visual references into a sequence of reviewed shots. It builds FLUX and LTX graphs in Python and sends them straight to ComfyUI on the same machine. You can run it without VRGameDevGirl or Creative Vault.
+
+**Start with a short test.** Download the [editable film bible](studio/web/film-bible.docx), add pictures under the matching headings, and open **New production**. For a writing partner, add the template to a ChatGPT Project and paste the [project instructions](studio/web/ChatGPT-Project-Instructions.md) into its instructions. Replace the example story with your own. Review the resulting DOCX and the import preview before publishing any reference.
+
+## Prerequisites
+
+| Component | What to prepare |
+| --- | --- |
+| Studio | Windows 11 is the primary test environment. Use Python 3.10 or newer, Pillow and psutil. The Windows launcher uses PowerShell. |
+| Rendering | A local ComfyUI instance serving its API on 127.0.0.1, usually port 8188. Both processes need access to the same files. |
+| Nodes | ComfyUI core with the FLUX and LTX nodes used below, ComfyUI-VideoHelperSuite and ComfyUI-KJNodes. Install these two node packs in ComfyUI and restart it when idle. |
+| Media | FFmpeg and FFprobe on PATH or configured by full executable path. The build needs H.264 encoding with libx264 and AAC. |
+| Planning | A local instruction-following GGUF model and a compatible llama-cpp-python build in the worker Python environment. |
+| Director review | A vision-capable Gemma 4 GGUF, its matching mmproj GGUF and a llama-cpp-python build that exposes Gemma4ChatHandler. Set image_quality.enabled to true. |
+| Hardware | The live FLUX 3 and LTX 2.5 tests ran on an NVIDIA RTX 5090 Laptop GPU with CUDA. Model size, system memory, offloading and storage speed affect startup and generation. No minimum VRAM guarantee is implied. |
+
+Studio reads DOCX and basic RTF directly. You can edit the template in Microsoft Word. Office software is optional for the importer.
+
+## Install and run
+
+From the directory containing this file, use PowerShell.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item -LiteralPath studio/config.example.json -Destination studio/config.local.json
+```
+
+Create the local configuration once. Keep it private. Install your preferred compatible llama-cpp-python build in the worker environment. If you already have a working ComfyUI Python environment with that package, set `llm_python` to its full executable path. An empty value uses Studio's Python. Set `llm_model`, `image_quality.model` and `image_quality.mmproj` to full local paths. JSON paths can use forward slashes.
+
+Start ComfyUI, then double-click **Start Creative Studio.cmd** or run the following commands.
+
+```powershell
+.\.venv\Scripts\python.exe -m studio.preflight --config studio/config.local.json
+.\.venv\Scripts\python.exe -m studio --config studio/config.local.json --data studio_data --port 8767
+```
+
+Open [Studio on localhost](http://127.0.0.1:8767/). The stock launcher can start Comfy Desktop if installed. For a different local API port change `comfy_url`. If another Studio already uses 8767, select a separate port and library. Keep only one production active on a shared GPU.
+
+### Setup diagnostics
+
+**Setup** runs on page load and after ComfyUI reconnects. **Check again** refreshes the results. It checks local tools and worker packages, inspects the node registry, validates graph connections and compares the requested filenames to each loader's choices. Missing items show the config setting, model folder or node pack. Offline models appear as unverified. The check never queues a prompt, downloads weights or substitutes a model. Restart Studio after editing the configuration.
+
+### Model files
+
+These are the filenames for the example configuration. Put them under the corresponding ComfyUI model folders or use existing registered paths. Subfolders must match the loader's displayed names. Obtain compatible weights from their publishers under their applicable terms. Weights are excluded from this project.
+
+| Setting | ComfyUI models folder | Example filename |
+| --- | --- | --- |
+| image.unet_name | diffusion_models | flux-2-klein-4b-fp8.safetensors |
+| image.clip_name | text_encoders | qwen_3_4b.safetensors |
+| image.vae_name | vae | flux2-vae.safetensors |
+| video.diffusion_model_name | diffusion_models | ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors |
+| video.clip_name1 | text_encoders | gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors |
+| video.vae_name | vae | ltx-2.5-video-vae-bf16.safetensors |
+| video.audio_vae_name | vae | ltx-2.5-audio-vae-bf16.safetensors |
+| video.upscale_model_name | latent_upscale_models | ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors |
+
+For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3vl_4b_bf16.safetensors` and the FLUX 2 VAE. Studio selects the corresponding CLIP type, Euler sampler and 16-step schedule. The built-in video path supports the LTX 2.5 diffusion model with separate video and audio VAEs, two sampling passes and a 2× latent upscaler.
+
+### Optional features
+
+- **Music with supplied lyrics** uses local HTDemucs and Whisper weights, stable-ts, openai-whisper, PyTorch, numpy, soundfile, safetensors and demucs. See [music analysis](studio/MUSIC_ANALYSIS.md). An instrumental track does not need lyric alignment.
+- **Voice** supports installed Windows voices. A reference voice requires a separate local VoxCPM2 environment with torch, torchaudio, CUDA and a model directory. See [voice and production settings](studio/README.md).
+- **Character LoRAs** use ComfyUI's LoraLoaderModelOnly and registered filenames in models/loras. Training needs a separate AI Toolkit installation with a verified revision and compatible base weights. The optional Studio bridge can refresh the model list. Leave refresh_bridge off unless you installed the bridge.
+- **Chinese titles** use a font with the requested glyphs. Configure calligraphy_font or label_font if the Windows defaults are missing. Studio composites exact text on the exported film. It cannot guarantee correct lettering generated within scenery.
+
+## Direct a film
+
+1. Choose silent, dialogue or music mode. Import a bible or enter a story. Supply the audio in Studio for music mode. Check the timing map when lyrics are included.
+2. Review each character and location. In a Character section with three inline pictures, add `Views: portrait, front, back` in the same order. Other supported views are `profile`, `three quarter` and `closeup`. Use one label per picture. Without this field Studio treats the first picture as the identity photo. A rear tracking shot uses the labelled back view first. Keep a projected shadow in its own section.
+3. Check the opening storyboard and selected references. An empty Cast field specifies an empty scene. For a tracking shot, name the character and specify “from behind”. A first-person observer is off camera.
+4. Choose **Direct and render full film**. The director reviews a keyframe before animation, then samples the start, middle and end of each clip. A failed check can trigger two retries. If the problem persists, review the evidence and change the direction or choose a compatible model.
+5. Use **Watch a take** to compare saved clips. Take 3 of 3 means the last attempt is being used. A review verdict is recorded separately. Review the assembled movie and sign off or request a retake.
+
+Checkpoints and media live under the selected library. Keep the whole directory and its path stable. On restart, the director reconciles the saved ComfyUI prompt before retrying a missing render. **Resume saved take** is available after interruption. Resume older workflows with their original installation. A new standalone cut should use a separate library with the relevant source assets. Avoid sharing one mutable library between two servers.
+
+## Test and develop
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p "test_studio_*.py" -q
+node tests/studio_lora_ui.cjs
+```
+
+The Python suite uses temporary directories, local mock servers and real FFmpeg media fixtures. Node.js is needed only for the browser code test. For a live, GPU-consuming render test on an idle machine, use a fresh output folder. Supply an additional `--guard-library` for each other Studio library that might have queued work.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m studio.smoke --output artifacts/live-test
+```
+
+The smoke test makes an original still, a reference-conditioned still, a short clip and a nine-frame continuation. A completed test writes verified.json. It does not certify actor identity or film quality. Review the actual output.
+
+The main modules are [workflow construction](studio/workflows.py), [director](studio/director.py), [engine](studio/engine.py), [setup](studio/preflight.py), [bible importer](studio/bible.py) and [browser interface](studio/web). See the [production guide](studio/README.md) for more.
+
+## Privacy and distribution
+
+Keep local configuration, libraries, portraits, recordings, logs and weights outside public commits. The app binds to loopback. Sharing material with an external writing or image service is a separate manual step. This repository includes no model weights or third-party node packs. Choose a project license before offering reuse rights. Verify the permissions for your own media and any third-party material you add.

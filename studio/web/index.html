@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="studio-token" content="TOKEN_PLACEHOLDER"><title>Creative Studio</title><link rel="stylesheet" href="/style.css"></head>
+<body><header><div><h1>Creative Studio</h1></div><select id="projects" aria-label="Open project"></select><button id="refresh">Refresh</button></header>
+<p id="connection" role="status">Checking ComfyUI connection…</p><aside id="message" role="status"></aside>
+<details id="setup"><summary id="setupSummary">Checking tools and models…</summary>
+<div class="row"><button type="button" id="checkSetup">Check again</button>
+<span class="muted">Settings are in studio/config.local.json. Restart Studio after editing.</span></div>
+<div id="setupReport" aria-live="polite"></div></details>
+<details id="newProject" open><summary>New production</summary><form id="create">
+<div class="bible-import">
+<div class="row"><h3>Import a film bible</h3><a href="/film-bible.docx" download>Download Word template</a>
+<a href="/ChatGPT-Project-Instructions.md" download>Project instructions</a><button type="button" id="copyBible">Copy instructions for ChatGPT</button></div>
+<label>Word or rich text with embedded pictures · up to 32 MB<input type="file" id="bibleFile" accept=".docx,.rtf"></label>
+<div id="biblePreview" aria-live="polite"></div>
+<label id="publishBible" hidden><input id="publishReferences" type="checkbox">I reviewed the pictures and approve the pictured designs for directing. Text-only designs stay in draft.</label>
+</div>
+<label>Title<input name="title" required placeholder="My test film"></label>
+<label>Production type<select name="mode"><option value="dialogue">Story with dialogue</option><option value="silent">Silent visual story</option><option value="music">Music video</option></select></label>
+<div id="musicIntake" hidden><h3>Music comes first</h3>
+<label>Lyrics<select name="lyrics_applicable"><option value="no">Not applicable / instrumental</option><option value="yes">Lyrics apply</option></select></label>
+<label>Lyrics text<textarea name="lyrics" rows="4" placeholder="Paste exact lyrics if applicable"></textarea></label>
+<label>Music source<select name="music_source"><option value="external">Use my music file</option><option value="generate">Generate music using a configured workflow</option></select></label>
+<label>External music file path<input name="music_path" placeholder="C:\…\my-song.wav"></label>
+<label>Music generation direction<textarea name="music_prompt" rows="2"></textarea></label></div>
+<label>Story / world setting<textarea name="story" rows="7" maxlength="12000" required placeholder="Paste your test story. The first prototype accepts up to 12,000 characters."></textarea></label>
+<button type="submit" class="primary">Create production</button></form></details>
+<section id="activity" role="status" aria-live="polite"></section><main id="production"></main><section id="jobs"></section>
+<script type="module" src="/app.js"></script></body></html>
