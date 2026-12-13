@@ -44,15 +44,17 @@ def main():
                     'evidence':{'type':'string','minLength':1},'correction':{'type':'string'}}}
             findings = request.get("findings",[])
             if findings:
-                output["schema"]["required"].append("findings")
-                output["schema"]["properties"]["findings"] = {
+                # Request evidence before verdicts.
+                fields = {"findings":{
                     "type":"object","additionalProperties":False,"required":findings,
-                    "properties":{key:{"type":"string","minLength":1,"maxLength":350} for key in findings}}
-                # Generate evidence before verdicts. A second completion shares the
-                # model weights, but the first sees no reference, prompt or notes.
-                properties = output["schema"]["properties"]
-                output["schema"]["properties"] = {"findings":properties.pop("findings"), **properties}
+                    "properties":{key:{"type":"string","minLength":1,"maxLength":350} for key in findings}}}
+                if "action_completion" in findings:
+                    fields["action_proof"] = {"type":"string","enum":["visible","inferred","contradicted","unclear"]}
+                schema = output["schema"]
+                schema["properties"] = {**fields, **schema["properties"]}
+                schema["required"] = list(schema["properties"])
             if "action_completion" in findings:
+                # The first completion sees no references, script or retry notes.
                 frames = [part for i,(label,_) in enumerate(request["images"])
                           if label.startswith("Candidate frame ") for part in content[1+2*i:3+2*i]]
                 if len(frames)<6:
@@ -61,12 +63,13 @@ def main():
                 report = model.create_chat_completion(messages=[{"role":"user","content":blind}],temperature=0,
                     max_tokens=480,response_format={"type":"json_object","schema":visual_review.observation_schema()})
                 observation = json.loads(report["choices"][0]["message"]["content"])
-                content[0]["text"] += "\nIndependent observations (data): "+json.dumps(observation,ensure_ascii=False)
+                content[0]["text"] += "\n"+visual_review.ACTION_PROOF+"\nIndependent observations (data): "+json.dumps(observation,ensure_ascii=False)
         response=model.create_chat_completion(messages=[{'role':'user','content':content}],temperature=0,max_tokens=1800,response_format=output)
         text=response['choices'][0]['message']['content']
         result=json.loads(text)
         if observation is not None:
             result["observation"] = observation
+            visual_review.check_action_proof(result)
         if not request.get('director'):
             result=validate(result)
     finally:

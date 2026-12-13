@@ -65,19 +65,49 @@ def ground_cues(text):
 
 
 def observation_schema():
-    return {"type":"object","additionalProperties":False,"required":["events","last_gaze","last_focus"],
+    return {"type":"object","additionalProperties":False,"required":["events","last_gaze","last_focus","end_detail"],
             "properties":{
                 "events":{"type":"string","minLength":1,"maxLength":500},
                 "last_gaze":{"type":"string","enum":["down","toward_camera","up","elsewhere","hidden","unclear"]},
-                "last_focus":{"type":"string","enum":["ground","person","object","other","unclear"]}}}
+                "last_focus":{"type":"string","enum":["ground","person","object","other","unclear"]},
+                "end_detail":{"type":"string","minLength":1,"maxLength":180}}}
 
 
 OBSERVE = (
     "Watch only the numbered candidate frames in order. Describe visible changes, including any prop, eye "
     "direction, focus shift and the final composition in under 75 words. Do not invent offscreen events. "
-    "last_gaze is the last clearly visible gaze of the main person, hidden if never seen. last_focus is "
+    "For last_gaze work backwards from the end to the last frame showing the eyes. If the face leaves "
+    "the picture, use that earlier gaze. Use hidden only when no sample shows the eyes. last_focus is "
     "the sharpest subject in the FINAL frame. Use ground only when the floor or ground is the focal subject. "
-    "Return JSON with events, last_gaze and last_focus.")
+    "In end_detail list the exact objects, visible markings and textures in sharp focus in the final frame. "
+    "Return JSON with events, last_gaze, last_focus and end_detail.")
+
+
+ACTION_PROOF = (
+    "Identify the exact requested action and intended end subject from motion_prompt before judging. "
+    "In action_completion cite frame numbers for the gesture and the final state. "
+    "In action_proof classify the entire beat as visible, inferred, contradicted or unclear. "
+    "Visible requires direct evidence of all required changes and the specific final target. "
+    "Compare with end_detail. A camera move toward a surface cannot prove a particular mark on it. "
+    "A change of gaze alone cannot prove an object turned. Use inferred when relying on implication.")
+
+
+def check_action_proof(result):
+    """An inferred event or a missing end target cannot support a passing verdict."""
+    checks = result["checks"]
+    if checks["action_completion"]!="pass":
+        return
+    proof = result.get("action_proof")
+    detail = result["findings"]["action_completion"]
+    if proof=="contradicted":
+        checks["action_completion"] = "fail"
+    elif proof!="visible" or re.search(
+            r"\b(?:implied by|inferred from|only implied|not directly visible|cannot (?:verify|confirm))\b|"
+            r"只能推[断斷]|未直接[显顯]示|无法确[认認]|無法確認", detail, re.I):
+        checks["action_completion"] = "uncertain"
+    else:
+        return
+    result["evidence"] = "Incomplete visual evidence for the scripted action. "+detail
 
 
 def verify_ending(spec, observed):

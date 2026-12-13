@@ -14,7 +14,8 @@ class VisualReviewTests(unittest.TestCase):
     def setUp(self):
         self.spec = {"required_people":["Lin"],"face_references":["Lin"],
                      "motion_prompt":"她转过羽毛，望向一行脚印。焦点落到地上。"}
-        self.report = {"events":"Head lowers. The ground becomes sharp.","last_gaze":"down","last_focus":"ground"}
+        self.report = {"events":"Head lowers. The ground becomes sharp.","last_gaze":"down","last_focus":"ground",
+                       "end_detail":"Sharp heel prints on pavement"}
 
     def review(self, overrides=None, missing=None, temporal=True):
         def result(job,prompt,images):
@@ -56,7 +57,9 @@ class VisualReviewTests(unittest.TestCase):
         model = Mock()
         def reply(data):
             return {"choices":[{"message":{"content":json.dumps(data)}}]}
-        model.create_chat_completion.side_effect = [reply(self.report),reply({"checks":{}})]
+        model.create_chat_completion.side_effect = [reply(self.report),reply({
+            "checks":{"action_completion":"pass"},"action_proof":"visible",
+            "findings":{"action_completion":"Flipping it (implied by gaze shift)"}})]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ref,frame = root/"photo",root/"video"
@@ -72,7 +75,9 @@ class VisualReviewTests(unittest.TestCase):
             modules = {"llama_cpp":Mock(Llama=Mock(return_value=model)), "llama_cpp.llama_chat_format":Mock()}
             with patch.dict(sys.modules,modules),patch.object(sys,"argv",["worker",str(req),str(out)]),patch.object(sys,"stdout",Mock()):
                 image_review_worker.main()
-            self.assertEqual(json.loads(out.read_text())["observation"],self.report)
+            result = json.loads(out.read_text())
+            self.assertEqual(result["observation"],self.report)
+            self.assertEqual(result["checks"]["action_completion"],"uncertain")
         first,second = model.create_chat_completion.call_args_list
         blind = first.kwargs["messages"][0]["content"]
         self.assertEqual([part["text"] for part in blind[1::2]],labels)
@@ -81,6 +86,14 @@ class VisualReviewTests(unittest.TestCase):
         self.assertIn(self.report["events"],str(second.kwargs["messages"]))
         self.assertIn("findings",second.kwargs["response_format"]["schema"]["required"])
         model.close.assert_called_once()
+
+    def test_only_direct_action_proof_can_pass(self):
+        for proof,expected in (("visible","pass"),("inferred","uncertain"),("contradicted","fail"),
+                               ("unclear","uncertain"),(None,"uncertain")):
+            result = {"checks":{"action_completion":"pass"},"action_proof":proof,
+                      "findings":{"action_completion":"Frame 5 shows sharp heel prints"}}
+            visual_review.check_action_proof(result)
+            self.assertEqual(result["checks"]["action_completion"],expected)
 
     def test_original_views_available_even_when_render_slots_full(self):
         face,body = {"role":"identity_photo"},{"role":"full_body_front"}
