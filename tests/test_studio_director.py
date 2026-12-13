@@ -24,12 +24,14 @@ class FilmEngine(StoryEngine):
 
     def director_review(self, job, prompt, images):
         result = self.review_decisions.pop(0) if self.review_decisions else "pass"
+        evidence = {"findings":dict.fromkeys(job["findings"],"Frame 1 through end: stable red sleeve"),
+                    "observation":{"events":"The sleeve moves","last_focus":"person","last_gaze":"elsewhere"}}
         if result in ("action","cast"):
             checks = dict.fromkeys(job["checks"],"pass")
             checks[result]="fail"
-            return {"checks":checks, "evidence":"extra figure in frame 1" if result=="cast" else "sleeve motion",
+            return {**evidence,"checks":checks, "evidence":"extra figure in frame 1" if result=="cast" else "sleeve motion",
                     "correction":"fix sleeve"}
-        return {"checks":dict.fromkeys(job["checks"],result), "evidence":"red sleeve", "correction":"fix sleeve"}
+        return {**evidence,"checks":dict.fromkeys(job["checks"],result), "evidence":"red sleeve", "correction":"fix sleeve"}
 
     def video(self, job, shot, keyframe, audio, previous=""):
         result = super().video(job,shot,keyframe,audio,previous)
@@ -166,6 +168,35 @@ class DirectorTests(unittest.TestCase):
         self.assertNotIn("film",issue)
         self.assertEqual(issue["issue"]["id"],"shot_1")
         self.assertIn("film",self.run_job(resume=issue["job"]))
+
+    def test_retake_uses_new_render_after_active_step_without_retiming(self):
+        shots = self.studio.initialize_shots(shot_plan(False)["shots"][:2])
+        for shot in shots:
+            shot["relation"]="new_scene"
+        self.store.update(self.pid,2,lambda p:p.update(shots=shots))
+        job = self.studio.command(self.pid,dict(action="direct",revision=3))["job"]
+        path = self.engine.directory(job)/"cut.json"
+        for _ in range(20):
+            self.studio.tick()
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if state["takes"].get("shot_2",{}).get("image_pass"):
+                break
+        first = state["takes"]["shot_1"]
+        director.retake_independent(state,"shot_1",first["video"]["sha256"],"restage","look down","wrong pose")
+        director.atomic_write_json(path,state)
+        for _ in range(20):
+            Studio(self.store,self.engine).tick()
+            if self.store.job(job["id"])["status"]=="completed":
+                break
+        self.assertIn("film",self.store.job(job["id"])["result"])
+        shots = [call["shot"] for call in self.engine.video_calls]
+        self.assertEqual([s["id"] for s in shots],["shot_1","shot_2","shot_1"])
+        self.assertNotEqual(shots[0]["seed"],shots[-1]["seed"])
+        self.assertEqual(shots[0]["audio"],shots[-1]["audio"])
+        self.assertIn("look down",shots[-1]["motion_prompt"])
+        screen = director.screening(path.parent,job)
+        self.assertEqual([(c["attempt"],c["decision"]) for c in screen["clips"] if c["id"]=="shot_1"],
+                         [(1,"repair"),(2,"pass")])
 
     def test_reopen_interrupted_cut_without_spending_an_attempt(self):
         shots = self.studio.initialize_shots(shot_plan(False)["shots"])

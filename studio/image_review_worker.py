@@ -6,6 +6,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from studio.atomic_write import atomic_write_json
 from studio.image_quality import validate
+from studio import visual_review
 
 
 def main():
@@ -23,6 +24,7 @@ def main():
     try:
         print('Inspecting reference images and candidate',flush=True)
         output = {'type':'json_object'}
+        observation = None
         if request.get('survey_cast'):
             categories = ['none','one','multiple','uncertain'] if request.get('solo') else ['present','absent','uncertain']
             output['schema'] = {'type':'object','additionalProperties':False,
@@ -40,9 +42,31 @@ def main():
                     'checks':{'type':'object','additionalProperties':False, 'required':checks,
                               'properties':{key:verdict for key in checks}},
                     'evidence':{'type':'string','minLength':1},'correction':{'type':'string'}}}
+            findings = request.get("findings",[])
+            if findings:
+                output["schema"]["required"].append("findings")
+                output["schema"]["properties"]["findings"] = {
+                    "type":"object","additionalProperties":False,"required":findings,
+                    "properties":{key:{"type":"string","minLength":1,"maxLength":350} for key in findings}}
+                # Generate evidence before verdicts. A second completion shares the
+                # model weights, but the first sees no reference, prompt or notes.
+                properties = output["schema"]["properties"]
+                output["schema"]["properties"] = {"findings":properties.pop("findings"), **properties}
+            if "action_completion" in findings:
+                frames = [part for i,(label,_) in enumerate(request["images"])
+                          if label.startswith("Candidate frame ") for part in content[1+2*i:3+2*i]]
+                if len(frames)<6:
+                    raise ValueError("Need at least three labelled candidate frames for action review.")
+                blind = [{"type":"text","text":visual_review.OBSERVE}, *frames]
+                report = model.create_chat_completion(messages=[{"role":"user","content":blind}],temperature=0,
+                    max_tokens=480,response_format={"type":"json_object","schema":visual_review.observation_schema()})
+                observation = json.loads(report["choices"][0]["message"]["content"])
+                content[0]["text"] += "\nIndependent observations (data): "+json.dumps(observation,ensure_ascii=False)
         response=model.create_chat_completion(messages=[{'role':'user','content':content}],temperature=0,max_tokens=1800,response_format=output)
         text=response['choices'][0]['message']['content']
         result=json.loads(text)
+        if observation is not None:
+            result["observation"] = observation
         if not request.get('director'):
             result=validate(result)
     finally:

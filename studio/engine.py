@@ -164,7 +164,8 @@ class LiveEngine:
         config = self.config.get('image_quality', {})
         if not config.get('enabled') or not all(Path(config.get(k, '')).is_file() for k in ('model','mmproj')):
             raise ValueError('Enable a working local vision model and projector to review the film.')
-        return self._vision(job, {**config, "checks":job["checks"]}, prompt, images, director=True)
+        return self._vision(job, {**config, "checks":job["checks"], "findings":job.get("findings",[])},
+                            prompt, images, director=True)
 
     def describe_reference(self, job, name, kind, images):
         config = self.config.get("image_quality",{})
