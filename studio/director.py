@@ -563,6 +563,7 @@ def run(studio, job):
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
+            directed["body_restage"] = take.get("body_restage",False)
             directed["simplify_cast"] = take.get("simplify_cast",False)
             directed.update(keyframe=take.get("image"), audio=take["audio"])
             scene = bible.scene_for(project,index)
@@ -610,7 +611,7 @@ def run(studio, job):
                 directed["detail_review"] = True
             if not take.get(family):
                 progress(f"{stage}{family} take {attempt+1}/{limit}")
-                if family == "image" and not take.get("fresh") and shot["relation"] != "continue":
+                if family == "image" and not take.get("fresh") and not directed["body_restage"] and shot["relation"] != "continue":
                     take["image"] = shot.get("keyframe") or shot.get("candidate_image")
                     if (take["image"] and getattr(engine,"requires_single_view_references",False)
                             and not matching_references(take["image"], directed, approved, project["style"],scene)):
@@ -640,6 +641,9 @@ def run(studio, job):
                         take.pop(key,None)
                 advance()
             fix = repair_direction(shot, outcome)
+            bad_build = any(outcome["checks"].get(k) in ("fail","uncertain") for k in ("proportions","build_match"))
+            if bad_build and shot_conditioning.restage_body({**shot,"body_restage":True},approved):
+                take["body_restage"] = True
             if projection:
                 fix = shot_conditioning.direction_rules(shot,approved)
             if family=="video":
@@ -651,7 +655,7 @@ def run(studio, job):
             take["rejected"] = take.pop(family)
             take["fresh"] = True
             bad_frame = (shot_conditioning.surface_insert(shot) and outcome["checks"].get("framing")=="fail")
-            bad_cast = guide_failure(outcome) and not shot_conditioning.empty_cast(shot)
+            bad_cast = (guide_failure(outcome) or (take.get("body_restage") and bad_build)) and not shot_conditioning.empty_cast(shot)
             if family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast):
                 rebuild_guide(take,shot,outcome)
                 if bad_frame:
@@ -742,7 +746,7 @@ def prepare_recovery(item,shot,project,index):
         item.pop("references",None)
     if str(item.get("repair","")).lower()=="none":
         item.pop("repair",None)
-    if scene.get("use")=="start" and scene.get("image") and not item.get("image"):
+    if scene.get("use")=="start" and scene.get("image") and not item.get("image") and not item.get("body_restage"):
         # Re-check the supplied opening under the current rules. A reference
         # never substitutes for a successful review.
         item["image"] = scene["image"]
@@ -763,7 +767,7 @@ def matching_references(image, shot, assets, style, scene=None):
     cast = sorted(set(shot["incoming"]["cast"]) | set(shot["outgoing"]["cast"]))
     if manifest.get("visible_cast", cast) != cast:
         return False
-    guide = (scene or {}).get("image")
+    guide = None if shot_conditioning.restage_body(shot,assets) else (scene or {}).get("image")
     _, expected = shot_conditioning.image_inputs(shot, assets, style, int(bool(guide)))
     if guide:
         expected.append(guide)
@@ -773,7 +777,7 @@ def matching_references(image, shot, assets, style, scene=None):
 
 def guide_failure(outcome):
     checks = outcome.get("checks",{})
-    return any(checks.get(k)=="fail" for k in ("cast","identity","wardrobe","anatomy","proportions","face_match"))
+    return any(checks.get(k)=="fail" for k in ("cast","identity","wardrobe","anatomy","proportions","build_match","face_match"))
 
 
 def retry_strategy(family, number, checks):
@@ -831,7 +835,7 @@ def repair_direction(shot, outcome):
         return ("Match the approved back view, hair silhouette, fabric texture, proportions and footwear. "
                 "Use a smooth steady tracking speed and stable exposure. "+(outcome.get("correction") or ""))
     steps = []
-    if any(checks.get(k) in {"fail","uncertain"} for k in ("anatomy","proportions","anatomical_motion")):
+    if any(checks.get(k) in {"fail","uncertain"} for k in ("anatomy","proportions","build_match","anatomical_motion")):
         steps.append("Use the original build, natural head-to-shoulder and hand-to-forearm ratios, continuous wrist and elbow articulation and stable limb lengths in perspective.")
     if checks.get("face_match") in {"fail","uncertain"}:
         steps.append("Match the original portrait's facial landmarks throughout the turn and after any occlusion.")
@@ -874,6 +878,11 @@ def check_take(engine, job, shot, project, take, family, previous):
                     "correction":"Keep the reviewed empty setting and correct the motion." if family=="video" else "Rebuild the empty setting before animating it."}
     assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
     scene = bible.scene_for(project,next((i for i,s in enumerate(project.get("shots",[])) if s["id"]==shot["id"]),0))
+    if take.get("body_restage"):
+        spec_shot = {**shot,"body_restage":True}
+        if shot_conditioning.restage_body(spec_shot,assets):
+            scene = {}
+            shot = spec_shot
     _, references = shot_conditioning.image_inputs(shot, assets, project["style"],int(bool(scene.get("image"))))
     people = shot_conditioning.required_people(shot, assets)
     references, faces = visual_review.human_references(shot,assets,people,references)
@@ -909,6 +918,7 @@ def check_take(engine, job, shot, project, take, family, previous):
                 exact_text=[a["design_spec"]["exact_text"] for a in assets.values() if (a.get("design_spec") or {}).get("exact_text")])
     spec["required_people"] = [assets[key]["name"] for key in people]
     spec["face_references"] = faces
+    spec["body_restage"] = shot_conditioning.restage_body(shot,assets)
     spec["concealed_face"] = visual_review.hidden_face(shot)
     spec["build_references"] = {assets[k]["name"]:assets[k].get("description","")[:300] for k in people}
     spec["required_animals"] = [assets[key]["name"] for key in subjects if key not in people]

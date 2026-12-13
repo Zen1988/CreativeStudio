@@ -168,7 +168,18 @@ def constraints(shot, assets):
     return '\n'.join(rules)
 
 
+def restage_body(shot, assets):
+    """A rejected pose must not displace the published body view on a rebuild."""
+    if not shot.get("body_restage") or shot.get("relation")=="continue":
+        return False
+    people = required_people(shot,assets)
+    if len(people)!=1:
+        return False
+    return any((i.get("role") or "").startswith("full_body_") for i in assets[people[0]]["images"])
+
+
 def image_inputs(shot, assets, style, reserve=0):
+    restage = restage_body(shot,assets)
     text = shot['image_prompt']+' '+shot['motion_prompt']
     pov = bool(re.search(r'first.person|\bPOV\b|第一人稱|第一人称', text, re.I))
     visible = set(shot['incoming']['cast']) | set(shot['outgoing']['cast'])
@@ -207,7 +218,15 @@ def image_inputs(shot, assets, style, reserve=0):
                     extra = ('full_body_front','full_body_three_quarter','full_body_profile')
                 else:
                     extra = ('identity_photo','face_closeup','full_body_three_quarter','full_body_front')
-                if not shot.get("simplify_cast"):
+                if restage and not nonhuman(asset):
+                    # Pair the primary identity with a scale reference, keeping
+                    # each other pictured asset's slot.
+                    if item.get("role") in ("face_closeup","identity_photo"):
+                        extra = ("full_body_front","full_body_three_quarter","full_body_profile","full_body_back")
+                    elif (item.get("role") or "").startswith("full_body_"):
+                        extra = ("identity_photo","face_closeup")
+                    secondary.insert(0,(asset,extra,len(references)+1))
+                elif not shot.get("simplify_cast"):
                     secondary.append((asset,extra,len(references)+1))
                 if item.get('role')=='identity_photo' and not nonhuman(asset):
                     label += " Original identity photograph. Match visible facial structure, proportions, hairline and distinctive features. Use the specified wardrobe and setting for this scene."
@@ -234,6 +253,13 @@ def image_inputs(shot, assets, style, reserve=0):
     people = [assets[key]['name'] for key in required_people(shot, assets)]
     if people:
         prompt += '\nNAMED CAST: '+', '.join(people)+'. Show exactly ONE of each named individual.'
+        if restage:
+            prompt += ('\nUse the full-body view for skeletal scale, shoulder width, torso length and long bone lengths. '
+                       'Match the character’s age and build. Use the portrait for facial features only. '
+                       'Preserve the scripted pose in perspective with distinct, readable joint positions.')
+            if re.search(r"蹲|crouch|squat",shot["image_prompt"],re.I):
+                prompt += (' Show the crouch with staggered legs, one knee forward, hips lifted clear of the heels, '
+                           'and the chest lifted clear of the thighs. Keep the head aligned above the shoulders.')
         if solo(shot,assets):
             prompt += ' One solitary subject. Keep the entire background empty.'
         else:

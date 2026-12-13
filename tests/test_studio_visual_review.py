@@ -111,6 +111,14 @@ class VisualReviewTests(unittest.TestCase):
             self.assertEqual(self.review({"face_match":"not_applicable"})["decision"],"pass")
             self.assertEqual(self.review({"face_match":"fail"})["decision"],"repair")
 
+    def test_missing_specific_final_target_cannot_pass_as_a_generic_surface(self):
+        self.report["end_detail"]="White feather and wet ground"
+        self.assertEqual(self.review()["decision"],"uncertain")
+        self.spec["motion_prompt"]="Focus on the ground."
+        self.assertEqual(self.review()["decision"],"pass")
+        self.spec["body_restage"]=True
+        self.assertEqual(self.review({"build_match":"fail"})["decision"],"repair")
+
     def test_retake_fenced_by_digest_and_continuity(self):
         state = {"shots":[{"id":k,"relation":"new_scene"} for k in ("A","B","C")],
                  "takes":{"A":{"video_pass":True},"B":{"video_pass":True,"video":{"sha256":"old"},

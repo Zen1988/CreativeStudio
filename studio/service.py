@@ -810,6 +810,8 @@ class Studio:
                 result["asset_snapshot"] = approved
                 return result
             scene = bible.scene_for(project,index)
+            if shot_conditioning.restage_body(shot,approved):
+                scene = {}
             prompt, references = shot_conditioning.image_inputs(shot, approved, project['style'],int(bool(scene.get("image"))))
             if scene.get("image"):
                 if len(references)>=contracts.CAPABILITIES["image_references"]:

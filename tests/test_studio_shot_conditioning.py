@@ -1,5 +1,5 @@
 import unittest
-from studio.shot_conditioning import constraints, image_inputs
+from studio.shot_conditioning import constraints, image_inputs, restage_body
 from tests.test_studio_production import shot_plan
 
 
@@ -54,3 +54,16 @@ class ConditioningTests(unittest.TestCase):
         self.assertIn('exactly ONE of each named individual',prompt)
         self.shot['image_prompt']='First-person POV following Lin into the alley.'
         self.assertEqual(len(image_inputs(self.shot,self.assets,'')[1]),2)
+
+    def test_restage_reclaims_the_scene_slot_for_full_body(self):
+        self.shot.update(image_prompt="Lin crouches",relation="new_scene",body_restage=True,simplify_cast=True)
+        self.assets["lin"]["images"]=[{"role":"identity_photo","path":"face.png"}]
+        self.assertFalse(restage_body(self.shot,self.assets))
+        self.assets["lin"]["images"].append({"role":"full_body_front","path":"build.png"})
+        self.assets["object"]={"name":"Torch","kind":"prop","description":"torch","images":[{"path":"torch.png"}]}
+        self.assertTrue(restage_body(self.shot,self.assets))
+        prompt,refs=image_inputs(self.shot,self.assets,"")
+        self.assertEqual([r["path"] for r in refs],["face.png","tower.png","torch.png","build.png"])
+        self.assertIn("staggered legs",prompt)
+        self.shot["relation"]="continue"
+        self.assertFalse(restage_body(self.shot,self.assets))

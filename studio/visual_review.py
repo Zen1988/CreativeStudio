@@ -36,7 +36,15 @@ def instructions(spec, temporal):
         rules["proportions"] = (
             "Compare visible head to shoulders, torso, upper arm, forearm, wrist and hand scale against each "
             "named original body reference and natural anatomy. Account for crouching, foreshortening, lens, "
-            "depth and cropping. Assess local ratios on inserts. Cite visible landmarks, never infer hidden limbs.")
+            "depth and cropping. Compare apparent age and build with the full-body reference. For a crouch "
+            "cite head width relative to shoulder span and the visible knee-to-ankle and shoulder-to-hip "
+            "segments. Reject a compressed torso or shortened legs that change the apparent build. "
+            "Assess local ratios on inserts. Cite visible landmarks, never infer hidden limbs.")
+        if spec.get("body_restage"):
+            rules["build_match"] = (
+                "Compare the character's build to the full-body view. Cite head-to-shoulder scale, trunk "
+                "length and visible leg segments in the clearest frame. Account for pose and camera angle. "
+                "Do not rely on the hands or face alone. Reject a shortened frame that changes apparent age.")
         if spec.get("face_references"):
             rules["face_match"] = (
                 "Compare each visible face to its named original portrait, never just the starting guide. "
@@ -127,6 +135,10 @@ def verify_ending(spec, observed):
             errors.append(f"{key} was {value}, expected {expected}.")
     if errors:
         return "fail", " ".join(errors)
+    if focus and re.search(r"脚印|腳印|鞋印|footprints?|shoeprints?",spec.get("motion_prompt",""),re.I):
+        if not re.search(r"脚印|腳印|鞋印|足印|footprint|shoe\s*print|boot\s*print|heel print|tread|sole (?:mark|print)",
+                         observed.get("end_detail",""),re.I):
+            return "uncertain", "The independent review did not identify the requested prints in the final focus."
     if uncertain:
         return "uncertain", "Could not confirm the scripted gaze or focus."
     return "pass", ""
