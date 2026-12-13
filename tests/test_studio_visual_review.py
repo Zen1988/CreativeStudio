@@ -95,6 +95,22 @@ class VisualReviewTests(unittest.TestCase):
             visual_review.check_action_proof(result)
             self.assertEqual(result["checks"]["action_completion"],expected)
 
+    def test_review_prose_newline_and_truncation_never_create_a_pass(self):
+        model = Mock()
+        def answer(text):
+            return {"choices":[{"message":{"content":text}}]}
+        invalid = answer('{"checks":')
+        model.create_chat_completion.side_effect = [
+            answer('{"evidence":"literal\nline break","checks":{"action":"fail"}}'),
+            invalid,answer('{"checks":{"action":"uncertain"}}'),invalid,invalid]
+        def read():
+            return image_review_worker.review_json(model,[],{},200)
+        self.assertEqual(read()["checks"]["action"],"fail")
+        self.assertEqual(read()["checks"]["action"],"uncertain")
+        with self.assertRaises(json.JSONDecodeError):
+            read()
+        self.assertEqual(model.create_chat_completion.call_count,5)
+
     def test_original_views_available_even_when_render_slots_full(self):
         face,body = {"role":"identity_photo"},{"role":"full_body_front"}
         assets = {"actor":{"name":"Lin","images":[face,body]}}

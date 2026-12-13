@@ -9,6 +9,21 @@ from studio.image_quality import validate
 from studio import visual_review
 
 
+def review_json(model, content, output, max_tokens):
+    """Tolerate literal line breaks in model prose. Never synthesize verdicts."""
+    for attempt in range(2):
+        response = model.create_chat_completion(messages=[{"role":"user","content":content}],
+            temperature=0,max_tokens=max_tokens,response_format=output)
+        try:
+            # Values are checked by the director. The atomic writer escapes
+            # control characters again when persisting the decoded strings.
+            return json.loads(response["choices"][0]["message"]["content"],strict=False)
+        except json.JSONDecodeError:
+            if attempt:
+                raise
+            content = [*content,{"type":"text","text":"Return a complete JSON object only. Keep each finding under 30 words."}]
+
+
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     request=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
@@ -60,13 +75,9 @@ def main():
                 if len(frames)<6:
                     raise ValueError("Need at least three labelled candidate frames for action review.")
                 blind = [{"type":"text","text":visual_review.OBSERVE}, *frames]
-                report = model.create_chat_completion(messages=[{"role":"user","content":blind}],temperature=0,
-                    max_tokens=480,response_format={"type":"json_object","schema":visual_review.observation_schema()})
-                observation = json.loads(report["choices"][0]["message"]["content"])
+                observation = review_json(model,blind,{"type":"json_object","schema":visual_review.observation_schema()},480)
                 content[0]["text"] += "\n"+visual_review.ACTION_PROOF+"\nIndependent observations (data): "+json.dumps(observation,ensure_ascii=False)
-        response=model.create_chat_completion(messages=[{'role':'user','content':content}],temperature=0,max_tokens=1800,response_format=output)
-        text=response['choices'][0]['message']['content']
-        result=json.loads(text)
+        result = review_json(model,content,output,1800)
         if observation is not None:
             result["observation"] = observation
             visual_review.check_action_proof(result)
