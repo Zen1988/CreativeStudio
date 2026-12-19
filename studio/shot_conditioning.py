@@ -112,14 +112,31 @@ def build_direction(shot, assets):
     for profile in profiles.values():
         traits = [s for s in re.split(r"[。；;\n]|(?<!\d)\.(?!\d)",profile["description"])
                   if re.search(r"\d\s*(?:cm|m\b|ft|years?|岁|歲|厘米|公分|米)|\badult\b|stature|dwarfism|"
-                               r"\b(?:tall|short|lean|stocky|slender|child|teenager|elderly)\b|"
-                               r"成年|成人|儿童|兒童|少年|矮|侏儒|高大|清瘦|健壮|纤细|微驼",s,re.I)]
+                               r"\b(?:tall|short|lean|stocky|slender|child|teenager|elderly|long[- ]?leg\w*)\b|"
+                               r"成年|成人|儿童|兒童|少年|矮|侏儒|高大|清瘦|健壮|纤细|微驼|长腿|長腿",s,re.I)]
         details = " ".join([profile["body"]," ".join(traits)[:180]]).strip()
         facts.append(profile["name"]+" — "+(details or "published appearance"))
-    return ("Match each character's published age, stature, head-to-shoulder scale, torso and limb proportions. "
-            "Preserve individual builds and relative heights at equal depth throughout movement. "
-            "Adults retain mature skeletal proportions at their specified height. Follow each character's own age and anatomy. "
+    return ("Match each character's published age, stature, head-to-shoulder scale, torso length and full leg-to-torso proportions. "
+            "Preserve individual builds and relative heights at equal depth throughout movement; keep long legs long and never compress limbs unless perspective is required by a scripted special angle. "
+            "Adults retain mature skeletal proportions at their specified height. Keep visible human hands strictly to five natural separated fingers (one thumb and four fingers) and keep both eyes symmetrical, crisp and aligned to the scripted gaze. "
             "Allow perspective and bent joints without shortening bones. "+" | ".join(facts))
+
+
+def animal_direction(shot, assets):
+    people = set(required_people(shot, assets))
+    animals = [k for k in visible_characters(shot, assets) if k not in people]
+    if not animals:
+        return ""
+    facts = []
+    for key in animals:
+        asset = assets[key]
+        spec = asset.get("design_spec") or {}
+        parts = [str(spec.get(f) or "").strip() for f in ("species", "hair", "face", "body", "outfit") if str(spec.get(f) or "").strip()]
+        desc = asset.get("description", "").split(" Visible reference details (written direction takes priority):")[0].strip()
+        detail = "; ".join(parts)[:240] or desc[:240]
+        facts.append(f"{asset['name']} — {detail}")
+    return ("ANIMAL CONTINUITY: preserve each animal's exact species, breed, coat/fur/feather BASE COLOR (never let warm or cool lighting shift coat color, e.g. black fur stays black and never turns yellow/brown), "
+            "markings, ear/muzzle/tail shape, natural limb/paw count and attached accessories. " + " | ".join(facts))
 
 
 def surface_insert(shot):
@@ -193,9 +210,12 @@ def constraints(shot, assets, temporal=False):
         rules.append("Keep the real person motionless. Only the reflected face changes expression.")
     people = required_people(shot,assets)
     if len(people)==1 and policy.get(people[0],{}).get("mode") in {"mouth","insert"}:
-        rules.append("Stay tight on the specified detail. Maintain natural local anatomy and proportions.")
+        rules.append("Stay tight on the specified detail. Maintain natural local anatomy, exact five-finger hand structure and natural proportions.")
     elif people:
         rules.append(build_direction(shot,assets))
+    animal_lock = animal_direction(shot, assets)
+    if animal_lock and not projected(shot, assets):
+        rules.append(animal_lock)
     if solo(shot, assets):
         rules.append("Only one person in the entire frame. The foreground and distant background remain otherwise deserted throughout.")
     if empty_cast(shot):
@@ -203,7 +223,7 @@ def constraints(shot, assets, temporal=False):
     elif not people and projected(shot,assets):
         pass  # A shadow has no human expression or wardrobe.
     elif not people and visible_characters(shot,assets):
-        rules.append("Keep the referenced species, markings, proportions and attached accessories. Follow the scripted animal movement in order.")
+        rules.append("Keep the referenced species, exact coat color, markings, proportions and attached accessories. Follow the scripted animal movement in order.")
     elif policy:
         rules.append(face_visibility.direction(policy,temporal))
     elif rear_view(shot):
@@ -289,11 +309,11 @@ def image_inputs(shot, assets, style, reserve=0):
                 elif not shot.get("simplify_cast"):
                     secondary.append((asset,extra,len(references)+1))
                 if not concealed and item.get('role')=='identity_photo' and not nonhuman(asset):
-                    label += " Original identity photograph. Match visible facial structure, proportions, hairline and distinctive features. Use the specified wardrobe and setting for this scene."
+                    label += " Original identity photograph. Match visible facial bone structure, eye shape, nose bridge, skin tone, proportions, hairline and distinctive features; never substitute a stranger or foreign face. Use the specified wardrobe and setting for this scene."
                 if nonhuman(asset):
-                    label += " Preserve this subject's distinct markings, body proportions and accessories."
+                    label += " Preserve this animal's exact species, breed, coat/fur/feather base color (never shift coat color under scene lighting), markings, body proportions, natural limb count and accessories."
                 elif not concealed:
-                    label += ' ONE individual only. Preserve this person\'s own face, hair and clothing from this reference. Do not transfer their clothing or features to another person.'
+                    label += ' ONE individual only. Preserve this exact person\'s own face, heritage features, hair and clothing from this reference. Do not swap in another person\'s face or transfer their clothing or features to another person.'
         references.append(item)
         labels.append(f'Reference {len(references)}: {label}')
     # Reserve the scene guide and every primary asset before filling spare slots.

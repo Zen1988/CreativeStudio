@@ -4,6 +4,49 @@ import re
 from . import shot_conditioning
 
 
+SPECIAL_ANGLE_PATTERN = re.compile(
+    r"\b(?:bird'?s[- ]?eye|worm'?s[- ]?eye|top[- ]?down|overhead(?: shot| view| angle)?|"
+    r"extreme (?:high|low)[- ]?angle|(?:steep|dramatic) (?:high|low)[- ]?angle|"
+    r"fisheye|ultra[- ]?wide|forced perspective|extreme foreshortening|looking straight (?:down|up))\b|"
+    r"顶拍|頂拍|极[高低]角度|極[高低]角度|大俯拍|大仰拍|鱼眼|魚眼|超广角|超廣角|极端透视|極端透視",
+    re.I,
+)
+
+
+def special_angle(shot):
+    """Return the scripted special-angle cue if extreme perspective foreshortening is intentional."""
+    plan = shot.get("scene_plan") or {}
+    text = " ".join(str(v or "") for v in (
+        shot.get("image_prompt", ""),
+        shot.get("motion_prompt", ""),
+        plan.get("camera", ""),
+    ))
+    match = SPECIAL_ANGLE_PATTERN.search(text)
+    return match.group(0) if match else ""
+
+
+def animal_profiles(shot, assets):
+    """Extract locked species, coat color, markings and build facts for visible animals/creatures."""
+    profiles = {}
+    people = set(shot_conditioning.required_people(shot, assets))
+    for key in shot_conditioning.visible_characters(shot, assets):
+        if key in people:
+            continue
+        asset = assets[key]
+        spec = asset.get("design_spec") or {}
+        description = asset.get("description", "").split(" Visible reference details (written direction takes priority):")[0]
+        profiles[key] = {
+            "name": asset["name"],
+            "species": str(spec.get("species") or "").strip()[:160],
+            "coat_and_markings": str(spec.get("hair") or "").strip()[:300],
+            "face": str(spec.get("face") or "").strip()[:240],
+            "body": str(spec.get("body") or "").strip()[:240],
+            "accessories": str(spec.get("outfit") or "").strip()[:240],
+            "description": description[:450],
+        }
+    return profiles
+
+
 def human_references(shot, assets, people, references):
     """The reviewer's evidence is independent of the renderer's reference limit."""
     result = list(references)
@@ -11,6 +54,7 @@ def human_references(shot, assets, people, references):
     for key in people:
         asset = assets[key]
         pictures = asset["images"]
+        found_face = False
         for roles in (("identity_photo", "face_closeup"),
                       ("full_body_back", "full_body_three_quarter", "full_body_front") if shot_conditioning.rear_view(shot)
                       else ("full_body_front", "full_body_three_quarter", "full_body_profile", "full_body_back")):
@@ -20,6 +64,14 @@ def human_references(shot, assets, people, references):
                     result.append(ref)
                 if ref.get("role") in ("identity_photo","face_closeup"):
                     faces.append(asset["name"])
+                    found_face = True
+        if not found_face and pictures and not shot_conditioning.rear_view(shot):
+            # Even if a character only has a front/three-quarter/main reference, still verify face identity.
+            fallback = next((r for r in pictures if r.get("role") not in ("full_body_back", "silhouette_profile")), None)
+            if fallback:
+                if fallback not in result:
+                    result.append(fallback)
+                faces.append(asset["name"])
     return result, faces
 
 
@@ -32,6 +84,7 @@ def hidden_face(shot):
 
 def instructions(spec, temporal):
     rules = {}
+    angle = str(spec.get("special_angle") or "").strip()
     if spec.get("staging"):
         rules["blocking"] = ("Check the visible staging and spatial relationships. Require credible motivation, "
                              "contact and weight where applicable. Judge the opening only for a still. Allow equivalent "
@@ -51,37 +104,64 @@ def instructions(spec, temporal):
     if spec.get("required_people"):
         if not spec.get("concealed_face") or spec.get("face_references"):
             rules["facial_naturalness"] = (
-                "Inspect eyes and expression independently of identity. Track pupils, eyelids, brows, mouth, "
-                "jaw and cheek geometry. Reject impossible eye divergence, sliding features, expression jumps "
-                "or unmotivated lens contact that breaks the directed gaze. Allow blinks, asymmetry, perspective, "
-                "scripted acting and natural occlusion. Describe the least natural moment with frame numbers. "
+                "Inspect BOTH eyes and expression closely, independently of identity. Check matching left/right eye "
+                "size, shape, iris color, single crisp round pupils, eyelids, brows, mouth, jaw and cheek geometry. "
+                "Reject wrong/malformed eyes: cross-eyed or wall-eyed divergence (strabismus), mismatched eye sizes, "
+                "double or melted pupils/irises, smeared sclera/eyelids, sliding features, expression jumps or "
+                "unmotivated lens contact breaking the directed gaze. Allow blinks, natural asymmetry, perspective, "
+                "scripted acting and natural occlusion. Cite specific eye/face landmarks and frame numbers. "
                 "If no facial detail is visible cite the obstruction instead of inventing features.")
+        angle_rule = (
+            f"Scripted special camera angle ({angle}): allow physically accurate perspective foreshortening "
+            "strictly consistent with this angle, while still rejecting true anatomical distortion or conflicting build."
+            if angle else
+            "Normal camera angle (no extreme special angle scripted): do NOT excuse shortened legs, stubby limbs, "
+            "oversized heads or compressed torsos as perspective! Reject long legs suddenly turning into short legs "
+            "or any limb/torso ratio that diverges from the full-body reference."
+        )
         rules["proportions"] = (
-            "Compare visible head to shoulders, torso, upper arm, forearm, wrist and hand scale against each "
-            "named original body reference and natural anatomy. Account for crouching, foreshortening, lens, "
-            "depth and cropping. Compare apparent age and build with the full-body reference. For a crouch "
-            "cite head width relative to shoulder span and the visible knee-to-ankle and shoulder-to-hip "
-            "segments. Reject a compressed torso or shortened legs that change the apparent build. "
-            "Assess local ratios on inserts. Cite visible landmarks, never infer hidden limbs.")
+            "Compare visible head-to-shoulders, torso, thigh, shin (leg length), upper arm, forearm, wrist and hand "
+            "scale against each named original body reference and natural anatomy. " + angle_rule + " "
+            "Account for crouching, depth and cropping. For a crouch cite head width relative to shoulder span and "
+            "visible knee-to-ankle and shoulder-to-hip segments. Reject a compressed torso or shortened legs that "
+            "change the apparent build. Assess local ratios on inserts. Cite visible landmarks, never infer hidden limbs.")
         for i,name in enumerate(spec["required_people"],1):
             key = "build_match" if i==1 else f"build_match_{i}"
             rules[key] = (
                 f"Assess {name} individually against the published build profile and original views. "
-                "Cite visible head/shoulder scale, trunk and leg lengths in the clearest view. "
+                "Cite visible head/shoulder scale, trunk length and leg length in the clearest view. "
                 "Respect stated age, short stature, dwarfism and individual proportions only as specified. "
-                "Do not infer a condition. Reject adult heads on child-sized bodies or a conflicting build. "
+                "Do not infer a condition. Reject adult heads on child-sized bodies, long legs suddenly becoming short "
+                "(unless justified by a scripted special angle), or any conflicting build. "
                 "Compare heights only at matching depth and stance. Never infer height in cm from a crop. "
                 "For an intentional insert assess visible anatomy only.")
         if spec.get("face_references"):
             rules["face_match"] = (
-                "Compare each visible face to its named original portrait, never just the starting guide. "
-                "Cite stable brow, eye spacing, cheekbones, jaw and hairline across visible angles. "
-                "Allow expression and lighting changes. Reject swaps and drift. For explicitly concealed faces "
-                "use not_applicable only if no face is visible in any sample.")
+                "Compare EACH visible face directly to its named original Bible portrait/reference, never just the "
+                "starting guide. Cite stable brow, eye shape, eye spacing, nose bridge, cheekbones, jaw, skin tone, "
+                "age and hairline across visible angles. Strictly reject face swaps, drift into a stranger, or "
+                "substituting a foreign/different-heritage face for the same character even when hair and outfit match. "
+                "Allow expression and lighting changes. For explicitly concealed faces use not_applicable only if no "
+                "face is visible in any sample.")
         if temporal:
             rules["anatomical_motion"] = (
                 "Track visible joints, limb lengths, wrists, fingers, body scale and occlusion through every "
-                "sample. Cite frame numbers and specific landmarks. Reject stretching, fusion or discontinuity.")
+                "sample. Cite frame numbers and specific landmarks. Reject stretching, fusion, leg-length shifts or discontinuity.")
+    if spec.get("required_animals"):
+        rules["animal_match"] = (
+            "Compare EACH visible animal/creature directly to its named Bible reference and animal_profiles. "
+            "Verify exact species, breed, coat/fur/feather BASE COLOR (e.g. a black dog MUST stay black and never "
+            "turn yellow, tan, golden or brown under warm light), markings, ear/muzzle/tail shape, size/proportions "
+            "and attached collar/props. Reject any coat-color shift, species/breed swap, extra or missing legs/tails, "
+            "or deformed muzzle/eyes. Cite visible coat color, markings and limb count.")
+    if spec.get("required_people") or spec.get("required_animals"):
+        rules["hand_and_limb_integrity"] = (
+            "Audit every visible hand, finger, foot, paw and limb for AI generation mistakes on BOTH stills and video. "
+            "For every visible human hand count the digits: require normal 5-finger anatomy (1 thumb + 4 fingers) and "
+            "reject 6+ fingers, extra thumbs, fused/webbed/branched fingers, melted knuckles, backwards hands or "
+            "extra/missing limbs. For animals verify natural paw/leg/tail count and joint orientation. Cite visible "
+            "hands/limbs (or state clearly that hands are occluded/out of frame while visible limbs are intact — pass "
+            "when all visible anatomy is error-free).")
     if temporal:
         rules["action_completion"] = (
             "Compare the original scripted action in order to the blind observations and actual candidate frames. "
@@ -117,11 +197,13 @@ def observation_schema(facial=False):
 
 
 FACE_OBSERVE = (
-    " Inspect the clearest face and every change in gaze. Compare left and right pupil direction relative to "
-    "the eyelids and head, blink timing, mouth corners, cheeks and jaw across samples. Cite the frame number "
-    "and visible detail in face_evidence. Use distorted for incompatible eye motion, slipping or duplicated "
-    "features or abrupt anatomical distortion. Use not_visible only if no facial features can be inspected. "
-    "Real changes in expression, blinking, natural asymmetry and perspective alone are not distortion.")
+    " Inspect the clearest face and every change in gaze. Compare left and right eye size, iris color, single "
+    "round pupil alignment relative to the eyelids and head, blink timing, mouth corners, cheeks and jaw across "
+    "samples. Cite the frame number and visible eye/face detail in face_evidence. Use distorted for wrong eyes "
+    "(cross-eyed/wall-eyed divergence, mismatched eye size, double/melted pupils, smeared eyelids), incompatible "
+    "eye motion, slipping or duplicated features or abrupt anatomical distortion. Use not_visible only if no "
+    "facial features can be inspected. Real changes in expression, blinking, natural asymmetry and perspective "
+    "alone are not distortion.")
 
 
 OBSERVE = (
