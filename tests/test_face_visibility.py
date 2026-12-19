@@ -1,13 +1,29 @@
 import copy
 import unittest
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from studio import director, face_visibility as fv, shot_conditioning as sc
+from studio import director, face_scan, face_visibility as fv, shot_conditioning as sc
 from studio.store import Conflict
 
 
 def observed(peak, first=None):
     return {"first":first or peak, "most_visible":peak, "evidence":"Sample 2, upper left edge"}
+
+
+class OptionalScannerTests(unittest.TestCase):
+    def test_opencv_data_without_cascade_api_keeps_vision_review(self):
+        cv2 = SimpleNamespace(data=SimpleNamespace(haarcascades="models"),VideoCapture=Mock())
+        with patch.dict("sys.modules",cv2=cv2):
+            self.assertIsNone(face_scan.scan("clip.mp4"))
+        cv2.VideoCapture.assert_not_called()
+
+    def test_broken_detector_initialization_is_optional(self):
+        cv2 = SimpleNamespace(data=SimpleNamespace(haarcascades="models"),VideoCapture=Mock(),
+                              CascadeClassifier=Mock(side_effect=OSError),error=RuntimeError)
+        with patch.dict("sys.modules",cv2=cv2):
+            self.assertIsNone(face_scan.scan("clip.mp4"))
+        cv2.VideoCapture.assert_not_called()
 
 
 class VisibilityTests(unittest.TestCase):

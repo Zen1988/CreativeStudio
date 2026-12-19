@@ -7,16 +7,19 @@ def scan(path, insert=False):
         import cv2
     except (ImportError, OSError):
         return None
-    if not hasattr(cv2,"data"):
+    # Some OpenCV builds include cv2.data but omit the cascade API.
+    folder = getattr(getattr(cv2,"data",None),"haarcascades",None)
+    if not folder or not all(callable(getattr(cv2,name,None)) for name in ("CascadeClassifier","VideoCapture")):
         return None
     types = ["frontalface_default","profileface"]
     if insert:
         types.append("eye")
-    detectors = {kind:cv2.CascadeClassifier(str(Path(cv2.data.haarcascades)/f"haarcascade_{kind}.xml"))
-                 for kind in types}
-    capture = cv2.VideoCapture(str(path))
-    tracks = {}
+    capture = None
     try:
+        detectors = {kind:cv2.CascadeClassifier(str(Path(folder)/f"haarcascade_{kind}.xml"))
+                     for kind in types}
+        capture = cv2.VideoCapture(str(path))
+        tracks = {}
         frame = 0
         while True:
             ok, image = capture.read()
@@ -47,7 +50,8 @@ def scan(path, insert=False):
                             return (frame-2)/fps if fps>0 else None
                         current.append((x,y,w,count))
                     tracks[kind,flip] = current
-    except cv2.error:
+    except (cv2.error, AttributeError, OSError):
         return None  # Keep the regular vision samples on unsupported codecs.
     finally:
-        capture.release()
+        if capture is not None:
+            capture.release()

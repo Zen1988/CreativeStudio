@@ -553,6 +553,9 @@ class LiveEngine:
         if shot.get("lock_visibility"):
             from .face_scan import scan
             extra_time = scan(target,any(r["mode"]=="insert" for r in shot["face_policy"].values()))
+            if extra_time is None:
+                # Still check late turns when the optional detector is absent or finds no candidate.
+                extra_time = duration * 7 / 8
         frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration,
                                              detailed=bool(shot.get("detail_review")),extra_time=extra_time)
         return {"path": str(target), "duration": duration, "review_frames": frames,
