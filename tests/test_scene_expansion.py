@@ -82,6 +82,13 @@ class ShotDetailTests(unittest.TestCase):
         self.assertNotIn("stairwell",protected["continuity"])
         self.assertEqual(expand.protect({**data,"missing":[]},extra),{})
 
+    def test_lens_in_opening_survives_conflicting_inference(self):
+        for opening in ("长焦全身，灯影立于桌旁。","Telephoto full shot.","85mm profile.","广角。"):
+            data = {"opening":opening,"action":"Raise wrist.","missing":["camera"]}
+            self.assertEqual(expand.protect(data,{"camera":"35mm close-up"})["camera"],opening)
+        data["opening"] = "锁定越肩机位，前景是肩。"
+        self.assertIn("Locked camera",expand.protect(data,{"camera":"Dolly in."})["camera"])
+
     def test_same_space_insert_does_not_supply_new_action(self):
         from studio import staging
         shots = self.state["shots"]

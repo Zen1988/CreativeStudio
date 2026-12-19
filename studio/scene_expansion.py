@@ -64,10 +64,17 @@ def protect(data, extra):
     """Apply explicit locks to inferred fields only. Keep the edit destination off screen."""
     result = {k:extra[k] for k in data["missing"]}
     action = data["action"]
-    locked = re.search(r"锁机|鎖機|定机|定機|镜头不动|鏡頭不動|locked[- ]off|static camera|fixed camera",action,re.I)
+    opening = data["opening"]
+    script = opening+" "+action
+    locked = re.search(r"锁机|鎖機|定机|定機|镜头不动|鏡頭不動|[锁鎖]定[^。,.，]{0,8}[机機]位|locked[- ]off|static camera|fixed camera",script,re.I)
     cut = re.search(r"(?:[，,。;； ]|^)(?:硬切|切到|切至|(?:hard )?cut to\b)",action,re.I)
-    if locked and "camera" in result and not re.search(r"zoom|变焦|變焦|推拉",action,re.I):
-        result["camera"] = "Locked camera, fixed framing and focal length. "+data["opening"][:220]
+    if "camera" in result:
+        # An authored lens can be present in prose even when the camera field is blank.
+        lens = re.search(r"\d+(?:\.\d+)?\s*mm(?![a-z])|[长長]焦|[广廣]角|微距|\b(?:telephoto|long lens|wide[- ]angle|macro)\b",opening,re.I)
+        if locked and not re.search(r"zoom|变焦|變焦|推拉",script,re.I):
+            result["camera"] = "Locked camera, fixed framing and focal length. "+opening[:350]
+        elif lens:
+            result["camera"] = opening[:scene_blueprint.FIELD_LIMITS["camera"]]
     if cut and "continuity" in result:
         before = action[:cut.start()].strip()
         if before.startswith(data["opening"]):
