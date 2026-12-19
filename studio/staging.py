@@ -56,6 +56,22 @@ def plan(engine,job,data):
     return {k:result[k].strip()[:220] for k in fields}
 
 
+def constrain(blocking,physical):
+    """The model can fill gaps but cannot replace a protected end state."""
+    result = dict(blocking)
+    if physical.get("fixed"):
+        result["movement"] = ("Keep the broad base and overall profile fixed against the same wall landmarks. "
+                              "Follow only the scripted local contour changes in the illumination.")
+        if physical.get("white_end"):
+            result["exit"] = ("Retain the connected, recognizable profile until the white light washes over "
+                              "the entire textured wall and fills the frame.")
+    elif physical.get("stop"):
+        result["exit"] = "Settle at the scripted mark with both feet planted, maintaining the final pose and grip."
+    elif physical.get("door") and physical.get("soft_exit"):
+        result["exit"] = "Hold the scripted opening. Let the light remain visible as the foreground falls out of focus."
+    return result
+
+
 def direction(blocking,temporal):
     if not blocking:
         return ""

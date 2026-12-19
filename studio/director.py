@@ -723,9 +723,11 @@ def run(studio, job):
                 progress(stage+"planning staging and cut")
                 data = staging.context(state,index,directed,approved,take)
                 key = "blocking-"+node["id"]+"-"+contracts.digest(data)
-                take["blocking"] = staging.plan(engine,child(job,key),data)
+                proposal = staging.plan(engine,child(job,key),data)
+                take["blocking"] = staging.constrain(proposal,directed["physical_plan"])
                 advance()
             if take.get("blocking"):
+                take["blocking"] = staging.constrain(take["blocking"],directed["physical_plan"])
                 directed["image_prompt"] += "\n"+staging.direction(take["blocking"],False)
                 directed["edit_direction"] += " "+staging.direction(take["blocking"],True)
             projection = shot_conditioning.locked_projection(shot,approved)

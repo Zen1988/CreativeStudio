@@ -134,6 +134,17 @@ class PhysicalTests(unittest.TestCase):
         self.assertIn("Hold tension",staging.direction(proposal,True))
         self.assertFalse(shots[1]["image_prompt"])
 
+    def test_inferred_staging_cannot_replace_protected_exit(self):
+        proposal = {"opening":"On a wall","movement":"Drift away","exit":"Shrink to a line"}
+        locked = staging.constrain(proposal,{"fixed":True,"white_end":True})
+        self.assertIn("broad base",locked["movement"])
+        self.assertIn("connected",locked["exit"])
+        self.assertIn("white light",locked["exit"])
+        self.assertEqual(staging.constrain(locked,{"fixed":True,"white_end":True}),locked)
+        self.assertEqual(staging.constrain(proposal,{}),proposal)
+        self.assertIn("planted",staging.constrain(proposal,{"stop":True})["exit"])
+        self.assertIn("focus",staging.constrain(proposal,{"door":True,"soft_exit":True})["exit"])
+
     def test_offload_and_refusal_keep_candidate(self):
         gb = review_runtime.GIB
         self.assertEqual(review_runtime.layer_budget(24*gb,12*gb,gb,30),-1)
