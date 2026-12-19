@@ -24,7 +24,11 @@
 <label>Music source<select name="music_source"><option value="external">Use my music file</option><option value="generate">Generate music using a configured workflow</option></select></label>
 <label>External music file path<input name="music_path" placeholder="C:\…\my-song.wav"></label>
 <label>Music generation direction<textarea name="music_prompt" rows="2"></textarea></label></div>
-<label>Story / world setting<textarea name="story" rows="7" maxlength="12000" required placeholder="Paste your test story. The first prototype accepts up to 12,000 characters."></textarea></label>
+<label>Story / synopsis<textarea name="story" rows="5" maxlength="200000" placeholder="Short story synopsis (or paste a full script/novel below)."></textarea></label>
+<details class="script-intake"><summary>Full script, novel or movie treatment (optional · auto-splits into chapters &amp; atomic scenes)</summary>
+<label>Load plain text / markdown script (.txt, .md)<input type="file" id="scriptFile" accept=".txt,.md,.fountain,text/plain"></label>
+<label>Script / novel text (up to 200,000 characters)<textarea name="script_text" id="scriptText" rows="7" maxlength="200000" placeholder="Paste a novel chapter, full screenplay, or Journey to the West episode here alongside your Reference Bible. Studio automatically splits it into chapters and small atomic scenes with continuity."></textarea></label>
+</details>
 <button type="submit" class="primary">Create production</button></form></details>
 <section id="activity" role="status" aria-live="polite"></section><main id="production"></main><section id="jobs"></section>
 <script type="module" src="/app.js"></script></body></html>

@@ -59,6 +59,11 @@ async function command(action,target='',extra={}){
       catch(error){if(action!=='add_asset'||error.status!==409||attempt===2)throw error;revision=(await api('/api/project?id='+current)).project.revision;}
     }
     if(action==='add_asset')sessionStorage.removeItem('design-draft-'+current);
+    if(action==='create_next_chapter'&&r.project?.id){
+      current=r.project.id;globalThis.localStorage?.setItem('studio-project',current);
+      submittedJob=null;await projects();await refresh(true);
+      notice(`Opened ${r.project.title} with carried references and continuity.`);return;
+    }
     submittedJob=r.job?{id:r.job.id,project:current}:null;
     notice(r.jobs?`Queued ${r.jobs.length} keyframes. ${r.skipped.length} skipped: ${Object.entries(r.skipped.reduce((counts,row)=>(counts[row.reason]=(counts[row.reason]||0)+1,counts),{})).map(([reason,count])=>`${count} ${reason}`).join('; ')||'none'}.`:r.job?`Request ${r.job.id.slice(0,8)} accepted. Checking its current status…`:action==='add_asset'?`Added ${extra.kind}: ${extra.name}. Find it under Visual and voice bibles.`:'Saved.'); await refresh(true);
     if(action==='add_asset'){const cards=[...document.querySelectorAll('[data-asset]')];cards.at(-1)?.scrollIntoView({behavior:'smooth',block:'start'});}
@@ -258,11 +263,42 @@ function draw(p){
       if(map.approved&&!p.song_timing_current)out+=`<p class="muted">Your current plot is retained, but its shots do not yet use this song map. Replanning keeps the previous plot as a guide and uses actual lyrics, vocals and section boundaries for each shot.</p>${button('new_storyline_revision','Replan storyline to reviewed song timing')}`;
     }
   }
+  const formatClock=s=>{const total=Math.max(0,Math.round(Number(s)||0));return `${Math.floor(total/60)}:${String(total%60).padStart(2,'0')}`;};
+  const renderSceneTags=plan=>{
+    if(!plan||!Object.values(plan).some(v=>String(v||'').trim()))return '';
+    const entries=[['Beat',plan.beat],['Camera & Angle',plan.camera],['Look',plan.look],['Atmosphere',plan.atmosphere],['Continuity',plan.continuity]].filter(([,v])=>String(v||'').trim());
+    if(!entries.length)return '';
+    return `<div class="scene-meta-tags">${entries.map(([k,v])=>`<div><b>${esc(k)}</b>${esc(v)}</div>`).join('')}</div>`;
+  };
+  if(p.chapter_handoff){
+    const h=p.chapter_handoff;
+    out+=`<div class="continuity-banner"><b>Carried continuity from ${esc(h.from_title||'previous chapter')}</b>
+      <p class="muted">${esc(h.continuity_note||h.last_summary||'Outgoing visual and physical continuity loaded for Shot 1.')}</p></div>`;
+  }
+  if(p.script?.chapters?.length){
+    const chapters=p.script.chapters, activeIdx=p.script.active_chapter||1;
+    const locked=!!(p.shots.length||p.storyline_approved);
+    out+=`<h3>Script &amp; chapters · ${chapters.length} chapter${chapters.length>1?'s':''} (${p.script.text.length.toLocaleString()} chars)</h3>
+      <div class="chapter-list">${chapters.map(ch=>`<span class="chapter-pill ${ch.index===activeIdx?'active':''}"><b>Ch ${ch.index}</b> · ${esc(ch.title)} · ~${ch.estimated_beats} atomic scenes (${ch.estimated_seconds}s) ${!locked&&ch.index!==activeIdx?button('set_script','Select',String(ch.index),`data-chapter="${ch.index}"`):''}</span>`).join('')}</div>`;
+    if(activeIdx<chapters.length)out+=button('create_next_chapter',`Continue to Chapter ${activeIdx+1} (carry references & continuity)`,'',`class="primary" data-chapter="${activeIdx+1}"`);
+    else if(p.shots.length||p.storyline?.length)out+=button('create_next_chapter','Start linked sequel chapter (carry references & continuity)');
+  }
   if(p.bible){
     out+=`<h3>Imported film bible</h3><p>${esc(p.story)}</p>
       ${p.bible.titles.map(t=>`<p>${esc(t.text)} · ${t.start}–${t.end} s · ${esc(t.look)}</p>`).join('')}
-      <div class="grid">${Object.entries(p.bible.scenes).map(([n,s])=>`<article><h4>Shot ${n} · ${esc(s.name)}</h4>${image(s.image)}<p>${esc(s.fields.motion||s.fields.description)}</p></article>`).join('')}</div>`;
+      <div class="grid">${Object.entries(p.bible.scenes).map(([n,s])=>`<article class="card"><h4>Scene ${n} · ${esc(s.name)}</h4>${image(s.image)}<p>${esc(s.scene_plan?.story||s.fields.motion||s.fields.description)}</p>${renderSceneTags(s.scene_plan)}</article>`).join('')}</div>`;
   }else out+=`<h3>${p.mode==='music'?'2':'1'} · Understand the story</h3>${button('analyze','Extract world & questions')}<p class="muted">Planning output proposes bibles. Your reference approvals establish their identity.</p>`;
+  const bibleLocked=!!(p.shots.length||p.storyline_approved);
+  out+=`<div class="row">${button('expand_bible','Expand bible with AI (extract missing cast, places, props & continuity rules)','',bibleLocked?'disabled':'class="primary"')}
+    <span class="muted">Reads the full script/story and fills missing characters, locations, outfits and continuity rules without overwriting published references.</span></div>`;
+  if(!bibleLocked){
+    out+=`<details class="script-intake"><summary>${p.script?.chapters?.length?'Replace attached script / novel':'Attach a long script, novel or movie treatment (up to 200,000 chars)'}</summary>
+      <label>Script / novel text<textarea id="projectScriptText" rows="5" maxlength="200000" placeholder="Paste a novel or screenplay to auto-split into chapters and atomic scenes.">${esc(p.script?.text||'')}</textarea></label>
+      ${button('set_script','Save & split script into chapters')}</details>`;
+  }
+  if(p.world_continuity?.length){
+    out+=`<div class="continuity-banner"><b>Locked Bible continuity rules (${p.world_continuity.length})</b><ul>${p.world_continuity.map(r=>`<li>${esc(r)}</li>`).join('')}</ul></div>`;
+  }
   out+=p.questions.map(q=>`<label>${esc(q.text)}<textarea data-answer="${esc(q.id)}" rows="2">${esc(p.answers[q.id]||'')}</textarea></label>`).join('');
   out+=`<label>Shared visual style<textarea id="worldStyle" rows="3">${esc(p.style)}</textarea></label>${button('answers','Save answers & style')}</section>`;
   out+='<section><h2>Visual and voice bibles</h2>';
@@ -348,26 +384,54 @@ function draw(p){
     if(a.approved)out+='</details>';
   }
   const reviseForSong=p.mode==='music'&&p.music.alignment?.approved&&!p.song_timing_current&&p.storyline?.length;
-  out+='</div></section><section><h2>Storyline · full shot sequence</h2>'+button(p.plan_approved||reviseForSong?'new_storyline_revision':'plan',p.plan_approved||reviseForSong?'Plan complete storyline · new revision':'Plan complete storyline');
+  out+='</div></section><section><h2>Scene Planning · visual direction &amp; continuity</h2>'+button(p.plan_approved||reviseForSong?'new_storyline_revision':'plan',p.plan_approved||reviseForSong?'Plan complete scenes · new revision':'Plan complete scenes');
   if(p.plan_history?.length)out+=`<details><summary>Previous plan revisions · ${p.plan_history.length} retained</summary>${p.plan_history.map((entry,index)=>`<details><summary>Revision ${entry.revision||index+1} · ${(entry.storyline?.length?entry.storyline:entry.shots||[]).length} shots ${entry.plan_approved?'· previously approved':''}</summary><textarea rows="10" readonly>${esc(JSON.stringify(entry,null,2))}</textarea></details>`).join('')}</details>`;
   if(p.storyline?.length){
     const total=p.storyline.reduce((sum,row)=>sum+row.duration,0),approved=p.storyline.filter(row=>row.approved).length;
-    out+=`<p>${p.storyline.length} story beats · ${total.toFixed(2)} seconds · ${approved} approved. Review the sequence before production prompts are built.</p>`;
+    out+=`<p>${p.storyline.length} scenes · ${total.toFixed(2)} seconds · ${approved} approved. Every scene locks Story beats, emotional Beat, Camera &amp; Angle, Look, Atmosphere and Continuity before generation.</p>`;
     if(p.mode==='music'&&p.music.lyrics_applicable&&!p.song_timing_current)out+='<p class="muted">This plot has not been retimed to a reviewed vocal/lyric map. Complete the song-map review above, then replan its shot timing.</p>';
-    out+=button('approve_storyline',p.storyline_approved?'Storyline approved':'Approve entire storyline','',p.storyline_approved?'disabled':'');
+    out+=button('approve_storyline',p.storyline_approved?'Scene plan approved':'Approve entire scene plan','',p.storyline_approved?'disabled':'');
     if(p.storyline_approved&&p.shots.length<p.storyline.length)out+=button('detail_plan','Resume detailed shot planning');
-    if(p.storyline_approved)out+='<details><summary>Approved story beats</summary>';
-    for(const row of p.storyline){
-      out+=`<article class="card" data-storyshot="${esc(row.id)}"><div class="row"><h3>${esc(row.id)} · ${row.start.toFixed(2)}–${(row.start+row.duration).toFixed(2)}s</h3><span class="pill">${row.approved?'Story beat approved':'Needs review'}</span></div><p>${esc(p.assets[row.location_id]?.name||row.location_id)} · ${row.cast.map(key=>esc(p.assets[key]?.name||key)).join(', ')||'No visible cast'}</p>${row.lyric_text?`<p><b>Sung lyrics:</b> ${esc(row.lyric_text)}</p>`:''}${row.song_sections?.length?`<p>${esc(row.song_sections.join(' / '))} · ${esc(row.vocal_state)}</p>`:''}<label>Story beat / camera / purpose<textarea data-field="summary" rows="3">${esc(row.summary)}</textarea></label><details><summary>Edit location, cast and references</summary><label>Location<select data-field="location_id">${Object.values(p.assets).filter(a=>a.kind==='location'&&a.approved).map(a=>`<option value="${esc(a.id)}" ${row.location_id===a.id?'selected':''}>${esc(a.name)}</option>`).join('')}</select></label><label>Visible characters (Ctrl / Cmd to select several)<select data-field="cast" multiple>${Object.values(p.assets).filter(a=>a.kind==='character'&&a.approved).map(a=>`<option value="${esc(a.id)}" ${row.cast.includes(a.id)?'selected':''}>${esc(a.name)}</option>`).join('')}</select></label><label>Visual references · maximum four including location and cast<select data-field="asset_ids" multiple>${Object.values(p.assets).filter(a=>a.approved).map(a=>`<option value="${esc(a.id)}" ${row.asset_ids.includes(a.id)?'selected':''}>${esc(a.name)} (${esc(a.kind)})</option>`).join('')}</select></label><label>Relation<select data-field="relation">${['new_scene','cut','continue'].map(value=>`<option ${row.relation===value?'selected':''}>${value}</option>`).join('')}</select></label></details>${button('edit_storyline_shot','Save this story beat',row.id)}${button('approve_storyline_shot',row.approved?'Approved':'Approve this story beat',row.id,row.approved?'disabled':'')}<label>Replacement direction<textarea data-field="notes" rows="2" placeholder="Describe how this shot should change while keeping its timeline slot"></textarea></label>${button('replace_storyline','AI replace this shot',row.id)}</article>`;
+    if(p.storyline_approved)out+='<details><summary>Approved scenes</summary>';
+    out+='<div class="scene-plan-list">';
+    for(const [sceneIndex,row] of p.storyline.entries()){
+      const plan=row.scene_plan||{};
+      const detailShot=p.shots.find(s=>s.id===row.id);
+      const bibleScene=row.scene_bible?.number?p.bible?.scenes?.[row.scene_bible.number]:null;
+      const thumb=detailShot?.keyframe||detailShot?.candidate_image||(row.scene_bible?.part===1?bibleScene?.image:null);
+      out+=`<article class="scene-card" data-storyshot="${esc(row.id)}"><div class="scene-card-grid ${thumb?'':'no-thumb'}">
+        ${thumb?`<div class="scene-thumb">${image(thumb)}<small>${esc(row.id)}</small></div>`:''}
+        <div><div class="row"><h3>Scene ${sceneIndex+1} · ${esc(row.id)}</h3>
+          <span class="pill">${formatClock(row.start)}–${formatClock(row.start+row.duration)} · ${row.duration.toFixed(1)}s</span>
+          <span class="pill">${esc(row.relation)}</span>
+          ${plan.beat?`<span class="pill beat-pill">${esc(plan.beat)}</span>`:''}
+          <span class="pill">${row.approved?'Approved':'Needs review'}</span></div>
+        <p class="muted">${esc(p.assets[row.location_id]?.name||row.location_id)} · ${row.cast.map(key=>esc(p.assets[key]?.name||key)).join(', ')||'No visible cast'}</p>
+        ${row.script_excerpt?`<p class="muted"><b>Script beat:</b> ${esc(row.script_excerpt)}</p>`:''}
+        ${row.lyric_text?`<p><b>Sung lyrics:</b> ${esc(row.lyric_text)}</p>`:''}${row.song_sections?.length?`<p>${esc(row.song_sections.join(' / '))} · ${esc(row.vocal_state)}</p>`:''}
+        <div class="scene-plan-fields">
+          <label class="span-2">Story (numbered beats)<textarea data-plan="story" rows="2">${esc(plan.story||row.summary)}</textarea></label>
+          <label>Beat (emotional intent)<input data-plan="beat" value="${esc(plan.beat||'')}"></label>
+          <label>Summary (short beat)<input data-field="summary" value="${esc(row.summary)}"></label>
+          <label>Camera &amp; Angle<textarea data-plan="camera" rows="2" placeholder="Shot size, angle, lens, framing, screen direction, camera movement">${esc(plan.camera||'')}</textarea></label>
+          <label>Look (optical &amp; lighting)<textarea data-plan="look" rows="2" placeholder="Film/lens feel, key/fill/rim light direction, color temperature, shadows">${esc(plan.look||'')}</textarea></label>
+          <label>Atmosphere<textarea data-plan="atmosphere" rows="2" placeholder="Surfaces, mist/weather, reflections, environmental depth">${esc(plan.atmosphere||'')}</textarea></label>
+          <label>Continuity (entry, props &amp; exit)<textarea data-plan="continuity" rows="2" placeholder="Pose/prop carry-over, handedness, eyeline, exit cut motivation">${esc(plan.continuity||'')}</textarea></label>
+        </div>
+        <details><summary>Edit location, cast and references</summary><label>Location<select data-field="location_id">${Object.values(p.assets).filter(a=>a.kind==='location'&&a.approved).map(a=>`<option value="${esc(a.id)}" ${row.location_id===a.id?'selected':''}>${esc(a.name)}</option>`).join('')}</select></label><label>Visible characters (Ctrl / Cmd to select several)<select data-field="cast" multiple>${Object.values(p.assets).filter(a=>a.kind==='character'&&a.approved).map(a=>`<option value="${esc(a.id)}" ${row.cast.includes(a.id)?'selected':''}>${esc(a.name)}</option>`).join('')}</select></label><label>Visual references · maximum four including location and cast<select data-field="asset_ids" multiple>${Object.values(p.assets).filter(a=>a.approved).map(a=>`<option value="${esc(a.id)}" ${row.asset_ids.includes(a.id)?'selected':''}>${esc(a.name)} (${esc(a.kind)})</option>`).join('')}</select></label><label>Relation<select data-field="relation">${['new_scene','cut','continue'].map(value=>`<option ${row.relation===value?'selected':''}>${value}</option>`).join('')}</select></label></details>
+        <div class="row">${button('edit_storyline_shot','Save scene direction',row.id)}${button('approve_storyline_shot',row.approved?'Approved':'Approve scene',row.id,row.approved?'disabled':'')}</div>
+        <label>AI revision note<textarea data-field="notes" rows="2" placeholder="Describe how this scene's angle, action or look should change while keeping its timeline slot"></textarea></label>${button('replace_storyline','AI replace this scene',row.id)}
+        </div></div></article>`;
     }
+    out+='</div>';
     if(p.storyline_approved)out+='</details>';
-  }else out+='<p class="muted">Generate the complete storyline, then approve or replace individual story beats. A short opening draft alone does not complete this stage.</p>';
+  }else out+='<p class="muted">Generate the complete scene plan, then review, refine or approve each scene before rendering keyframes and video.</p>';
   out+='</section><section><h2>Detailed production shots</h2>';
   if(p.shots.length){
     const planned=p.shots.reduce((total,s)=>total+s.duration,0),musicDuration=p.music?.prepared?.analysis?.duration;
     out+=`<p>${p.shots.length} shots · ${planned.toFixed(2)} seconds planned${p.mode==='music'&&musicDuration?` of ${Number(musicDuration).toFixed(2)} seconds of music`:''}.</p>`;
     if(p.mode==='music'&&musicDuration&&planned<musicDuration-.5)out+='<p class="muted">Partial preview · review story and music coverage before approving this draft.</p>';
-    out+=`<details><summary>Review / edit structured shot plan</summary><p class="muted">Edits are validated for approved assets, duration, speakers and continuity. Approved plans are frozen.</p><textarea id="planJson" rows="20">${esc(JSON.stringify({shots:p.shots.map(s=>Object.fromEntries(['id','relation','duration','asset_ids','image_prompt','motion_prompt','dialogue','incoming','outgoing'].map(k=>[k,s[k]])))},null,2))}</textarea>${button('save_plan','Save edited plan')}</details>${button('approve_plan',p.plan_approved?'Plan approved':'Approve this shot plan')}`;
+    out+=`<details><summary>Review / edit structured shot plan</summary><p class="muted">Edits are validated for approved assets, duration, speakers and continuity. Approved plans are frozen.</p><textarea id="planJson" rows="20">${esc(JSON.stringify({shots:p.shots.map(s=>Object.fromEntries(['id','relation','duration','asset_ids','image_prompt','motion_prompt','dialogue','incoming','outgoing',...(s.scene_plan?['scene_plan']:[])].map(k=>[k,s[k]])))},null,2))}</textarea>${button('save_plan','Save edited plan')}</details>${button('approve_plan',p.plan_approved?'Plan approved':'Approve this shot plan')}`;
   }
   out+='</section>';
   if(p.shots.length)out+=`<section><h2>Keyframe queue</h2>${button('queue_keyframes','Queue all approved keyframes')}<p class="muted">Adds missing keyframes to the existing queue in shot order. Existing images and queued jobs are skipped. Continuing shots wait for their preceding accepted clip.</p></section>`;
@@ -377,7 +441,7 @@ function draw(p){
     const planReady=!!s.planning_approved;
     const shotStart=p.shots.slice(0,shotIndex).reduce((sum,row)=>sum+Number(row.duration),0);
     const alignedBeat=p.storyline?.find(row=>row.id===s.id);
-    out+=`<section data-shot="${esc(s.id)}"><div class="row"><h2>${esc(s.id)}</h2><span class="pill">${esc(s.relation)} · ${s.duration}s</span><span class="pill">${s.planning_approved?'Shot plan approved':'Shot plan needs review'}</span><span class="pill">${s.accepted?'Accepted':'Awaiting production/review'}</span></div><p>${esc(s.motion_prompt)}</p><pre>${esc(s.dialogue.map(l=>`${p.assets[l.speaker_id]?.name}: ${l.text}`).join('\n'))}</pre>${button('approve_shot_plan',s.planning_approved?'Shot plan approved':'Approve this shot plan',s.id,s.planning_approved?'disabled':'')}`;
+    out+=`<section data-shot="${esc(s.id)}"><div class="row"><h2>${esc(s.id)}</h2><span class="pill">${esc(s.relation)} · ${s.duration}s</span><span class="pill">${s.planning_approved?'Shot plan approved':'Shot plan needs review'}</span><span class="pill">${s.accepted?'Accepted':'Awaiting production/review'}</span></div>${renderSceneTags(s.scene_plan||alignedBeat?.scene_plan)}<p>${esc(s.motion_prompt)}</p><pre>${esc(s.dialogue.map(l=>`${p.assets[l.speaker_id]?.name}: ${l.text}`).join('\n'))}</pre>${button('approve_shot_plan',s.planning_approved?'Shot plan approved':'Approve this shot plan',s.id,s.planning_approved?'disabled':'')}`;
     out+=`<p class="muted">${p.mode==='music'?'Song interval':'Timeline'}: ${shotStart.toFixed(2)}–${(shotStart+Number(s.duration)).toFixed(2)} seconds${alignedBeat?.lyric_text?` · Aligned lyric: ${esc(alignedBeat.lyric_text)}`:''}</p>`;
     out+=`<details><summary>Edit this shot's generation prompts</summary><label>Image prompt<textarea data-field="image_prompt" rows="4">${esc(s.image_prompt)}</textarea></label><label>Motion prompt<textarea data-field="motion_prompt" rows="3">${esc(s.motion_prompt)}</textarea></label>${button('edit_shot_prompts','Save shot prompt edits',s.id)}</details>`;
     out+=`<details><summary>Adjust timing / dialogue before accepting this clip</summary><label>Duration in seconds (1–8)<input data-field="duration" type="number" min="1" max="8" step="0.25" value="${s.duration}"></label><label>Dialogue JSON (speaker_id and text)<textarea data-field="dialogue" rows="4">${esc(JSON.stringify(s.dialogue,null,2))}</textarea></label><p class="muted">Rebuilds audio and unaccepted clips from here onward; approved character voices stay fixed.</p>${button('adjust_timing','Save timing / dialogue change',s.id)}</details>`;
@@ -505,11 +569,17 @@ async function uploadBible(file,metadata){
 }
 function biblePreview(doc){
   const pictures=entry=>entry.images.map(src=>`<img src="${esc(src)}" alt="${esc(entry.name)}">`).join('');
-  return `<p>${esc(doc.style)}</p><div class="bible-grid">
+  const planLines=plan=>{
+    if(!plan)return '';
+    return ['beat','camera','look','atmosphere','continuity'].filter(k=>plan[k]).map(k=>`<small><b>${k}:</b> ${esc(plan[k])}</small>`).join('<br>');
+  };
+  const scriptNote=doc.script?.chapters?.length?`<p class="success">Script detected: ${doc.script.chapters.length} chapter(s) · ${doc.script.text.length.toLocaleString()} characters · auto-splits into atomic scenes.</p>`:'';
+  const continuityNote=doc.continuity?.continuity_note?`<p class="muted">Incoming continuity: ${esc(doc.continuity.continuity_note)}</p>`:'';
+  return `<p>${esc(doc.style)}</p>${scriptNote}${continuityNote}<div class="bible-grid">
     ${Object.values(doc.assets).map(a=>`<article><b>${esc(a.name)}</b> · ${esc(a.form==='shadow'?'shadow':a.kind)}
       <div>${pictures(a)||'Text only · draft'}</div><p>${esc(a.description)}</p></article>`).join('')}
     ${Object.entries(doc.scenes).map(([number,s])=>`<article><b>Scene ${number} · ${esc(s.name)}</b>${s.timing?`<p>${s.timing.start.toFixed(2)}–${s.timing.end.toFixed(2)} s · ${s.timing.clips} clip(s)</p>`:""}<div>${pictures(s)}</div>
-      ${s.images.length?(s.use==='start'?'Animate this still':'Guide the composition'):'Direction only'}<p>${esc(s.fields.motion)}</p></article>`).join('')}
+      ${s.images.length?(s.use==='start'?'Animate this still':'Guide the composition'):'Direction only'}<p>${esc(s.scene_plan?.story||s.fields.motion)}</p>${planLines(s.scene_plan)}</article>`).join('')}
     ${doc.titles.map(t=>`<article><b>${esc(t.text)}</b><p>${t.start}–${t.end} s · ${esc(t.look)}</p></article>`).join('')}
     </div>`;
 }
@@ -522,6 +592,7 @@ $('#bibleFile').onchange=async event=>{
     const doc=await uploadBible(file);
     if(file!==input.files[0])return;
     for(const key of ['title','story','mode','lyrics','music_prompt'])form.elements[key].value=doc[key];
+    if(doc.script?.text&&$('#scriptText'))$('#scriptText').value=doc.script.text;
     form.elements.lyrics_applicable.value=doc.lyrics?'yes':'no';
     $('#musicIntake').hidden=doc.mode!=='music';
     $('#biblePreview').innerHTML=biblePreview(doc);
@@ -529,11 +600,20 @@ $('#bibleFile').onchange=async event=>{
     reviewedFile=file;
   }catch(error){if(file===input.files[0])$('#biblePreview').textContent=error.message;}
 };
+$('#scriptFile')?.addEventListener('change',async event=>{
+  const file=event.target.files?.[0];if(!file)return;
+  if(file.size>2*1024*1024)return notice('Choose a script or novel text file up to 2 MB.',true);
+  const text=await file.text();
+  if($('#scriptText'))$('#scriptText').value=text.slice(0,200000);
+  notice(`Loaded ${file.name} (${text.length.toLocaleString()} characters).`);
+});
 $('#create').addEventListener('submit',async event=>{
   event.preventDefault();
   const form=event.currentTarget,f=new FormData(form),file=$('#bibleFile').files[0];
   if(file&&file!==reviewedFile)return notice('Wait for a valid bible preview before creating the production.',true);
-  const data={title:f.get('title'),story:f.get('story'),mode:f.get('mode'),publish_references:$('#publishReferences').checked,
+  const story=String(f.get('story')||''), scriptText=String(f.get('script_text')||'').trim();
+  if(!story.trim()&&!scriptText)return notice('Provide a story synopsis or paste a script / novel before creating the production.',true);
+  const data={title:f.get('title'),story,script_text:scriptText,mode:f.get('mode'),publish_references:$('#publishReferences').checked,
     music:{source:f.get('music_source'),lyrics_applicable:f.get('lyrics_applicable')==='yes',lyrics:f.get('lyrics'),input_path:f.get('music_path'),generation_prompt:f.get('music_prompt')}};
   const submit=form.querySelector('[type=submit]');
   submit.disabled=true;
@@ -554,6 +634,7 @@ $('#projects').onchange=async event=>{
   await refresh(true);
 };
 $('#refresh').onclick=()=>refresh(true);
+const readScenePlan=card=>Object.fromEntries([...card.querySelectorAll('[data-plan]')].map(el=>[el.dataset.plan,el.value]));
 document.addEventListener('click',async event=>{
   const b=event.target.closest('button');if(!b)return;
   if(b.dataset.models){
@@ -601,6 +682,11 @@ document.addEventListener('click',async event=>{
   const target=b.dataset.target, container=b.closest('[data-asset],[data-shot],[data-newasset],[data-storyshot]');
   const field=name=>container?.querySelector(`[data-field="${name}"]`)?.value||'';
   let extra={};
+  if(action==='set_script'){
+    if(b.dataset.chapter)extra={active_chapter:Number(b.dataset.chapter)};
+    else extra={script_text:$('#projectScriptText')?.value||''};
+  }
+  if(action==='create_next_chapter'&&b.dataset.chapter)extra={chapter_index:Number(b.dataset.chapter)};
   if(action==='direct'){
     extra={brief:$('#filmBrief').value,seconds:Number($('#filmSeconds')?.value||60),
       title_text:$('#titleText').value.trim(),title_start:Number($('#titleStart').value),title_end:Number($('#titleEnd').value),title_look:$('#titleLook').value};
@@ -613,7 +699,7 @@ document.addEventListener('click',async event=>{
   if(action==='align_music')extra.language=$('#musicLanguage')?.value.trim()||'auto';
   if(['save_music_alignment','approve_music_alignment'].includes(action))extra={reviewed_flags:!!$('#reviewSongWarnings')?.checked,lines:[...document.querySelectorAll('[data-lyricid]')].map(row=>({id:row.dataset.lyricid,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value)})),sections:[...document.querySelectorAll('[data-sectionid]')].map(row=>({id:row.dataset.sectionid,label:row.querySelector('[data-label]').value,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value)}))};
   if(action==='add_asset')extra={name:field('name'),kind:field('kind'),identity_id:field('identity_id'),form:field('form'),description:field('description')};
-  if(action==='edit_storyline_shot')extra={summary:field('summary'),location_id:field('location_id'),relation:field('relation'),cast:[...container.querySelector('[data-field=cast]').selectedOptions].map(o=>o.value),asset_ids:[...container.querySelector('[data-field=asset_ids]').selectedOptions].map(o=>o.value)};
+  if(action==='edit_storyline_shot')extra={summary:field('summary'),location_id:field('location_id'),relation:field('relation'),cast:[...container.querySelector('[data-field=cast]').selectedOptions].map(o=>o.value),asset_ids:[...container.querySelector('[data-field=asset_ids]').selectedOptions].map(o=>o.value),scene_plan:readScenePlan(container)};
   if(action==='replace_storyline')extra.notes=field('notes');
   if(action==='edit_shot_prompts')extra={image_prompt:field('image_prompt'),motion_prompt:field('motion_prompt')};
   if(action==='pause')extra.paused=b.dataset.paused==='true';
@@ -644,7 +730,7 @@ document.addEventListener('click',async event=>{
       let cast=selected('cast'),assets=selected('asset_ids');
       if(sameSet(cast,original.cast))cast=original.cast;
       if(sameSet(assets,original.asset_ids))assets=original.asset_ids;
-      const edits={summary:read('summary'),location_id:read('location_id'),relation:read('relation'),cast,asset_ids:assets};
+      const edits={summary:read('summary'),location_id:read('location_id'),relation:read('relation'),cast,asset_ids:assets,scene_plan:readScenePlan(card)};
       if(Object.entries(edits).some(([key,value])=>JSON.stringify(value)!==JSON.stringify(original[key]))){
         const result=await api('/api/command',{project_id:current,revision,action:'edit_storyline_shot',target:original.id,...edits});revision=result.project.revision;
       }

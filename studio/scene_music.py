@@ -217,19 +217,26 @@ def movement(guide):
 
 
 def outline(slots):
+    from . import scene_blueprint
     rows = []
     for slot in slots:
         guide = slot["scene_bible"]
         label = guide["name"]
         if guide["parts"]>1:
             label += f" ({guide['part']}/{guide['parts']})"
-        rows.append({"id":slot["id"],"summary":label+" · "+movement(guide),
+        action = movement(guide)
+        plan = dict(guide.get("scene_plan") or scene_blueprint.from_bible_fields(guide["direction"]))
+        if guide["parts"]>1:
+            plan["story"] = action
+        rows.append({"id":slot["id"],"summary":label+" · "+action,
                      "location_id":guide["location_id"],"cast":guide["cast"],
-                     "asset_ids":[],"relation":"continue" if guide["part"]>1 else "new_scene"})
+                     "asset_ids":[],"relation":"continue" if guide["part"]>1 else "new_scene",
+                     "scene_plan":plan})
     return rows
 
 
 def details(rows,assets):
+    from . import scene_blueprint
     shots = []
     for row in rows:
         guide = row["scene_bible"]
@@ -240,13 +247,22 @@ def details(rows,assets):
             action = row["summary"]
         if guide["part"]>1:
             action = "Continue from the previous ending. Keep the current pose and expression until the next action. "+action
+        plan = row.get("scene_plan") or guide.get("scene_plan") or scene_blueprint.from_bible_fields(guide["direction"])
+        img_prompt = frame
+        mot_prompt = frame+" "+action
+        if scene_blueprint.has_authored_cinematography(guide["direction"]):
+            img_prompt = scene_blueprint.merge_prompt(img_prompt, plan, temporal=False)
+            mot_prompt = scene_blueprint.merge_prompt(mot_prompt, plan, temporal=True)
         state = dict(location_id=row["location_id"],cast=row["cast"],positions={},
                      outfits={},held_props={},mechanisms={})
-        shots.append({"id":row["id"],"relation":row["relation"],"duration":row["duration"],
-                      "asset_ids":row["asset_ids"],"image_prompt":frame,
-                      "motion_prompt":frame+" "+action,"dialogue":[],
-                      "incoming":{**state,"held_props":{}},"outgoing":{**state,"held_props":{}}})
+        shot = {"id":row["id"],"relation":row["relation"],"duration":row["duration"],
+                "asset_ids":row["asset_ids"],"image_prompt":img_prompt,
+                "motion_prompt":mot_prompt,"dialogue":[],
+                "incoming":{**state,"held_props":{}},"outgoing":{**state,"held_props":{}}}
+        if scene_blueprint.has_scene_plan(plan):
+            shot["scene_plan"] = plan
+        shots.append(shot)
         selected = {k:{**assets[k],**(assets[k].get("approved") or {})} for k in row["asset_ids"]}
-        plan = physical_logic.resolve(shots[-1],selected,{"fields":guide["direction"]})
-        physical_logic.bind_holds(shots[-1],plan)
+        plan_phys = physical_logic.resolve(shots[-1],selected,{"fields":guide["direction"]})
+        physical_logic.bind_holds(shots[-1],plan_phys)
     return contracts.plan({"shots":shots},assets)

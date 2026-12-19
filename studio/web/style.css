@@ -47,3 +47,22 @@ header h1,#production>section:first-child h2{margin:0}
 .sequenceList article{display:grid;grid-template-columns:1fr 1.6fr 1.4fr;gap:16px;padding:12px 0;border-bottom:1px solid #304154;overflow-wrap:anywhere}
 .sequenceList small{color:#a8c8d7}
 @media(max-width:720px){.sequenceList article{grid-template-columns:1fr;gap:6px}}
+.scene-plan-list{display:flex;flex-direction:column;gap:16px;margin-top:14px}
+.scene-card{background:#121b27;border:1px solid #2d4258;border-radius:12px;padding:18px;margin:0}
+.scene-card-grid{display:grid;grid-template-columns:minmax(220px,310px) minmax(0,1fr);gap:18px;align-items:start}
+.scene-card-grid.no-thumb{grid-template-columns:1fr}
+.scene-thumb{background:#090f17;border:1px solid #24364a;border-radius:10px;padding:10px;text-align:center}
+.scene-thumb img{width:100%;max-height:220px;object-fit:cover;border-radius:8px;display:block}
+.scene-plan-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;margin:10px 0}
+.scene-plan-fields .span-2{grid-column:1 / -1}
+.scene-plan-fields label{margin:0;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#8eb8c2}
+.scene-plan-fields textarea,.scene-plan-fields input{margin-top:4px;font-size:14px;text-transform:none;letter-spacing:0;color:#edf3fa}
+.beat-pill{background:#214b57;color:#a8efe3;border:1px solid #357586}
+.continuity-banner{border-left:3px solid #58bcb7;background:#101c28;padding:12px 16px;border-radius:8px;margin:12px 0}
+.chapter-list{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.chapter-pill{padding:6px 12px;border-radius:20px;background:#1b2a3a;border:1px solid #334a62;font-size:13px}
+.chapter-pill.active{background:#245963;border-color:#53b4bd;color:#eafffc}
+.scene-meta-tags{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 14px;background:#0e1621;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:13px}
+.scene-meta-tags b{display:block;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#8eb8c2;margin-bottom:2px}
+.script-intake{background:#101925;padding:12px 16px;margin:12px 0}
+@media(max-width:860px){.scene-card-grid{grid-template-columns:1fr}.scene-plan-fields{grid-template-columns:1fr}}

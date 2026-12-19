@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 import secrets
 import uuid
 import threading
@@ -21,6 +22,7 @@ from . import shot_conditioning
 from . import image_quality
 from . import release_control
 from . import lora_training
+from . import bible_expander, scene_blueprint
 
 
 class Studio:
@@ -117,13 +119,31 @@ class Studio:
             if music["source"] == "generate" and not str(music.get("generation_prompt", "")).strip():
                 raise ValueError("Describe the music to generate.")
             music["prepared"] = None
+        story = str(data.get("story", ""))
+        script_text = str(data.get("script_text", "") or "").strip()
+        if len(story) > 12000 and not script_text:
+            script_text = story.strip()
+            story = story[:12000]
+        script_pkg = None
+        if script_text:
+            chapters = scene_blueprint.split_chapters(script_text)
+            active = max(1, min(len(chapters), int(data.get("active_chapter") or 1)))
+            script_pkg = {"text": script_text, "chapters": chapters, "active_chapter": active, "source": "ui"}
+            if not story.strip() and chapters:
+                story = chapters[active - 1]["text"][:12000]
         def initialize(project):
             root = self.store.root / "projects" / project["id"]
             if project["mode"] == "music" and music["source"] == "external":
                 music["input"] = media.import_file(root, music["input_path"], "audio")
             if imported:
                 bible.apply(project, root, imported, data.get("publish_references") is True)
-        return self.store.create(data.get("title", ""), data.get("story", ""), data.get("mode", "dialogue"), music, initialize)
+            if script_pkg:
+                project["script"] = copy.deepcopy(script_pkg)
+            if data.get("chapter_handoff"):
+                project["chapter_handoff"] = copy.deepcopy(data["chapter_handoff"])
+            if data.get("world_continuity"):
+                project["world_continuity"] = copy.deepcopy(data["world_continuity"])
+        return self.store.create(data.get("title", ""), story, data.get("mode", "dialogue"), music, initialize)
 
     def command(self, project_id: str, data: dict) -> dict:
         project = self.store.get(project_id)
@@ -168,10 +188,12 @@ class Studio:
                         continue
                     jobs.append(self.queue(project,'shot_image',shot['id'],{}))
             return {'jobs':jobs,'skipped':skipped,'project':project}
+        if action == "create_next_chapter":
+            return {"project": self.create_next_chapter(project, data)}
         if action == "cancel_job":
             self.store.cancel_queued(project_id, data.get("target", ""))
             return {"project": project}
-        if action in {"analyze", "plan", "detail_plan", "replace_storyline", "prepare_music", "align_music", "voice_sample", "asset_image", "shot_audio", "shot_image", "shot_video", "review", "export"}:
+        if action in {"analyze", "expand_bible", "plan", "detail_plan", "replace_storyline", "prepare_music", "align_music", "voice_sample", "asset_image", "shot_audio", "shot_image", "shot_video", "review", "export"}:
             return {"job": self.queue(project, action, data.get("target", ""), data)}
 
         def mutate(p: dict) -> None:
@@ -248,6 +270,26 @@ class Studio:
                 p.update(shots=[], storyline=[], plan_approved=False, storyline_approved=False, export=None,
                          waiting="Planning a complete storyline revision; the previous plan is retained in history.")
                 return
+            if action == "set_script":
+                if p["shots"] or p.get("storyline_approved"):
+                    raise ValueError("Script and chapter selection are locked after planning. Create the next chapter or start a storyline revision first.")
+                raw_text = str(data.get("script_text", "") or "").strip()
+                if raw_text:
+                    chapters = scene_blueprint.split_chapters(raw_text)
+                    active = max(1, min(len(chapters), int(data.get("active_chapter") or 1)))
+                    p["script"] = {"text": raw_text, "chapters": chapters, "active_chapter": active, "source": "ui"}
+                    if not p.get("story", "").strip() or data.get("sync_story") is not False:
+                        p["story"] = chapters[active - 1]["text"][:12000]
+                elif data.get("active_chapter") is not None and (p.get("script") or {}).get("chapters"):
+                    chapters = p["script"]["chapters"]
+                    active = max(1, min(len(chapters), int(data["active_chapter"])))
+                    p["script"]["active_chapter"] = active
+                    p["story"] = chapters[active - 1]["text"][:12000]
+                else:
+                    raise ValueError("Provide script text or choose a valid chapter.")
+                p.update(storyline=[], storyline_approved=False, shots=[], plan_approved=False)
+                p["waiting"] = f"Script ready · Chapter {p['script']['active_chapter']} of {len(p['script']['chapters'])} selected."
+                return
             if action in {"approve_storyline", "approve_storyline_shot", "edit_storyline_shot"}:
                 if action != "edit_storyline_shot":
                     music_map.require_approved(p,planned=True)
@@ -263,18 +305,23 @@ class Studio:
                 else:
                     index = next(i for i, row in enumerate(rows) if row["id"] == data["target"])
                     storyline.invalidate_after(p, index)
-                    edited = {key: copy.deepcopy(rows[index][key]) for key in storyline.FIELDS}
+                    edited = storyline._raw_row(rows[index])
                     for key in ("summary", "location_id", "cast", "asset_ids", "relation"):
                         if key in data:
                             edited[key] = copy.deepcopy(data[key])
-                    proposal = [{key: copy.deepcopy(row[key]) for key in storyline.FIELDS} for row in rows]
+                    if "scene_plan" in data and isinstance(data["scene_plan"], dict):
+                        edited["scene_plan"] = scene_blueprint.normalize_scene_plan(
+                            data["scene_plan"], fallback_summary=edited["summary"],
+                            bible_fields=(rows[index].get("scene_bible") or {}).get("direction"),
+                        )
+                    proposal = [storyline._raw_row(row) for row in rows]
                     proposal[index] = edited
                     if index+1 < len(rows) and (proposal[index+1]["location_id"] != edited["location_id"] or proposal[index+1]["cast"] != edited["cast"]):
                         proposal[index+1]["relation"] = "new_scene"
                     slots = [{"id":row["id"],**storyline.slot_metadata(row)} for row in rows]
                     checked = storyline.validate({"shots": proposal}, slots, p["assets"])
                     for i, row in enumerate(checked):
-                        row["approved"] = rows[i].get("approved", False) if i != index and proposal[i] == {key: rows[i][key] for key in storyline.FIELDS} else False
+                        row["approved"] = rows[i].get("approved", False) if i != index and proposal[i] == storyline._raw_row(rows[i]) else False
                     p["storyline"] = checked
                     rows = checked
                 p["storyline_approved"] = all(row.get("approved") for row in rows)
@@ -553,6 +600,84 @@ class Studio:
                 if not voice or not voice.get("approved") or voice.get("engine") == "none":
                     raise ValueError(f"Approve a locked voice audition for {line['speaker_id']} before rendering dialogue.")
 
+    def create_next_chapter(self, project: dict, data: dict) -> dict:
+        """Create the next linked chapter project keeping all published references and end-of-chapter continuity."""
+        script = copy.deepcopy(project.get("script") or {})
+        chapters = script.get("chapters") or []
+        handoff = scene_blueprint.build_chapter_handoff(project)
+        next_index = data.get("chapter_index")
+        if next_index is not None:
+            next_index = int(next_index)
+        elif chapters:
+            next_index = int(script.get("active_chapter", 1)) + 1
+        else:
+            next_index = 2
+        if chapters:
+            if not 1 <= next_index <= len(chapters):
+                raise ValueError(f"Choose a chapter between 1 and {len(chapters)}.")
+            script["active_chapter"] = next_index
+            chapter = chapters[next_index - 1]
+            story = chapter["text"][:12000]
+            base_title = re.sub(r"\s*·\s*Chapter\s+\d+.*$", "", project["title"]).strip() or project["title"]
+            title = str(data.get("title") or f"{base_title} · Chapter {next_index} ({chapter['title']})").strip()[:160]
+        else:
+            story = str(data.get("story") or project["story"]).strip()[:12000]
+            base_title = re.sub(r"\s*·\s*Part\s+\d+.*$", "", project["title"]).strip() or project["title"]
+            title = str(data.get("title") or f"{base_title} · Part {next_index}").strip()[:160]
+
+        def initialize(new_project):
+            new_root = self.store.root / "projects" / new_project["id"]
+            copied_assets = {}
+            for key, asset in project["assets"].items():
+                cloned = copy.deepcopy(asset)
+                # Re-import media into the new project's sandboxed root so /api/media serves cleanly.
+                def reimport_list(items, kind):
+                    out = []
+                    for item in items or []:
+                        path = item.get("path")
+                        if path and Path(path).is_file():
+                            imported_item = media.import_file(new_root, path, kind)
+                            out.append({**item, **imported_item})
+                        else:
+                            out.append(copy.deepcopy(item))
+                    return out
+                cloned["images"] = reimport_list(cloned.get("images"), "image")
+                if cloned.get("approved"):
+                    cloned["approved"]["images"] = reimport_list(cloned["approved"].get("images"), "image")
+                    voice = cloned["approved"].get("voice")
+                    if voice and (voice.get("reference") or {}).get("path") and Path(voice["reference"]["path"]).is_file():
+                        voice["reference"] = {**voice["reference"], **media.import_file(new_root, voice["reference"]["path"], "audio")}
+                if cloned.get("voice") and (cloned["voice"].get("reference") or {}).get("path") and Path(cloned["voice"]["reference"]["path"]).is_file():
+                    cloned["voice"]["reference"] = {**cloned["voice"]["reference"], **media.import_file(new_root, cloned["voice"]["reference"]["path"], "audio")}
+                if cloned.get("voice_sample") and cloned["voice_sample"].get("path") and Path(cloned["voice_sample"]["path"]).is_file():
+                    cloned["voice_sample"] = {**cloned["voice_sample"], **media.import_file(new_root, cloned["voice_sample"]["path"], "audio")}
+                cloned.pop("candidate", None)
+                copied_assets[key] = cloned
+            new_project.update(
+                analyzed=True,
+                style=project.get("style", ""),
+                answers=copy.deepcopy(project.get("answers", {})),
+                questions=copy.deepcopy(project.get("questions", [])),
+                assets=copied_assets,
+            )
+            if project.get("world_continuity"):
+                new_project["world_continuity"] = copy.deepcopy(project["world_continuity"])
+            if script:
+                new_project["script"] = script
+            if handoff:
+                new_project["chapter_handoff"] = handoff
+            new_project["parent_project_id"] = project["id"]
+            new_project["waiting"] = (
+                f"Chapter {next_index} ready with {len(copied_assets)} carried bible references"
+                + (" and outgoing continuity from the previous chapter." if handoff else ".")
+            )
+
+        music = copy.deepcopy(project["music"]) if project["mode"] == "music" else None
+        if music:
+            music["prepared"] = None
+            music.pop("alignment", None)
+        return self.store.create(title, story, project["mode"], music, initialize)
+
     @staticmethod
     def basis(project: dict, kind: str, target: str) -> str:
         if kind == "direct":
@@ -563,10 +688,12 @@ class Studio:
             return contracts.digest(project["music"])
         if kind == "analyze":
             return contracts.digest([project["story"], project["answers"], project["mode"], project["music"]])
+        if kind == "expand_bible":
+            return contracts.digest([project["story"], project.get("script"), project["answers"], project["style"], project["assets"], project["mode"]])
         if kind == "plan":
-            return contracts.digest([project["story"], project["answers"], project["assets"], project["style"], project["music"]])
+            return contracts.digest([project["story"], project.get("script"), project.get("chapter_handoff"), project.get("world_continuity"), project["answers"], project["assets"], project["style"], project["music"]])
         if kind in {"detail_plan", "replace_storyline"}:
-            return contracts.digest([project.get("storyline"), project["assets"], project["style"], project["mode"], project["answers"], project["music"]])
+            return contracts.digest([project.get("storyline"), project.get("chapter_handoff"), project.get("world_continuity"), project["assets"], project["style"], project["mode"], project["answers"], project["music"]])
         if kind in {"asset_image", "voice_sample"}:
             asset = project["assets"][target]
             return contracts.digest({k: v for k, v in asset.items() if k not in {"candidate", "voice_sample"}})
@@ -604,6 +731,11 @@ class Studio:
                 raise ValueError("Analysis cannot overwrite approved bibles. Create a new project for a changed story.")
             if project["mode"] == "music" and not project["music"].get("prepared"):
                 raise ValueError("Prepare/analyze the music before visual planning.")
+        elif kind == "expand_bible":
+            if project["shots"] or project.get("storyline_approved"):
+                raise ValueError("Bible designs are frozen after planning. Start a new revision or chapter to add new assets.")
+            if project["mode"] == "music" and not project["music"].get("prepared"):
+                raise ValueError("Prepare/analyze the music before expanding the visual bible.")
         elif kind == "plan":
             music_map.require_approved(project)
             if project["plan_approved"]:
@@ -722,6 +854,8 @@ class Studio:
                 source += "\n\nUser clarification answers:\n" + "\n".join(f"{key}: {value}" for key, value in project["answers"].items())
             result = self.engine.text(job, contracts.prompt("analyze", {"story_and_user_clarifications": source, "mode": project["mode"], "music": music_summary(project["music"])}))
             return contracts.analysis(contracts.parse_reply(result["text"]), source)
+        if kind == "expand_bible":
+            return bible_expander.expand(self.engine, job, project)
         if kind == "plan":
             if getattr(self.engine, "supports_storyline", False):
                 return storyline.generate(self.engine, job, project)
@@ -908,6 +1042,15 @@ class Studio:
                 p["questions"], p["style"] = result["questions"], result["style"]
                 p["analyzed"] = True
                 p["analysis_answers_hash"] = contracts.digest(p["answers"])
+            elif kind == "expand_bible":
+                summary = bible_expander.merge_into_project(p, result)
+                p["analysis_answers_hash"] = contracts.digest(p["answers"])
+                p["waiting"] = (
+                    f"Bible expanded · {len(summary['added'])} new asset(s), "
+                    f"{len(summary['enriched'])} enriched draft(s), "
+                    f"{len(p.get('world_continuity') or [])} continuity rule(s). "
+                    "Review and publish draft designs before planning scenes."
+                )
             elif kind == "plan":
                 if isinstance(result, dict) and result.get("stage") == "storyline":
                     if p["shots"] or p.get("storyline"):

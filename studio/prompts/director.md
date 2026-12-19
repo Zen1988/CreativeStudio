@@ -28,10 +28,15 @@ Only use capabilities supplied in the task. Never invent model controls, LoRAs,
 reference slots, native duration ranges or voice IDs. A short editorial beat may
 need a longer native render and trimming. Keep dialogue short enough to speak.
 
-Describe one manageable action per shot. Include camera framing and action phase.
-Do not use generic quality slogans as substitutes for concrete lighting/material
-direction. Chinese writing must be stored exactly as text for later compositing;
-do not promise a diffusion model will render exact glyphs.
+Describe one manageable, atomic action per shot. Never let the image or video
+model guess missing visual details: explicitly specify numbered chronological
+story beats, emotional beat, camera size/angle/lens/movement, optical look and
+lighting direction, tangible atmosphere/surface details, and incoming/outgoing
+continuity (pose, eyeline, handedness, prop contact and cut motivation). Do not
+invent unscripted characters, locations or plot twists beyond the supplied bible
+and script. Do not use generic quality slogans as substitutes for concrete
+lighting/material direction. Chinese writing must be stored exactly as text for
+later compositing; do not promise a diffusion model will render exact glyphs.
 
 Generated views and clips are candidates until approved. Do not mark your own
 assets or videos approved. Identity checks require the approved images and real

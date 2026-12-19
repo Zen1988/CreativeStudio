@@ -58,6 +58,23 @@ def plan_context(project, capabilities):
                           ("voice_id", "language", "approved") if field in voice}
         assets[key] = brief
     direction = {"film_direction":project["film_direction"]} if project.get("film_direction") else {}
-    return {**direction, "story": project["story"], "mode": project["mode"], "answers": copy.deepcopy(project["answers"]),
+    extra = {}
+    script = project.get("script") or {}
+    chapters = script.get("chapters") or []
+    if chapters:
+        active_idx = max(1, min(len(chapters), int(script.get("active_chapter", 1))))
+        chapter = chapters[active_idx - 1]
+        extra["active_chapter"] = {
+            "index": chapter["index"],
+            "total_chapters": len(chapters),
+            "title": chapter["title"],
+            "text": chapter["text"],
+        }
+    if project.get("chapter_handoff"):
+        from . import scene_blueprint
+        handoff = scene_blueprint.format_handoff_context(project["chapter_handoff"])
+        if handoff:
+            extra["previous_chapter_continuity"] = handoff
+    return {**direction, **extra, "story": project["story"], "mode": project["mode"], "answers": copy.deepcopy(project["answers"]),
             "assets": assets, "style": project["style"], "music": music_summary(project["music"]),
             "capabilities": copy.deepcopy(capabilities)}

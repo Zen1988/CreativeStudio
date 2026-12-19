@@ -160,7 +160,7 @@ def make_handler(studio: Studio, token: str):
                 length = int(self.headers.get("Content-Length", "0"))
                 if path in {"/api/bible-preview","/api/create-bible"}:
                     size = int(self.headers.get("X-Metadata-Length","0"))
-                    if not 0<=size<=1_000_000 or not 0<length-size<=bible.LIMIT:
+                    if not 0<=size<=2_000_000 or not 0<length-size<=bible.LIMIT:
                         raise ValueError("Choose a bible file up to 32 MB.")
                     metadata = json.loads(self.rfile.read(size)) if size else {}
                     parsed = bible.parse(self.rfile.read(length-size))
@@ -169,7 +169,7 @@ def make_handler(studio: Studio, token: str):
                     if not isinstance(metadata,dict):
                         raise ValueError("Invalid production metadata.")
                     return self.send_json({"project":studio.create(metadata,parsed)},201)
-                if length <= 0 or length > 1_000_000:
+                if length <= 0 or length > 2_000_000:
                     raise ValueError("JSON request size is invalid.")
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):

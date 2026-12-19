@@ -1,7 +1,7 @@
 """Separate reusable identity from the appearance requested by one shot."""
 import json
 import re
-from . import face_visibility, physical_logic
+from . import face_visibility, physical_logic, scene_blueprint
 
 
 def empty_cast(shot):
@@ -51,12 +51,14 @@ def empty_motion(shot):
 
 
 def video_prompt(shot, assets):
+    plan = shot.get("scene_plan")
+    base_motion = scene_blueprint.merge_prompt(shot["motion_prompt"], plan, temporal=True) if scene_blueprint.has_scene_plan(plan) and any(plan.get(k) for k in ("camera","look","atmosphere","continuity")) else shot["motion_prompt"]
     if shot.get("director_motion") and empty_cast(shot) and not projected(shot,assets) and not any(a.get("form")=="shadow" for a in assets.values()):
-        prompt = empty_motion(shot)
+        prompt = empty_motion({**shot, "motion_prompt": base_motion})
         if shot.get("edit_direction"):
             prompt += "\n"+shot["edit_direction"]
     else:
-        prompt = shot["motion_prompt"] + "\n" + constraints(shot,assets,temporal=True)
+        prompt = base_motion + "\n" + constraints(shot,assets,temporal=True)
     if shot.get("repair_notes"):
         prompt += "\nCorrection from preceding review: " + shot["repair_notes"]
     return prompt
@@ -306,7 +308,13 @@ def image_inputs(shot, assets, style, reserve=0):
             labels.append(f"Reference {len(references)}: alternate {other['role'].replace('_',' ')} of the SAME {asset['name']} as reference {primary}. Use for appearance only. Show that subject once, in the requested pose.")
     # Clarification answers may describe events at a different point in the story.
     # They inform planning, but must not be pasted into every character appearance.
-    prompt = f"{shot['image_prompt']}\n{constraints(shot,assets)}\nShared style: {style}\n"+'\n'.join(labels)
+    plan = shot.get("scene_plan")
+    base_image_prompt = (
+        scene_blueprint.merge_prompt(shot["image_prompt"], plan, temporal=False)
+        if scene_blueprint.has_scene_plan(plan) and any(plan.get(k) for k in ("camera", "look", "atmosphere", "continuity"))
+        else shot["image_prompt"]
+    )
+    prompt = f"{base_image_prompt}\n{constraints(shot,assets)}\nShared style: {style}\n"+'\n'.join(labels)
     prompt += '\nIncoming scene state: '+json.dumps(shot['incoming'],ensure_ascii=False)
     people = [assets[key]['name'] for key in required_people(shot, assets)]
     if people:

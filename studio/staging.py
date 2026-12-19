@@ -23,7 +23,7 @@ def context(state, index, directed, assets, take):
     prior = next((r for r in reversed(state["reviews"]) if r["id"]==directed["id"]
                   and (r.get("withdrawn") or r["decision"]!="pass")),{})
     data = {"previous":neighbor(index-1),"following":neighbor(index+1),
-            "current":{k:directed.get(k) for k in ("image_prompt","motion_prompt","duration","incoming","outgoing")},
+            "current":{k:directed.get(k) for k in ("image_prompt","motion_prompt","duration","incoming","outgoing","scene_plan") if directed.get(k) is not None},
             "cast_and_set":{k:a["name"] for k,a in assets.items()},
             "required_visibility":face_visibility.direction(directed["face_policy"],True) if directed["face_policy"] else "",
             "required_physics":physical_logic.direction(directed["physical_plan"],True),

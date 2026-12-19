@@ -12,13 +12,14 @@ from . import contracts, media, music_map, storyline, shot_conditioning, bible, 
 from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
-from . import physical_logic, edit_continuity, staging
+from . import physical_logic, edit_continuity, staging, scene_blueprint
 
 
 def basis(project):
     fields = ("story", "mode", "answers", "style", "assets", "music", "storyline", "shots")
-    if project.get("bible"):
-        fields += ("bible",)
+    for extra in ("bible", "script", "chapter_handoff", "world_continuity"):
+        if project.get(extra):
+            fields += (extra,)
     return contracts.digest({key: project.get(key) for key in fields})
 
 
@@ -138,6 +139,7 @@ def inspect(engine, job, images, description, temporal=False):
         "character. Do not require a face for a rear view. Reject a different costume or an added hat. "
         "An empty cast requires an unoccupied frame. Respect deliberate cuts. Judge only visible evidence. "
         "The shot framing and authored scene picture outrank a wide location reference. Never require landmarks outside the specified crop. "
+        "When scene_plan is supplied, judge framing/angle, look/lighting, atmosphere, emotional beat and continuity against scene_plan rather than inventing unstated visual requirements. "
         "For stills judge the opening only. For video check the requested changes in order, including any final light cue. "
         "A projected silhouette counts as cast. Track its attachment and characteristic contour while allowing the requested deformation. "
         "For animals assess identity, anatomy, markings and attached props. Human wardrobe can be not_applicable. "
@@ -687,12 +689,18 @@ def run(studio, job):
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
+            if not directed.get("scene_plan"):
+                row_plan = (state["rows"][index].get("scene_plan") if index < len(state["rows"]) else None)
+                if scene_blueprint.has_scene_plan(row_plan):
+                    directed["scene_plan"] = copy.deepcopy(row_plan)
             if take.get("composition_reference"):
                 directed["composition_reference"] = take["composition_reference"]
             directed["body_restage"] = take.get("body_restage",False)
             directed["simplify_cast"] = take.get("simplify_cast",False)
             directed.update(keyframe=take.get("image"), audio=take["audio"])
             scene = bible.scene_for(project,index)
+            if not directed.get("scene_plan") and scene and scene_blueprint.has_scene_plan(scene.get("scene_plan")):
+                directed["scene_plan"] = copy.deepcopy(scene["scene_plan"])
             if directed.get("composition_reference"):
                 scene = {**scene,"use":"reference","image":directed["composition_reference"]}
             guide = state["rows"][index].get("scene_bible",{}) if state["rows"] else {}
@@ -1102,6 +1110,10 @@ def check_take(engine, job, shot, project, take, family, previous):
     spec = {key:shot[key] for key in ("image_prompt","motion_prompt","incoming","outgoing","relation")}
     spec.update(visible_cast=list(dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])), style=project["style"],
                 exact_text=[a["design_spec"]["exact_text"] for a in assets.values() if (a.get("design_spec") or {}).get("exact_text")])
+    plan_for_review = shot.get("scene_plan") or (project.get("storyline")[index].get("scene_plan") if index < len(project.get("storyline") or []) else None) or (scene.get("scene_plan") if scene else None)
+    review_plan = scene_blueprint.review_contract(plan_for_review, temporal)
+    if review_plan:
+        spec["scene_plan"] = review_plan
     spec["required_people"] = [assets[key]["name"] for key in people]
     if take.get("blocking"):
         spec["staging"] = staging.direction(take["blocking"],temporal)

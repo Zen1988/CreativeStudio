@@ -10,7 +10,7 @@ import zipfile
 
 from PIL import Image, ImageOps
 
-from . import contracts, media
+from . import contracts, media, scene_blueprint
 
 LIMIT = 32*1024*1024
 CHARACTER_VIEWS = {"portrait":"identity_photo", "front":"full_body_front",
@@ -124,7 +124,7 @@ def sections(data):
     count = pixels = 0
     for part in parts:
         if isinstance(part,bytes):
-            if not blocks or blocks[-1]["kind"] in ("film","title"):
+            if not blocks or blocks[-1]["kind"] in ("film","title","script","chapter","continuity"):
                 raise ValueError("Place each picture underneath a character, scene, location, style or prop heading.")
             count += 1
             with Image.open(io.BytesIO(part), formats=["PNG","JPEG","WEBP"]) as im:
@@ -145,13 +145,18 @@ def sections(data):
             if heading:
                 kind = heading[1].lower().strip()
                 name = (heading[2] or "").strip()
-                if kind not in contracts.KINDS | {"film","scene","title","shadow"} or (kind!="film" and not name):
+                unnamed_ok = {"film","script","continuity"}
+                if kind not in contracts.KINDS | {"film","scene","title","shadow","script","chapter","continuity"} or (kind not in unnamed_ok and not name):
                     raise ValueError("Unknown or unnamed section "+line[:100])
-                if len(blocks)>=200 or len(name)>200:
-                    raise ValueError("Use up to 200 sections and shorter section names.")
+                if len(blocks)>=300 or len(name)>200:
+                    raise ValueError("Use up to 300 sections and shorter section names.")
                 blocks.append({"kind":kind,"name":name,"fields":{},"images":[]})
                 field = "description"
             elif blocks:
+                if blocks[-1]["kind"] in ("script","chapter"):
+                    fields = blocks[-1]["fields"]
+                    fields["text"] = (fields.get("text","")+"\n"+line).strip()
+                    continue
                 label = re.fullmatch(r"([A-Za-z ]{1,32})[:：]\s*(.*)",line)
                 if label:
                     field = label[1].strip().lower().replace(" ","_")
@@ -160,8 +165,8 @@ def sections(data):
                 fields[field] = (fields.get(field,"")+"\n"+line).strip()
     if not blocks or blocks[0]["kind"]!="film" or sum(b["kind"]=="film" for b in blocks)!=1:
         raise ValueError("Start with one [Film] section. Download the example for the full format.")
-    if sum(len(str(b["fields"])) for b in blocks)>60000:
-        raise ValueError("Use a shorter bible (60,000 characters maximum).")
+    if sum(len(str(b["fields"])) for b in blocks)>260000:
+        raise ValueError("Use a shorter bible (260,000 characters maximum).")
     return blocks
 
 
@@ -174,13 +179,52 @@ def title_cue(text,start,end,look="shadow",layout="horizontal"):
     return {"text":text,"start":start,"end":end,"look":look,"layout":layout}
 
 
+def _parse_continuity(block):
+    fields = block["fields"]
+    note_parts = [f"{k.replace('_',' ')}: {v}" for k, v in fields.items() if v]
+    return {
+        "from_title": block["name"] or fields.get("from", "") or fields.get("chapter", ""),
+        "location_name": fields.get("location", ""),
+        "cast_names": [s.strip() for s in re.split("[,，]", fields.get("cast", "")) if s.strip()],
+        "last_summary": fields.get("summary") or fields.get("description", ""),
+        "last_scene_plan": scene_blueprint.from_bible_fields(fields),
+        "continuity_note": " | ".join(note_parts)[:1500],
+        "fields": fields,
+    }
+
+
+def _build_script_package(raw_script, explicit_chapters):
+    if explicit_chapters:
+        chapters = []
+        for idx, ch in enumerate(explicit_chapters, 1):
+            text = ch["text"].strip()
+            if not text:
+                continue
+            parts = scene_blueprint.split_chapters(text)
+            if len(parts) == 1:
+                parts[0]["title"] = ch["title"] or f"Chapter {idx}"
+            else:
+                for p_i, part in enumerate(parts, 1):
+                    part["title"] = f"{ch['title']} (Part {p_i})" if ch["title"] else f"Chapter {idx}.{p_i}"
+            chapters.extend(parts)
+        for i, ch in enumerate(chapters, 1):
+            ch["index"] = i
+            ch["id"] = f"chapter_{i:03d}"
+        full_text = "\n\n".join(ch["text"] for ch in chapters)
+        return {"text": full_text, "chapters": chapters, "active_chapter": 1, "source": "bible"}
+    if raw_script.strip():
+        chapters = scene_blueprint.split_chapters(raw_script)
+        return {"text": raw_script.strip(), "chapters": chapters, "active_chapter": 1, "source": "bible"}
+    return None
+
+
 def parse(data):
     try:
         blocks = sections(data)
     except (KeyError,ET.ParseError,zipfile.BadZipFile,OSError,RuntimeError,TypeError,UnicodeError,Image.DecompressionBombError) as exc:
         raise ValueError("Unable to read this bible. Save as DOCX with inline PNG or JPEG pictures.") from exc
     film = blocks[0]["fields"]
-    if not film.get("title") or not film.get("story") or len(film["story"])>12000:
+    if not film.get("title"):
         raise ValueError("Supply Title and Story under [Film], with up to 12,000 story characters.")
     if film.get("mode","silent").lower() not in ("silent","dialogue","music"):
         raise ValueError("Mode must be silent, dialogue or music.")
@@ -188,8 +232,20 @@ def parse(data):
     if not 6<=seconds<=960:
         raise ValueError("Seconds must be between 6 and 960.")
     assets, scenes, titles = {}, {}, []
+    script_parts, explicit_chapters, continuity = [], [], None
     for b in blocks[1:]:
         kind, name, fields, pictures = b["kind"],b["name"],b["fields"],b["images"]
+        if kind=="script":
+            if fields.get("text"):
+                script_parts.append(fields["text"])
+            continue
+        if kind=="chapter":
+            if fields.get("text"):
+                explicit_chapters.append({"title":name,"text":fields["text"]})
+            continue
+        if kind=="continuity":
+            continuity = _parse_continuity(b)
+            continue
         if kind=="title":
             titles.append(title_cue(name,fields.get("start",0),fields.get("end",4),
                                     fields.get("look","shadow").lower(),fields.get("layout","horizontal").lower()))
@@ -201,7 +257,8 @@ def parse(data):
             mode = fields.get("use","start").lower()
             if not 1<=shot<=160 or str(shot) in scenes or mode not in ("start","reference") or len(pictures)>1:
                 raise ValueError("Each scene needs a unique Shot number (1–160), at most one image and Use set to start or reference.")
-            scenes[str(shot)] = {"name":name,"use":mode,"fields":fields,"images":pictures}
+            plan = scene_blueprint.from_bible_fields(fields)
+            scenes[str(shot)] = {"name":name,"use":mode,"fields":fields,"scene_plan":plan,"images":pictures}
             continue
         key = f"asset_{len(assets)+1:03d}"
         if any(a["name"].casefold()==name.casefold() for a in assets.values()):
@@ -226,6 +283,16 @@ def parse(data):
             "description":fields.get("description") or name,"design_notes":notes,"design_spec":spec,
             "images":pictures,"view_roles":views,"suggestions":"","evidence":["Imported bible · "+name],
             "voice":None,"version":0,"versions":[],"approved":None}
+    raw_script = "\n\n".join(script_parts).strip()
+    story = film.get("story","").strip()
+    if len(story) > 12000 and not raw_script and not explicit_chapters:
+        raw_script = story
+        story = story[:12000]
+    script_pkg = _build_script_package(raw_script, explicit_chapters)
+    if not story and script_pkg:
+        story = script_pkg["chapters"][0]["text"][:12000]
+    if not story or len(story)>12000:
+        raise ValueError("Supply Title and Story under [Film], with up to 12,000 story characters.")
     if not assets:
         raise ValueError("Add at least one named character, location or other asset section.")
     for scene in scenes.values():
@@ -244,9 +311,14 @@ def parse(data):
         scene_spans(scenes, None if film.get("mode","").lower()=="music" else seconds)
     style = "\n".join(k.replace("_"," ")+": "+v for k,v in film.items()
                       if k not in ("title","story","mode","seconds","lyrics","music_prompt"))
-    return {"title":film["title"],"story":film["story"],"mode":film.get("mode","silent").lower(),
-            "style":style,"seconds":seconds,"assets":assets,"scenes":scenes,"titles":titles,
-            "lyrics":film.get("lyrics",""),"music_prompt":film.get("music_prompt","")}
+    result = {"title":film["title"],"story":story,"mode":film.get("mode","silent").lower(),
+              "style":style,"seconds":seconds,"assets":assets,"scenes":scenes,"titles":titles,
+              "lyrics":film.get("lyrics",""),"music_prompt":film.get("music_prompt","")}
+    if script_pkg:
+        result["script"] = script_pkg
+    if continuity:
+        result["continuity"] = continuity
+    return result
 
 
 def preview(parsed):
@@ -286,6 +358,10 @@ def apply(project, root, parsed, publish):
         scene["image"] = save(pictures[0],"scene") if pictures else None
     project.update(analyzed=True,style=parsed["style"],assets=parsed["assets"],
                    bible={"seconds":parsed["seconds"],"scenes":parsed["scenes"],"titles":parsed["titles"]})
+    if parsed.get("script") and not project.get("script"):
+        project["script"] = copy.deepcopy(parsed["script"])
+    if parsed.get("continuity") and not project.get("chapter_handoff"):
+        project["chapter_handoff"] = copy.deepcopy(parsed["continuity"])
 
 
 def timed(scenes):
@@ -359,8 +435,9 @@ def assign_scenes(project, slots):
         part = slot.pop("part",1)
         parts = slot.pop("parts",1)
         fields = scene["fields"]
+        plan = scene.get("scene_plan") or scene_blueprint.from_bible_fields(fields)
         guide = {"name":scene["name"],"number":number,"part":part,"parts":parts,
-                 "direction":fields,"has_picture":bool(scene.get("image")) and part==1}
+                 "direction":fields,"scene_plan":plan,"has_picture":bool(scene.get("image")) and part==1}
         if "location" in fields:
             guide["location_id"] = ids[fields["location"]]
         if "cast" in fields:

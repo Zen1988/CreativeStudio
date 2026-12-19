@@ -95,9 +95,13 @@ def plan(value: Dict[str, Any], assets: Dict[str, Any], capabilities: Dict[str, 
     previous = None
     seen = set()
     required = {"id", "relation", "duration", "asset_ids", "image_prompt", "motion_prompt", "dialogue", "incoming", "outgoing"}
+    optional = {"scene_plan"}
     for shot in value["shots"]:
-        if set(shot) != required:
+        if not required.issubset(shot) or set(shot) - (required | optional):
             raise ValueError("Shot fields do not match the contract.")
+        if "scene_plan" in shot:
+            from . import scene_blueprint
+            shot["scene_plan"] = scene_blueprint.normalize_scene_plan(shot["scene_plan"])
         require_id(shot["id"])
         if shot["id"] in seen or shot["relation"] not in {"new_scene", "cut", "continue"}:
             raise ValueError("Duplicate shot or invalid relation.")
