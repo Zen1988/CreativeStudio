@@ -71,6 +71,17 @@ class ShotDetailTests(unittest.TestCase):
         shot["image_prompt"] = "forced perspective at the desk"
         self.assertFalse(expand.scale_cue(shot,self.project["assets"]))
 
+    def test_script_lock_and_cut_take_priority_over_inferred_camera_and_exit(self):
+        data = {"action":"24mm wide. 锁机。窗户亮起，切到楼梯。","opening":"24mm wide.",
+                "missing":["camera","continuity"]}
+        extra = {"camera":"slow zoom","continuity":"Enter the stairwell."}
+        protected = expand.protect(data,extra)
+        self.assertIn("24mm",protected["camera"])
+        self.assertNotIn("zoom",protected["camera"])
+        self.assertIn("窗户亮起",protected["continuity"])
+        self.assertNotIn("stairwell",protected["continuity"])
+        self.assertEqual(expand.protect({**data,"missing":[]},extra),{})
+
     def test_same_space_insert_does_not_supply_new_action(self):
         from studio import staging
         shots = self.state["shots"]

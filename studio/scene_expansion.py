@@ -60,6 +60,23 @@ def prepare(state, project):
     return requests
 
 
+def protect(data, extra):
+    """Apply explicit locks to inferred fields only. Keep the edit destination off screen."""
+    result = {k:extra[k] for k in data["missing"]}
+    action = data["action"]
+    locked = re.search(r"锁机|鎖機|定机|定機|镜头不动|鏡頭不動|locked[- ]off|static camera|fixed camera",action,re.I)
+    cut = re.search(r"(?:[，,。;； ]|^)(?:硬切|切到|切至|(?:hard )?cut to\b)",action,re.I)
+    if locked and "camera" in result and not re.search(r"zoom|变焦|變焦|推拉",action,re.I):
+        result["camera"] = "Locked camera, fixed framing and focal length. "+data["opening"][:220]
+    if cut and "continuity" in result:
+        before = action[:cut.start()].strip()
+        if before.startswith(data["opening"]):
+            before = before[len(data["opening"]):].strip()
+        result["continuity"] = (before[-250:]+" Hold the last scripted image until the edit. "
+                                "The destination appears only after the cut.").strip()
+    return result
+
+
 def generate(engine,job,project,batch,retry=False):
     fields = {}
     for _,data,_ in batch:
@@ -91,8 +108,7 @@ def generate(engine,job,project,batch,retry=False):
                 extra[k].strip().lower() in {"","none","n/a","unknown","tbd"} for k in data["missing"]):
             raise ValueError("Incomplete scene direction for "+data["id"])
         # A model has no permission to replace a nonblank field.
-        plans.append((index,scene_blueprint.normalize_scene_plan(
-            {**base,**{k:extra[k] for k in data["missing"]}})))
+        plans.append((index,scene_blueprint.normalize_scene_plan({**base,**protect(data,extra)})))
     return plans
 
 
