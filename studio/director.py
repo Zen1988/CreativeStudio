@@ -12,6 +12,7 @@ from . import contracts, media, music_map, storyline, shot_conditioning, bible, 
 from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
+from . import physical_logic, edit_continuity, staging
 
 
 def basis(project):
@@ -148,7 +149,11 @@ def inspect(engine, job, images, description, temporal=False):
         prompt += ("\nWrite brief, specific visual findings for each of these keys before judging. "
                    "Do not repeat the script as evidence. "+json.dumps(rules,ensure_ascii=False))
     policy = description.get("face_policy",{})
+    plan = description.get("physical_plan")
+    if plan and not temporal and not (plan.get("wall") or plan.get("props")):
+        plan = None  # A stop or a change of door angle needs motion evidence.
     response = engine.director_review({**job,"checks":checks,"findings":list(rules),
+                                      "physical_plan":plan,
                                       "face_policy":policy, "solo_face":len(description.get("required_people",[]))==1}, prompt, images)
     values = response.get("checks") if isinstance(response,dict) else None
     if not isinstance(values,dict) or any(values.get(k) not in ("pass","fail","uncertain","not_applicable") for k in checks):
@@ -190,6 +195,19 @@ def inspect(engine, job, images, description, temporal=False):
         findings = {**(findings if isinstance(findings,dict) else {}),"face_visibility":detail}
         if verdict!="pass":
             evidence = detail+" "+evidence
+    if plan:
+        count = sum(label=="Candidate image" or label.startswith("Candidate frame ") for label,_ in images)
+        verdict, detail = physical_logic.verify(plan,response.get("physical"),count,temporal)
+        values["physical_evidence"] = verdict
+        findings = {**(findings if isinstance(findings,dict) else {}),"physical_evidence":detail}
+        if verdict!="pass":
+            evidence = detail+" "+evidence
+        if temporal and (plan.get("props") or plan.get("wall")):
+            verdict,detail = physical_logic.verify(plan,response.get("opening"),1,False)
+            values["opening_contact"] = verdict
+            findings["opening_contact"] = detail
+            if verdict!="pass":
+                evidence = "Opening frame. "+detail+" "+evidence
     decision = "pass"
     if "fail" in values.values():
         decision = "repair"
@@ -198,6 +216,8 @@ def inspect(engine, job, images, description, temporal=False):
     correction = str(response.get("correction") or "").strip()
     if policy and values["face_visibility"]!="pass":
         correction = face_visibility.direction(policy,temporal)
+    if plan and any(values.get(k,"pass")!="pass" for k in ("physical_evidence","physical_logic","opening_contact")):
+        correction = physical_logic.repair(plan,response,temporal) or correction
     if correction.casefold().strip(".") in {"none","n/a","not applicable","null"}:
         correction = ""
     return {"decision":decision, "checks":values, "evidence":evidence[:900],
@@ -424,6 +444,53 @@ def retake_sequence(state, digests, reason):
         state["takes"][target] = replacement
 
 
+def record_edit(state, index, pair, result):
+    """Give each boundary one automatic repair, including after a restart."""
+    shots, takes = state["shots"],state["takes"]
+    left,right = shots[index:index+2]
+    if [takes[s["id"]]["video"]["sha256"] for s in (left,right)]!=pair:
+        raise Conflict("The reviewed cut changed.")
+    edits = state.setdefault("edits",{})
+    attempts = edits.get(left["id"],{}).get("repairs",0)
+    history = edits.get(left["id"],{}).get("history",[])
+    record = {**result,"pair":pair,"next":right["id"],"repairs":attempts,"history":history}
+    edits[left["id"]] = record
+    if result["decision"]=="pass":
+        return
+    if attempts>=1 or result["decision"]=="uncertain":
+        record["held"] = True
+        return
+    start = index+int(result["decision"]=="repair_entry")
+    if shots[start]["relation"]=="continue" and start==index+1:
+        start = index  # A continuation inherits its opening from the outgoing take.
+    for n in range(start,len(shots)):
+        if n>start and shots[n]["relation"]=="new_scene":
+            break
+        key = shots[n]["id"]
+        old = takes.get(key,{})
+        if not old.get("video_pass"):
+            break
+        digest = old["video"]["sha256"]
+        reviews = [r for r in state["reviews"] if r["id"]==key and r["stage"]=="video"]
+        for review in reversed(reviews):
+            if review["sha256"]==digest and not review.get("withdrawn"):
+                review["withdrawn"] = "Edit continuity. "+result["connection"]
+                break
+        updated = {"audio":old["audio"],"source_revision":"-"+str(uuid.uuid4()),
+                   "take_offset":max((r["attempt"] for r in reviews),default=0),"fresh":True}
+        for key_to_keep in ("composition_reference","notes","body_restage"):
+            if key_to_keep in old:
+                updated[key_to_keep] = old[key_to_keep]
+        if n==start:
+            fix = str(result.get("correction") or edit_continuity.direction(shots,start))[:360]
+            history.append({"pair":pair,"shot":key,"finding":result["connection"],"correction":fix})
+            if start==index and old.get("image_pass"):
+                updated.update(image=old["image"],image_pass=True,references=old.get("references",[]))
+            updated.update(repair=fix,motion_fix=fix)
+        takes[key] = updated
+    record["repairs"] = attempts+1
+
+
 def work_order(state):
     """A deferred scene blocks its own continuations and cuts, never a new scene."""
     blocked = False
@@ -533,7 +600,7 @@ def run(studio, job):
     def summary(message):
         return {"basis":job["payload"]["basis"], "job":job["id"], "message":message,
                 "brief":state["brief"], "direction":state.get("direction"), "completed":completed,
-                "total":total, "models":state["models"], "reviews":state["reviews"],
+                "total":total, "models":state["models"], "reviews":state["reviews"], "edits":state.get("edits",{}),
                 "observations":state.get("observations",{})}
 
     family, target = "planner", ""
@@ -581,6 +648,24 @@ def run(studio, job):
             length = sum(s["duration"] for s in project["shots"])
             if abs(length-project["music"]["prepared"]["analysis"]["duration"]) > 0.05:
                 raise ValueError("The plan must cover the entire music track. Replan against its timing.")
+        def screen_cut(index,pair):
+            nonlocal family,target
+            left,right = state["shots"][index:index+2]
+            family, target = "video",left["id"]
+            prior = state.get("edits",{}).get(target,{})
+            if prior.get("pair")==pair and prior.get("held"):
+                return
+            progress(f"Reviewing cut · {target} → {right['id']}")
+            node = child(job,"edit-"+target+"-"+"-".join(pair))
+            result = edit_continuity.review(engine,node,state,index)
+            record_edit(state,index,pair,result)
+            advance()
+
+        if hasattr(engine,"review_cut") and state.get("screen_next"):
+            for index,pair in edit_continuity.pending(state):
+                if state["screen_next"] in (state["shots"][index]["id"],state["shots"][index+1]["id"]):
+                    screen_cut(index,pair)
+            state.pop("screen_next")
         for index, shot in work_order(state):
             target = shot["id"]
             take = state["takes"].setdefault(target, {})
@@ -602,10 +687,14 @@ def run(studio, job):
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
+            if take.get("composition_reference"):
+                directed["composition_reference"] = take["composition_reference"]
             directed["body_restage"] = take.get("body_restage",False)
             directed["simplify_cast"] = take.get("simplify_cast",False)
             directed.update(keyframe=take.get("image"), audio=take["audio"])
             scene = bible.scene_for(project,index)
+            if directed.get("composition_reference"):
+                scene = {**scene,"use":"reference","image":directed["composition_reference"]}
             guide = state["rows"][index].get("scene_bible",{}) if state["rows"] else {}
             # A fully directed score already has just this part of the movement.
             # Repeating the scene description here can reveal its ending early.
@@ -625,6 +714,20 @@ def run(studio, job):
             approved = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
             people = shot_conditioning.required_people(shot,approved)
             directed["face_policy"] = face_visibility.resolve(shot,approved,people,scene,project,index)
+            directed["physical_plan"] = edit_continuity.physical_plan(project,index,approved,scene)
+            physical_logic.bind_holds(directed,directed["physical_plan"])
+            directed["edit_direction"] = edit_continuity.direction(project["shots"],index)
+            if (getattr(engine,"plans_blocking",False) and not take.get("blocking")
+                    and not take.get(family) and not (engine.directory(node)/"graph.json").exists()
+                    and not any(item.get("after_step") for item in state["takes"].values())):
+                progress(stage+"planning staging and cut")
+                data = staging.context(state,index,directed,approved,take)
+                key = "blocking-"+node["id"]+"-"+contracts.digest(data)
+                take["blocking"] = staging.plan(engine,child(job,key),data)
+                advance()
+            if take.get("blocking"):
+                directed["image_prompt"] += "\n"+staging.direction(take["blocking"],False)
+                directed["edit_direction"] += " "+staging.direction(take["blocking"],True)
             projection = shot_conditioning.locked_projection(shot,approved)
             if not shot_conditioning.empty_cast(shot) and not projection and not shot_conditioning.handoff(shot):
                 directed["motion_prompt"] += "\nMaintain the opening frame's subjects, setting and lighting throughout this take unless the action explicitly changes them."
@@ -633,7 +736,8 @@ def run(studio, job):
                 level = number-1+take.get("motion_offset",0)
                 directed.update(director_motion=True, motion_retry=level,
                                 repair_notes=take.get("motion_fix",directed["repair_notes"]))
-                if len(people)==1 and directed["face_policy"].get(people[0],{}).get("mode") in {"hidden","insert"}:
+                if (len(people)==1 and directed["face_policy"].get(people[0],{}).get("mode") in {"hidden","insert"}
+                        and not directed["physical_plan"]):
                     directed["lock_visibility"] = True
                 if level and shot_conditioning.empty_cast(shot) and shot["relation"]!="continue" and take.get("motion_checks",{}).get("cast")=="fail":
                     directed["empty_end_guide"] = min(.9, .45+.12*level)
@@ -641,9 +745,8 @@ def run(studio, job):
             else:
                 directed["image_prompt"] += "\n"+directed["repair_notes"]
             if projection and family=="video":
-                directed["repair_notes"] = ""  # The projection rules already specify the permitted motion.
                 directed["lock_projection"] = True
-            elif number>1 and (family=="image" or not shot_conditioning.empty_cast(shot)):
+            elif number>1 and not projection and (family=="image" or not shot_conditioning.empty_cast(shot)):
                 strategy = retry_strategy(family,number,take.get("motion_checks",{}))
                 if family=="image":
                     directed["image_prompt"] += "\n"+strategy
@@ -668,27 +771,37 @@ def run(studio, job):
                 if family=="image":
                     take["references"] = reference_labels(take["image"], approved)
                 advance()
+            white = directed["physical_plan"].get("white_end",False)
+            if (family=="video" and (white or directed["physical_plan"].get("soft_exit"))
+                    and not take["video"].get("finished_exit") and hasattr(engine,"ffmpeg")):
+                progress(stage+"finishing lighting transition")
+                take["video"] = edit_continuity.finish_exit(worker,node,take["video"],white)
+                advance()
             progress(f"{stage}checking {family} take {attempt+1}/{limit}")
-            review_job = child(job, node["id"]+"-review-v2")
+            review_job = child(job, node["id"]+"-review-v3")
             # Judge the planned beat. Retry captions can contain directions that
             # contradict the action, including the requested end state.
             outcome = check_take(engine, review_job, shot, project, take, family, previous)
             state["reviews"].append({"id":target,"stage":family,"attempt":number+take.get("take_offset",0),
+                                     "blocking":take.get("blocking"),
                                      "references":take.get("references",[]),
                                      "sha256":take[family]["sha256"], **outcome})
             if outcome["decision"] == "pass":
                 take[family+"_pass"] = True
                 take.pop("repair",None)
                 if family=="video":
+                    if hasattr(engine,"review_cut"):
+                        state["screen_next"] = target
                     for key in ("motion_fix","motion_checks","motion_offset"):
                         take.pop(key,None)
                 advance()
+            take.pop("blocking",None)
             fix = repair_direction(shot, outcome)
             bad_build = visual_review.build_problem(outcome["checks"])
             if bad_build and shot_conditioning.restage_body({**shot,"body_restage":True},approved):
                 take["body_restage"] = True
             if projection:
-                fix = shot_conditioning.direction_rules(shot,approved)
+                fix = (outcome.get("correction") or fix)+" "+shot_conditioning.direction_rules(shot,approved)
             if family=="video":
                 take.update(motion_fix=fix, motion_checks=outcome.get("checks",{}))
             else:
@@ -699,7 +812,8 @@ def run(studio, job):
             take["fresh"] = True
             bad_frame = (shot_conditioning.surface_insert(shot) and outcome["checks"].get("framing")=="fail")
             bad_cast = guide_failure(outcome) and not shot_conditioning.empty_cast(shot)
-            if family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast):
+            bad_opening = outcome["checks"].get("opening_contact")=="fail"
+            if family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast or bad_opening):
                 rebuild_guide(take,shot,outcome)
                 if bad_frame:
                     take["repair"] = shot_conditioning.direction_rules(shot,approved)
@@ -728,6 +842,9 @@ def run(studio, job):
             if attempt+1 >= limit:
                 exhausted(target,family,outcome["evidence"]+" Next step: "+state["reviews"][-1]["applied_correction"])
             advance()
+        if hasattr(engine,"review_cut"):
+            for index,pair in edit_continuity.pending(state):
+                screen_cut(index,pair)
         for index,shot in enumerate(project["shots"]):
             target = shot["id"]
             item = state["takes"].get(target,{})
@@ -741,6 +858,11 @@ def run(studio, job):
                 raise ValueError(item["hold"]["reason"])
         if completed!=len(project["shots"]):
             raise ValueError("An unfinished shot is missing a reviewed predecessor.")
+        if hasattr(engine,"review_cut"):
+            for index,_ in edit_continuity.pending(state):
+                target = project["shots"][index]["id"]
+                family = "video"
+                raise ValueError("Cut needs review. "+state["edits"][target]["connection"])
     except ValueError as error:
         state["blocked"] = target
         atomic_write_json(str(checkpoint), state)
@@ -780,6 +902,8 @@ def prepare_recovery(item,shot,project,index):
     item.update(recovery=True, attempts={})
     assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
     scene = bible.scene_for(project,index)
+    if item.get("composition_reference"):
+        scene = {**scene,"use":"reference","image":item["composition_reference"]}
     if shot["relation"]=="continue":
         return
     if shot_conditioning.surface_insert(shot) and item.get("motion_checks",{}).get("framing")=="fail":
@@ -857,6 +981,8 @@ def rebuild_guide(take, shot, outcome):
 
 
 def repair_direction(shot, outcome):
+    if any(outcome.get("checks",{}).get(k) in {"fail","uncertain"} for k in ("physical_evidence","physical_logic","opening_contact")) and outcome.get("correction"):
+        return outcome["correction"]
     if outcome.get("checks",{}).get("face_visibility") in {"fail","uncertain"}:
         return outcome["correction"]
     # Observations often describe an unwanted subject. Never feed that account
@@ -884,6 +1010,8 @@ def repair_direction(shot, outcome):
         return ("Match the approved back view, hair silhouette, fabric texture, proportions and footwear. "
                 "Use a smooth steady tracking speed and stable exposure. "+(outcome.get("correction") or ""))
     steps = []
+    if checks.get("facial_naturalness") in {"fail","uncertain"}:
+        steps.append("Keep both eyes tracking the same scripted target with natural convergence and blinking. Keep facial landmarks stable as the head turns and ease into the specified expression.")
     if any(checks.get(k) in {"fail","uncertain"} for k in ("anatomy","anatomical_motion")):
         steps.append("Use the original build, natural head-to-shoulder and hand-to-forearm ratios, continuous wrist and elbow articulation and stable limb lengths in perspective.")
     if checks.get("face_match") in {"fail","uncertain"}:
@@ -928,8 +1056,11 @@ def check_take(engine, job, shot, project, take, family, previous):
     assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
     index = next((i for i,s in enumerate(project.get("shots",[])) if s["id"]==shot["id"]),0)
     scene = bible.scene_for(project,index)
+    if take.get("composition_reference"):
+        scene = {**scene,"use":"reference","image":take["composition_reference"]}
     people = shot_conditioning.required_people(shot, assets)
     policy = face_visibility.resolve(shot,assets,people,scene,project,index)
+    plan = edit_continuity.physical_plan({**project,"shots":project.get("shots") or [shot]},index,assets,scene)
     shot = {**shot, "face_policy":policy}
     if take.get("body_restage"):
         spec_shot = {**shot,"body_restage":True}
@@ -970,6 +1101,11 @@ def check_take(engine, job, shot, project, take, family, previous):
     spec.update(visible_cast=list(dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])), style=project["style"],
                 exact_text=[a["design_spec"]["exact_text"] for a in assets.values() if (a.get("design_spec") or {}).get("exact_text")])
     spec["required_people"] = [assets[key]["name"] for key in people]
+    if take.get("blocking"):
+        spec["staging"] = staging.direction(take["blocking"],temporal)
+    if plan:
+        spec["physical_plan"] = plan
+        spec["physical_direction"] = physical_logic.direction(plan,temporal)
     concealed = {r["name"] for r in policy.values() if face_visibility.stage(r,temporal) in face_visibility.CONCEALED}
     spec["face_references"] = [name for name in faces if name not in concealed]
     if policy:

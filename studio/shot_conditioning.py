@@ -1,7 +1,7 @@
 """Separate reusable identity from the appearance requested by one shot."""
 import json
 import re
-from . import face_visibility
+from . import face_visibility, physical_logic
 
 
 def empty_cast(shot):
@@ -51,8 +51,10 @@ def empty_motion(shot):
 
 
 def video_prompt(shot, assets):
-    if shot.get("director_motion") and empty_cast(shot) and not any(a.get("form")=="shadow" for a in assets.values()):
+    if shot.get("director_motion") and empty_cast(shot) and not projected(shot,assets) and not any(a.get("form")=="shadow" for a in assets.values()):
         prompt = empty_motion(shot)
+        if shot.get("edit_direction"):
+            prompt += "\n"+shot["edit_direction"]
     else:
         prompt = shot["motion_prompt"] + "\n" + constraints(shot,assets,temporal=True)
     if shot.get("repair_notes"):
@@ -125,8 +127,12 @@ def surface_insert(shot):
 
 
 def projected(shot,assets):
-    return any(a.get("form")=="shadow" for a in assets.values()) and bool(
-        re.search(r"wall|牆|墙|壁",shot["image_prompt"]+" "+shot["motion_prompt"],re.I))
+    text = shot["image_prompt"]+" "+shot["motion_prompt"]
+    if not re.search(r"\bwall\b|牆|墙|壁",text,re.I):
+        return False
+    return any(a.get("form")=="shadow" for a in assets.values()) or bool(re.search(
+        r"cast shadow|shadow (?:falls |cast )?(?:on|across) (?:the |a )?wall|wall shadow|"
+        r"墙[面上].{0,8}影子|牆[面上].{0,8}影子|扁平投影|投[射在].{0,4}[墙牆]",text,re.I))
 
 
 def locked_projection(shot,assets):
@@ -144,7 +150,7 @@ def direction_rules(shot,assets):
     if surface_insert(shot):
         rules.append("Frame the requested surface detail. The scene picture defines composition. The wider location supplies materials and light only. Keep off-frame landmarks outside the view.")
     if locked_projection(shot,assets):
-        rules.append("Tripod locked for the entire shot. Plaster cracks and wall edges stay registered at fixed screen coordinates. Only the projected contour performs its scripted deformation. Preserve distinctive profile landmarks and the specified final light cue.")
+        rules.append("Tripod locked. Pin the base of the shadow to the same cracks in plaster. Preserve wall texture under it. Only the scripted contour edges stretch within the wall plane. Keep the mass still and finish the requested lighting cue.")
     if handoff(shot):
         rules.append("Complete the handoff before the departure. Track one object through contact and release. It stays with the recipient. Preserve each visible face, accessories and wardrobe before and after occlusion. Only the scripted subjects leave.")
     return " ".join(rules)
@@ -175,6 +181,10 @@ def constraints(shot, assets, temporal=False):
     smile = bool(re.search(r'\b(?:smil\w*|grin\w*|laugh\w*)\b|微笑|邪笑|獰笑|狞笑|笑意', positive, re.I))
     special = direction_rules(shot,assets)
     rules = [special] if special else []
+    if shot.get("physical_plan"):
+        rules.insert(0,physical_logic.direction(shot["physical_plan"],temporal))
+    if temporal and shot.get("edit_direction"):
+        rules.append(shot["edit_direction"])
     if re.search(r'镜前空无一人|仅在玻璃内|镜外没有身体|reflection only|only (?:the |his |her )?reflection',text,re.I):
         rules.append("Only the reflection is visible within the glass. Keep the space outside the mirror empty, including the foreground. Preserve the exact mirror framing.")
     elif re.search(r'真人静止|only the reflection smiles',text,re.I):
@@ -235,8 +245,10 @@ def image_inputs(shot, assets, style, reserve=0):
         if not asset.get('images') or (asset['kind']=='character' and not projected and (key not in visible or observer)):
             continue
         if asset.get('form') == 'shadow':
+            if shot.get("composition_reference") and shot.get("physical_plan",{}).get("wall"):
+                continue  # The supplied wall study already includes the contour in place.
             item = next((i for i in asset['images'] if i.get('role')=='silhouette_profile'), asset['images'][0])
-            label = f"{asset['name']}: OUTLINE REFERENCE ONLY. Reuse the horn/head/body contour as a projected flat shadow; this is not an animal material or anatomy reference."
+            label = f"{asset['name']}: OUTLINE REFERENCE ONLY. Project just the specified contour onto the wall, retaining the surface grain and perspective."
         else:
             if asset['kind']=='character':
                 close = bool(re.search(r'close.up|portrait|特寫|特写',text,re.I))

@@ -1,0 +1,367 @@
+"""Translate authored prop handling into evidence requirements for each candidate."""
+import re
+
+
+def grip(text):
+    side = re.search(r"(left|right|both)[ -]?(hand|arm)s?\b|([左右双雙])(手|臂)",text,re.I)
+    if side:
+        if side[1]:
+            return side[1].lower()+"_"+side[2].lower()
+        return {"左":"left","右":"right","双":"both","雙":"both"}[side[3]]+("_hand" if side[4]=="手" else "_arm")
+    if re.search(r"\b(?:carry|carries|carrying|holds?|held|holding|grips?|gripping|grasps?|in .*?hands?|between .*?fingers)\b|"
+                 r"指[间間]|手[中里裡握持提执執]|握[住着著紧緊]|提[着著]|[执執]|夹在|夾在",text,re.I):
+        return "hand"
+
+
+def stop_required(action):
+    # A camera, gaze or moving object coming to rest is a different instruction.
+    travel = re.search(r"步行|缓步|緩步|前行|走[向到进進出上过過]|踏上|跑[向到]|"
+                       r"\b(?:walk|run|stride|approach|step)(?:s|ing|ed)?\b",action,re.I)
+    if not travel:
+        return False
+    end = action[travel.start():]
+    end = re.sub(r"(?:镜头|鏡頭|视线|視線|焦点|焦點|目光|camera|focus|gaze)[^，,。.；;]*","",end,flags=re.I)
+    return bool(re.search(r"停[下在住步]|止步|\b(?:stops?|halts?|comes? to a stop)\b",end,re.I)
+                and not re.search(r"不停|不要停|without stopping|never stops?|does not stop|继续走|繼續走|walks? on|resumes? walking",end,re.I))
+
+
+def resolve(shot, assets, scene):
+    """Read the original text even for saved cuts with empty held_props maps."""
+    fields = scene.get("fields",{})
+    image = shot["image_prompt"]
+    action = shot["motion_prompt"].removeprefix(image)
+    cast = list(dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"]))
+    actors = {k:assets[k]["name"] for k in cast if k in assets and assets[k].get("form")!="shadow"}
+    props = {k:a for k,a in assets.items() if a["kind"]=="prop"}
+    rules = {}
+    for key, asset in props.items():
+        name = asset["name"]
+        def relevant(text):
+            if len(props)==1:
+                return text
+            return " ".join(part for part in re.split("[，。；,.;]",text) if name.casefold() in part.casefold())
+        start = shot["incoming"].get("held_props",{}).get(key,"")
+        end = shot["outgoing"].get("held_props",{}).get(key,"")
+        opening = relevant(image)
+        beat = relevant(action)
+        source = relevant(fields.get("image_prompt","")+" "+fields.get("motion",""))
+        design = asset.get("description","").split(" Visible reference details")[0]
+        if not actors and not (start or end):
+            continue
+        def owner(text):
+            matches = [k for k,n in actors.items() if n.casefold() in text.casefold() or k in text]
+            if len(matches)==1:
+                return matches[0]
+            return next(iter(actors)) if len(actors)==1 else ""
+        transition = "hold"
+        if re.search(r"递给|遞給|接过|接過|转交|轉交|\b(?:hands? (?:over|to)|passes? (?:the|a)|receives?|handoff)\b",beat,re.I):
+            transition = "transfer"
+        elif re.search(r"拿起|捡起|撿起|拾起|抓起|\b(?:picks? up|lifts? from)\b",beat,re.I):
+            transition = "pickup"
+        elif re.search(r"放下(?!手|双手|雙手)|松开(?!手)|鬆開(?!手)|扔掉|\b(?:drops?|releases?|sets? down|puts? down)\b",beat,re.I):
+            transition = "release"
+        elif start and end and start!=end:
+            if grip(start) and grip(end) and owner(start)!=owner(end):
+                transition = "transfer"
+            elif bool(grip(start))!=bool(grip(end)):
+                transition = "release" if grip(start) else "pickup"
+            elif grip(start)!=grip(end):
+                transition = "switch"
+        # Prop descriptions may specify the hand even if the action uses an alias.
+        # Do not infer a hold just because a hand and a tabletop prop coexist.
+        handling = " ".join((beat,opening,source,design))
+        if not (start or end) and re.search(r"\b(?:empty[- ]handed|not holding|does not hold)\b|双手空空|不持|不拿",handling,re.I):
+            continue
+        if transition=="hold" and not (start or end or re.search(
+                r"指[间間]|手[中里裡握持提执執拿]|(?:[执執握拿夹夾]|(?<![保维維支坚堅])持|提[起着著])[^。，, ]{1,5}|"
+                r"\b(?:holding|held|holds?|carry|carries|carrying|grips?|gripping|grasps?|between .*?fingers|in (?:the |his |her )?(?:left|right) hand)\b",
+                handling,re.I)):
+            continue
+        if start and end and not grip(start) and not grip(end) and transition=="hold":
+            continue
+        common = grip(handling) or ("hand" if re.search(r"提|握|拿|[执執]",handling) else None)
+        if not common and not (grip(start) or grip(end)) and transition=="hold":
+            continue
+        first = grip(start) or common or "hand"
+        last = grip(end) or (first if transition=="hold" else grip(beat) or "hand")
+        holder = owner(start) or owner(opening) or owner(beat) or owner(design)
+        recipient = owner(end) or (holder if transition!="transfer" else "")
+        rules[key] = {"name":name,"mode":transition,"first":first,"last":last,
+                      "holder":holder,"recipient":recipient}
+        if (transition=="hold" and re.search(r"umbrella|parasol|伞|傘",name,re.I)
+                and re.search(r"伞沿|傘沿|伞面|傘面|canopy|open umbrella|撑伞|撐傘",handling,re.I)
+                and not re.search(r"收[起拢攏]?[伞傘]|开伞|開傘|closed|folded|opens? (?:the |an )?umbrella",handling,re.I)):
+            rules[key]["canopy"] = True
+    stop = bool(actors and stop_required(action))
+    door = bool(re.search(r"门|門|\bdoor\b",image+action,re.I) and re.search(
+        r"(?:门|門).{0,5}(?:推开|打开|開|开)|推[开開]?[门門]|(?:opens?|pushes?).{0,18}\bdoor\b",action,re.I))
+    if not rules and not stop and not door:
+        return {}
+    return {"props":rules,"actors":actors,"stop":stop,"door":door}
+
+
+def bind_holds(shot, plan):
+    """Fill only persistent holds. Preserve authored transfers and existing state."""
+    for key,rule in plan.get("props",{}).items():
+        if rule["mode"]!="hold" or not rule["holder"]:
+            continue
+        actor = plan["actors"][rule["holder"]]
+        for edge in ("incoming","outgoing"):
+            state = shot[edge]
+            if rule["holder"] in state["cast"]:
+                state.setdefault("held_props",{}).setdefault(key,actor+"'s "+rule["first"].replace("_"," "))
+
+
+def direction(plan, temporal):
+    parts = []
+    for rule in plan.get("props",{}).values():
+        name, mode = rule["name"], rule["mode"]
+        who = plan["actors"].get(rule["holder"],"The scripted holder")
+        if mode=="pickup":
+            parts.append(f"Begin with {name} resting on its support before pickup.")
+        else:
+            parts.append(f"From the opening frame {who} already supports {name} with the anatomical "
+                         f"{rule['first'].replace('_',' ')}. Show the contact point and supporting limb clearly. "
+                         "Keep one connected object. Use the written side even if the picture differs. "
+                         "Frame slightly off axis if needed, respecting the requested viewpoint. Keep unused hands empty.")
+            if rule.get("canopy"):
+                parts.append("Open canopy overhead from frame one. Show the bent elbow, fingers wrapped around the handle "
+                             "near shoulder height and an uninterrupted shaft from the grip to the canopy.")
+        if temporal:
+            if mode=="hold":
+                parts.append("Maintain that grip continuously. The object follows the hand with natural weight and inertia.")
+            elif mode=="release":
+                parts.append("Show the grip release before separation and a physically continuous path to the destination.")
+            else:
+                recipient = plan["actors"].get(rule["recipient"],"the recipient")
+                parts.append(f"Show the {mode} through contact. End with {recipient} supporting {name} with "
+                             f"the {rule['last'].replace('_',' ')}.")
+    if temporal and plan.get("stop"):
+        parts.append("Decelerate at the scripted mark. Plant both feet and hold the stopped position for the final half second.")
+    if temporal and plan.get("door"):
+        parts.append("The door moves on its hinge under the applied force. Reach the specified opening before the cut and hold it.")
+        if plan.get("soft_exit"):
+            parts.append("Finish the physical opening before the last half second. The foreground falls out of focus as the light becomes the visual link.")
+    if plan.get("wall"):
+        parts.append("Side light grazes the wall. The cast shadow is a reduction of light on the same material. "
+                     "Keep surface grain, cracks and highlights traceable across the boundary. "
+                     "A soft penumbra follows the uneven surface. Reflected fill light reveals detail inside the shadow. "
+                     "The shadow stays on the wall and stops at the wall boundary. Empty air in front.")
+        if plan.get("fixed"):
+            parts.append("A broad connected base merges into existing shade at the edge of the frame. "
+                         "Anchor it to the same mortar joints throughout. Only the scripted edge details deform.")
+        if temporal and plan.get("white_end"):
+            parts.append("Finish with a burst of white light washing out the wall through the last frame.")
+    return " ".join(parts)
+
+
+def repair(plan, response, temporal):
+    """Turn the failed observations into a positive change to the next take."""
+    changes = []
+    for source in ("opening","physical"):
+        report = response.get(source)
+        if not isinstance(report,dict):
+            continue
+        wall = report.get("wall")
+        if isinstance(wall,dict):
+            if wall.get("light")!="cast_light" or wall.get("texture")!="continuous":
+                changes.append("Raise reflected fill until the shaded surface is midtone. Show one continuous groove crossing the soft light boundary, with tiny relief highlights on both sides.")
+            if plan.get("fixed") and (wall.get("base")!="connected" or wall.get("anchor") in ("sliding","flying")):
+                changes.append("Reframe close enough for the broad base to extend beyond the frame. Pin its junction to one fixed surface landmark. Reduce motion to the outermost tips.")
+        if isinstance(report.get("edge_motion"),dict) and report["edge_motion"].get("change")!="relit":
+            changes.append("Sweep only the scripted edge across a single visible crack, progressively dimming that patch while leaving its geometry fixed.")
+        if isinstance(report.get("door"),dict) and report["door"].get("gap")!="widened":
+            changes.append("Begin hinge movement with the first push. Reach the written gap by mid-shot and sustain the light through the opening.")
+        if isinstance(report.get("ending"),dict) and report["ending"].get("feet")!="planted":
+            changes.append("Shorten the approach. Complete the last step by three quarters of the clip and settle weight on both feet.")
+    if plan.get("props"):
+        changes.append(direction(plan,temporal))
+    return " ".join(dict.fromkeys(changes)) or str(response.get("correction") or direction(plan,temporal))
+
+
+def survey(plan, count, temporal):
+    """Ask about what is supported without giving the model the expected answer."""
+    fields = {}
+    targets = {k:v["name"] for k,v in plan["props"].items()}
+    def obj(properties):
+        return {"type":"object","additionalProperties":False,"required":list(properties),"properties":properties}
+    def choice(*values):
+        return {"type":"string","enum":list(values)}
+    evidence = {"type":"string","minLength":1,"maxLength":140}
+    for key in targets:
+        sample = obj({"evidence":evidence,
+                      "support":choice("left_hand","right_hand","both_hands","left_arm","right_arm","both_arms",
+                                       "resting","absent","unsupported","occluded","unclear"),
+                      "holder":choice(*plan["actors"],"none","unclear")})
+        observations = {f"frame_{i+1}":sample for i in range(count)}
+        if temporal:
+            observations["path"] = choice("continuous","pickup","release","transfer","switch","appeared","vanished",
+                                          "floating","duplicated","unclear")
+        fields[key] = obj(observations)
+    if temporal and plan["stop"]:
+        fields["ending"] = obj({"evidence":evidence,"feet":choice("planted","moving","unclear")})
+    if temporal and plan.get("door"):
+        fields["door"] = obj({"evidence":evidence,"gap":choice("widened","unchanged","closed","unclear"),
+                              "foreground":choice("soft","sharp","unclear")})
+    if plan.get("wall"):
+        fields["wall"] = obj({"evidence":evidence,
+                              "boundary_evidence":evidence,
+                              "light":choice("cast_light","paint","cutout","black_fill","unclear"),
+                              "surface":choice("flat_on_wall","solid","detached","missing","unclear"),
+                              "texture":choice("continuous","opaque","unclear"),
+                              "base":choice("connected","isolated","unclear")})
+        if temporal:
+            fields["wall"] = obj({**fields["wall"]["properties"],
+                                  "anchor":choice("registered","sliding","flying","unclear"),
+                                  "camera":choice("locked","moving","unclear"),
+                                  "ending":choice("white_light","other","unclear")})
+        if temporal and plan.get("deform"):
+            fields["edge_motion"] = obj({"evidence":evidence,"change":choice("relit","static","moved_material","unclear")})
+    question = (
+        f"Examine only these {count} chronological images. Track these objects {targets}. Actor labels {plan['actors']}. "
+        "For every image report what each hand is doing, tracing the object to actual load-bearing contact. "
+        "Use anatomical left/right. In rear view the subject's left is screen left. Identify holder by label. "
+        "An object overhead or touching a silhouette does not prove grip. If hands hang free or hold other things "
+        "and an object floats use unsupported. If missing use absent. Never invent an unseen grip. "
+        "Use occluded only for a contact point temporarily hidden by something. Describe changes in support "
+        "from visible evidence only. A new object with no source is appeared. "
+        "For ending compare feet, stride and position relative to the ground across the final samples. "
+        "A lifted foot or ongoing step means moving. Require a settled stance for planted. "
+        "For a door compare the actual gap between its edges from first to last. Report final sharpness of foreground hand and wood. ")
+    if plan.get("wall"):
+        question = (f"Study these {count} candidate images in order. " + (question if targets or plan.get("door") or plan.get("stop") else "") +
+        "For wall imagery track the dark shape against fixed cracks or stains. Inspect texture inside it and where its base meets "
+        "the wall. Cite one landmark. A flat pattern of light or pigment on a wall is flat_on_wall. Only a three-dimensional "
+        "object with its own volume is solid. A shape separated from the wall is detached. "
+        "Connected means a broad shadow base merging into surrounding shade or extending out of frame. "
+        "An isolated head or sticker is isolated even if dark. Continuous texture requires actual masonry details "
+        "visible through the shadow. "
+        "In boundary_evidence trace a specific feature from light into shade. What changes across the edge? "
+        "Surface texture alone also occurs on paint. Look for reduced direct light, retained bounce light and a penumbra "
+        "following relief (cast_light). Pigment stains or brush outlines indicate paint. Distinguish pasted cutouts and "
+        "uniform black fill. Darkness alone is inconclusive. Use unclear without positive lighting evidence.")
+        if temporal:
+            question += (" Cite the most displaced frame. Use flying for an independently drifting head, sliding for "
+                         "whole-shape translation. Local edge deformation with fixed base is registered. Judge before any final flash. "
+                         "If asked about edge motion identify a fixed feature that becomes shaded or lit as the contour "
+                         "changes before the flash. Global fading is static.")
+    return question, obj(fields)
+
+
+def verify(plan, report, count, temporal):
+    """An unproven contact, transition or final stop cannot receive a pass."""
+    failures, unknown, notes = [], [], []
+    report = report if isinstance(report,dict) else {}
+    def detail(value):
+        return isinstance(value,str) and value.strip().lower() not in {"","none","pass","n/a","unclear"}
+    for key, rule in plan["props"].items():
+        item = report.get(key)
+        name, mode = rule["name"], rule["mode"]
+        if not isinstance(item,dict) or count<1:
+            unknown.append(f"{name} missing support observations")
+            continue
+        if temporal:
+            path = item.get("path")
+            if path in ("appeared","vanished","floating","duplicated"):
+                failures.append(f"{name} {path}")
+            elif path in ("continuous","pickup","release","transfer","switch"):
+                if path!=("continuous" if mode=="hold" else mode):
+                    failures.append(f"{name} unexpected {path} for {mode}")
+            else:
+                unknown.append(f"{name} trajectory unproven")
+        previous_contact = None
+        for i in range(count):
+            sample = item.get(f"frame_{i+1}")
+            label = f"{name} frame {i+1}"
+            if not isinstance(sample,dict) or not detail(sample.get("evidence")):
+                unknown.append(f"{label} missing physical evidence")
+                continue
+            support, holder = sample.get("support"),sample.get("holder")
+            note = f"{label} {support} ({holder}) {sample['evidence'][:140]}"
+            notes.append(note)
+            if support in ("unsupported","absent"):
+                failures.append(note)
+                continue
+            if support=="occluded" and 0<i<count-1 and item.get("path")=="continuous":
+                continue
+            if support not in ("left_hand","right_hand","both_hands","left_arm","right_arm","both_arms","resting"):
+                unknown.append(note)
+                continue
+            final = temporal and i==count-1
+            if (mode=="pickup" and i==0) or (mode=="release" and final):
+                if support!="resting" or holder!="none":
+                    failures.append(note)
+                continue
+            if mode!="hold" and 0<i<count-1:
+                continue
+            expected = rule["last" if final else "first"]
+            who = rule["recipient" if final else "holder"]
+            if support=="resting" or holder=="none" or (support!=expected and not (
+                    expected=="hand" and support in ("left_hand","right_hand","both_hands"))):
+                failures.append(note)
+            elif not isinstance(holder,str) or holder not in plan["actors"]:
+                unknown.append(note)
+            elif who and who!=holder:
+                failures.append(note)
+            elif mode=="hold":
+                if previous_contact and previous_contact!=(holder,support):
+                    failures.append("Unscripted change of grip. "+note)
+                previous_contact = (holder,support)
+    if temporal and plan["stop"]:
+        ending = report.get("ending")
+        if not isinstance(ending,dict) or not detail(ending.get("evidence")) or ending.get("feet") not in ("planted","moving"):
+            unknown.append("Unproven final stop")
+        elif ending["feet"]=="moving":
+            failures.append("Still moving at the scripted stop. "+ending["evidence"])
+        else:
+            notes.append("Stop. "+ending["evidence"])
+    if temporal and plan.get("door"):
+        door = report.get("door")
+        if not isinstance(door,dict) or not detail(door.get("evidence")):
+            unknown.append("Missing door evidence")
+        else:
+            for key,expected in [("gap","widened"),("foreground","soft")]:
+                if key=="foreground" and not plan.get("soft_exit"):
+                    continue
+                if door.get(key) in (None,"unclear"):
+                    unknown.append(f"Door {key} unclear")
+                elif door[key]!=expected:
+                    failures.append(f"Door {key} was {door[key]}. "+door["evidence"])
+            notes.append(door["evidence"])
+    if plan.get("wall"):
+        wall = report.get("wall")
+        if not isinstance(wall,dict) or not detail(wall.get("evidence")):
+            unknown.append("Missing wall attachment evidence")
+        else:
+            expected = {"surface":"flat_on_wall","texture":"continuous","light":"cast_light"}
+            if not detail(wall.get("boundary_evidence")):
+                unknown.append("Missing evidence of light falloff across the shadow boundary")
+            else:
+                notes.append(wall["boundary_evidence"])
+            if temporal and plan.get("deform"):
+                edge = report.get("edge_motion")
+                if not isinstance(edge,dict) or not detail(edge.get("evidence")) or edge.get("change") in (None,"unclear"):
+                    unknown.append("Unverified change of illumination under moving contour")
+                elif edge["change"]!="relit":
+                    failures.append("Shadow edge was "+str(edge["change"])+". "+edge["evidence"])
+                else:
+                    notes.append(edge["evidence"])
+            if plan.get("fixed"):
+                expected["base"] = "connected"
+            if temporal and plan.get("fixed"):
+                expected.update(anchor="registered",camera="locked")
+            if temporal and plan.get("white_end"):
+                expected["ending"] = "white_light"
+            for k,value in expected.items():
+                if wall.get(k) in (None,"unclear"):
+                    unknown.append(f"Unverified projection {k}")
+                elif wall[k]!=value:
+                    failures.append(f"Projection {k} was {wall[k]}. "+wall["evidence"])
+            if temporal and wall.get("anchor")=="flying" and not plan.get("fixed"):
+                failures.append("Projection moved off the wall. "+wall["evidence"])
+            notes.append(wall["evidence"])
+    if failures:
+        return "fail", " | ".join(failures+unknown)
+    if unknown or not notes:
+        return "uncertain", " | ".join(unknown) or "Missing physical evidence"
+    return "pass", " | ".join(notes)

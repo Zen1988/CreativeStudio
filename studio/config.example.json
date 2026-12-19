@@ -41,7 +41,9 @@
   "image_quality": {
     "enabled": true,
     "model": "",
-    "mmproj": ""
+    "mmproj": "",
+    "gpu_layers": "auto",
+    "fallback": {"model": "", "mmproj": ""}
   },
   "music_analysis": {
     "python": "",

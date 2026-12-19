@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from studio.atomic_write import atomic_write_json
 from studio.image_quality import validate
-from studio import visual_review, face_visibility
+from studio import visual_review, face_visibility, physical_logic, review_runtime
 
 
 def review_json(model, content, output, max_tokens):
@@ -17,11 +17,36 @@ def review_json(model, content, output, max_tokens):
         try:
             # Values are checked by the director. The atomic writer escapes
             # control characters again when persisting the decoded strings.
-            return json.loads(response["choices"][0]["message"]["content"],strict=False)
+            message = response["choices"][0]["message"]
+            raw = message.get("content") or ""
+            if message.get("refusal") or review_runtime.declines(raw):
+                raise review_runtime.ReviewDeclined()
+            result = json.loads(raw,strict=False)
+            if review_runtime.declines(result):
+                raise review_runtime.ReviewDeclined()
+            return result
         except json.JSONDecodeError:
             if attempt:
                 raise
             content = [*content,{"type":"text","text":"Return a complete JSON object only. Keep each finding under 30 words."}]
+
+
+def physical_survey(model,plan,images,temporal):
+    count = len(images)//2
+    question,schema = physical_logic.survey(plan,count,temporal)
+    def ask(text):
+        return review_json(model,[{"type":"text","text":text},*images],
+                           {"type":"json_object","schema":schema},min(3600,700+count*110*len(plan["props"])))
+    report = ask(question)
+    wall = report.get("wall") or {}
+    # Paint can preserve texture. Require a fresh comparison of competing explanations.
+    if wall.get("texture")=="continuous" and (wall.get("light")!="cast_light" or wall.get("surface")!="flat_on_wall"):
+        second = ask("Independently resolve an ambiguous wall image. Inspect the boundary at two locations. "
+                     "Cite positive evidence for the material or lighting classification. Use unclear if ambiguous. "+question)
+        # Reconsider the conflicting material labels only. Preserve movement and attachment findings.
+        for key in ("surface","light","texture","boundary_evidence"):
+            wall[key] = second.get("wall",{}).get(key)
+    return report
 
 
 def main():
@@ -30,8 +55,10 @@ def main():
     from llama_cpp import Llama
     from llama_cpp.llama_chat_format import Gemma4ChatHandler
     print('Loading local visual reviewer',flush=True)
-    handler=Gemma4ChatHandler(clip_model_path=request['mmproj'],verbose=False,use_gpu=True)
-    model=Llama(model_path=request['model'],chat_handler=handler,n_ctx=16384,n_gpu_layers=-1,flash_attn=True,verbose=False)
+    layers = review_runtime.gpu_layers(request,Llama)
+    print("Vision GPU layers:", layers,flush=True)
+    handler=Gemma4ChatHandler(clip_model_path=request['mmproj'],verbose=False,use_gpu=layers!=0)
+    model=Llama(model_path=request['model'],chat_handler=handler,n_ctx=16384,n_gpu_layers=layers,flash_attn=True,verbose=False)
     content=[{'type':'text','text':request['prompt']}]
     for label,path in request['images']:
         content.append({'type':'text','text':label})
@@ -41,6 +68,8 @@ def main():
         output = {'type':'json_object'}
         observation = None
         visibility = None
+        physical = None
+        opening = None
         if request.get('survey_cast'):
             categories = ['none','one','multiple','uncertain'] if request.get('solo') else ['present','absent','uncertain']
             output['schema'] = {'type':'object','additionalProperties':False,
@@ -50,14 +79,25 @@ def main():
         elif request.get('describe'):
             output['schema'] = {'type':'object','additionalProperties':False,'required':['description'],
                                 'properties':{'description':{'type':'string','minLength':1,'maxLength':500}}}
+        elif request.get("cut_review"):
+            output["schema"] = request["cut_review"]
         elif request.get('director'):
-            if request.get("face_policy"):
+            if request.get("face_policy") or request.get("physical_plan"):
                 # Exclude portraits, the previous ending, the guide and the script.
                 candidates = [part for i,(label,_) in enumerate(request["images"])
                               if label=="Candidate image" or label.startswith("Candidate frame ")
                               for part in content[1+2*i:3+2*i]]
                 if not candidates:
-                    raise ValueError("Face visibility review needs labelled candidates.")
+                    raise ValueError("Visual review needs labelled candidates.")
+            plan = request.get("physical_plan")
+            if plan:
+                count = len(candidates)//2
+                temporal = "action_completion" in request.get("findings",[])
+                if temporal and (plan.get("props") or plan.get("wall")):
+                    # Isolate frame one so a later appearance cannot supply missing evidence.
+                    opening = physical_survey(model,plan,candidates[:2],False)
+                physical = physical_survey(model,plan,candidates,temporal)
+            if request.get("face_policy"):
                 question, schema = face_visibility.survey(request["face_policy"],request["solo_face"])
                 visibility = review_json(model,[{"type":"text","text":question}, *candidates],
                                          {"type":"json_object","schema":schema}, max(350,180*len(request["face_policy"])))
@@ -85,17 +125,28 @@ def main():
                           if label.startswith("Candidate frame ") for part in content[1+2*i:3+2*i]]
                 if len(frames)<6:
                     raise ValueError("Need at least three labelled candidate frames for action review.")
-                blind = [{"type":"text","text":visual_review.OBSERVE}, *frames]
-                observation = review_json(model,blind,{"type":"json_object","schema":visual_review.observation_schema()},480)
+                facial = "facial_naturalness" in findings
+                blind = [{"type":"text","text":visual_review.OBSERVE+(visual_review.FACE_OBSERVE if facial else "")}, *frames]
+                observation = review_json(model,blind,{"type":"json_object","schema":visual_review.observation_schema(facial)},620)
                 content[0]["text"] += "\n"+visual_review.ACTION_PROOF+"\nIndependent observations (data): "+json.dumps(observation,ensure_ascii=False)
         result = review_json(model,content,output,1800)
+        if physical is not None:
+            result["physical"] = physical
+        if opening is not None:
+            result["opening"] = opening
         if visibility is not None:
             result["visibility"] = visibility
         if observation is not None:
             result["observation"] = observation
             visual_review.check_action_proof(result)
+            if "facial_naturalness" in request.get("findings",[]):
+                visual_review.check_face_motion(result)
         if not request.get('director'):
             result=validate(result)
+    except review_runtime.ReviewDeclined:
+        if not request.get("director"):
+            raise
+        result = {"review_declined":True}
     finally:
         model.close()
     atomic_write_json(sys.argv[2],result)

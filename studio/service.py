@@ -810,6 +810,8 @@ class Studio:
                 result["asset_snapshot"] = approved
                 return result
             scene = bible.scene_for(project,index)
+            if job.get("director") and shot.get("composition_reference"):
+                scene = {**scene,"use":"reference","image":shot["composition_reference"]}
             if shot_conditioning.restage_body(shot,approved):
                 scene = {}
             prompt, references = shot_conditioning.image_inputs(shot, approved, project['style'],int(bool(scene.get("image"))))
@@ -818,6 +820,10 @@ class Studio:
                     raise ValueError("A scene guide needs one free image slot. Use at most three other pictured assets.")
                 references.append(scene["image"])
                 prompt += f"\nReference {len(references)} guides composition and lighting. Keep each character's own identity reference."
+                if shot.get("physical_plan",{}).get("props"):
+                    prompt += " Written prop assignments override the reference pose, including the anatomical hand. Show the point of contact clearly."
+                if shot.get("physical_plan",{}).get("wall"):
+                    prompt += " Match this scene picture's shadow attachment, orientation, light falloff and visible masonry. Extend the wall laterally into widescreen without stretching the design."
             previous_quality=(shot.get('candidate_image') or {}).get('quality') or {}
             if previous_quality.get('decision')=='repair' and not job.get("director"):
                 prompt+='\nCorrect the previous failed candidate. Observed defects: '+json.dumps(previous_quality.get('issues',[]),ensure_ascii=False)

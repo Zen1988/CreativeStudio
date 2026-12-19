@@ -67,7 +67,7 @@ class VisualReviewTests(unittest.TestCase):
             frame.write_bytes(b"frame")
             labels = ["Candidate frame "+str(n) for n in range(1,6)]
             request = {"director":True,"checks":["action_completion"],"findings":["action_completion"],
-                       "prompt":"private direction","model":"test","mmproj":"test",
+                       "prompt":"private direction","model":"test","mmproj":"test","gpu_layers":0,
                        "images":[["Original portrait",str(ref)],["Starting guide",str(ref)],
                                  *[[name,str(frame)] for name in labels]]}
             req,out = root/"request.json",root/"response.json"

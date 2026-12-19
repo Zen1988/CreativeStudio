@@ -117,6 +117,16 @@ Every named human gets a separate build check from the first keyframe through vi
 
 When a build check fails and a full-body reference is available, the director can rebuild the pose using that reference in place of the scene picture. It retains the location and prop references. Continuations still use the preceding clip.
 
+### Staging and automatic retakes
+
+Write the story beats and any details you care about. The local planner fills gaps in the opening, movement and ending using the previous approved ending when available and the next scripted beat. For example, a hand pushing a door can finish the movement early enough for the light through the gap to lead into the next shot. An explicit hand, camera position, reveal or cut in the Bible takes priority. The saved cut keeps the staging for each reviewed attempt. On rejection the planner sees the failed staging and evidence and revises the next attempt.
+
+The reviewer inspects the opening separately for carried props and projected wall shadows. It checks visible support, changes of grip, scripted stops, door movement, eyes and facial motion. For a wall shadow it looks for a change in illumination across the same surface feature. A locked projection also requires a connected base and stable landmarks. Scripted contour changes need evidence of local changes in light before a final flash. A human silhouette in a doorway does not automatically require wall projection.
+
+Once both clips pass, the director checks three frames on each side of the cut against the intended transition. A failed connection can trigger one automatic correction of the affected side and any dependent shots. The final assembly checks the exact clip pairs again against saved approvals. Unresolved edits block export. Automatic focus and white-light finishes preserve clip timing. Sampling and model judgments can miss brief faults or reject plausible takes.
+
+For local Gemma vision review, `image_quality.gpu_layers` defaults to `"auto"`. With NVIDIA memory reporting available, Studio estimates how many layers fit, leaving the rest in system memory. Set a layer count manually if needed. Zero uses CPU and -1 requests full GPU loading. This estimate cannot guarantee that a model will fit. Use a compatible vision model and projector with enough available system RAM. The optional `image_quality.fallback` takes its own `model` and `mmproj` paths. On a recognized refusal the first worker exits before the backup reviews the same media. If neither can assess it, Studio retains the candidate without spending another render attempt.
+
 ## Test and develop
 
 ```powershell

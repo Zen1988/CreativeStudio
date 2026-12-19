@@ -6,7 +6,7 @@ import unicodedata
 from bisect import bisect_left
 from collections import defaultdict
 
-from . import contracts, music_map
+from . import contracts, music_map, physical_logic
 
 FPS = contracts.CAPABILITIES["fps"]
 LIMIT = FPS * contracts.CAPABILITIES["max_duration"]
@@ -245,5 +245,8 @@ def details(rows,assets):
         shots.append({"id":row["id"],"relation":row["relation"],"duration":row["duration"],
                       "asset_ids":row["asset_ids"],"image_prompt":frame,
                       "motion_prompt":frame+" "+action,"dialogue":[],
-                      "incoming":state.copy(),"outgoing":state.copy()})
+                      "incoming":{**state,"held_props":{}},"outgoing":{**state,"held_props":{}}})
+        selected = {k:{**assets[k],**(assets[k].get("approved") or {})} for k in row["asset_ids"]}
+        plan = physical_logic.resolve(shots[-1],selected,{"fields":guide["direction"]})
+        physical_logic.bind_holds(shots[-1],plan)
     return contracts.plan({"shots":shots},assets)

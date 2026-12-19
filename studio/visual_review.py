@@ -32,12 +32,30 @@ def hidden_face(shot):
 
 def instructions(spec, temporal):
     rules = {}
+    if spec.get("staging"):
+        rules["blocking"] = ("Check the visible staging and spatial relationships. Require credible motivation, "
+                             "contact and weight where applicable. Judge the opening only for a still. Allow equivalent "
+                             "natural staging. Written script and visibility rules override inferred choices.")
+    if temporal or spec.get("physical_plan"):
+        rules["physical_logic"] = (
+            "Check cause and effect, contact, weight, balance, continuous trajectories and changes of state. "
+            "Trace each carried object to the correct person's supporting hand or arm. Check both hands, "
+            "even in rear views. Reject unsupported props, unexplained appearances, substitutions, duplicated "
+            "items and impossible interactions unless explicitly scripted. Check only the current phase. "
+            "Cite concrete visible evidence for contact or for physically coherent movement in empty shots.")
     if spec.get("face_policy"):
         rules["scripted_visibility"] = (
             "Verify mandatory_framing separately for every listed subject. Cite the most exposed features "
             "and sample number for each. Check frame edges, profile, reflections and turns. Reject even brief "
             "leaks, early or missing reveals. Require only the scripted phase for a still.")
     if spec.get("required_people"):
+        if not spec.get("concealed_face") or spec.get("face_references"):
+            rules["facial_naturalness"] = (
+                "Inspect eyes and expression independently of identity. Track pupils, eyelids, brows, mouth, "
+                "jaw and cheek geometry. Reject impossible eye divergence, sliding features, expression jumps "
+                "or unmotivated lens contact that breaks the directed gaze. Allow blinks, asymmetry, perspective, "
+                "scripted acting and natural occlusion. Describe the least natural moment with frame numbers. "
+                "If no facial detail is visible cite the obstruction instead of inventing features.")
         rules["proportions"] = (
             "Compare visible head to shoulders, torso, upper arm, forearm, wrist and hand scale against each "
             "named original body reference and natural anatomy. Account for crouching, foreshortening, lens, "
@@ -86,13 +104,24 @@ def ground_cues(text):
     return bool(gaze), bool(focus)
 
 
-def observation_schema():
-    return {"type":"object","additionalProperties":False,"required":["events","last_gaze","last_focus","end_detail"],
-            "properties":{
+def observation_schema(facial=False):
+    fields = {
                 "events":{"type":"string","minLength":1,"maxLength":500},
                 "last_gaze":{"type":"string","enum":["down","toward_camera","up","elsewhere","hidden","unclear"]},
                 "last_focus":{"type":"string","enum":["ground","person","object","other","unclear"]},
-                "end_detail":{"type":"string","minLength":1,"maxLength":180}}}
+                "end_detail":{"type":"string","minLength":1,"maxLength":180}}
+    if facial:
+        fields.update(face_evidence={"type":"string","minLength":1,"maxLength":200},
+                      face_motion={"type":"string","enum":["natural","distorted","not_visible","unclear"]})
+    return {"type":"object","additionalProperties":False,"required":list(fields),"properties":fields}
+
+
+FACE_OBSERVE = (
+    " Inspect the clearest face and every change in gaze. Compare left and right pupil direction relative to "
+    "the eyelids and head, blink timing, mouth corners, cheeks and jaw across samples. Cite the frame number "
+    "and visible detail in face_evidence. Use distorted for incompatible eye motion, slipping or duplicated "
+    "features or abrupt anatomical distortion. Use not_visible only if no facial features can be inspected. "
+    "Real changes in expression, blinking, natural asymmetry and perspective alone are not distortion.")
 
 
 OBSERVE = (
@@ -130,6 +159,19 @@ def check_action_proof(result):
     else:
         return
     result["evidence"] = "Incomplete visual evidence for the scripted action. "+detail
+
+
+def check_face_motion(result):
+    observed = result["observation"]
+    state = observed.get("face_motion")
+    detail = str(observed.get("face_evidence") or "").strip()
+    if state=="distorted":
+        result["checks"]["facial_naturalness"] = "fail"
+    elif (state not in ("natural","not_visible") or not detail) and result["checks"]["facial_naturalness"]!="fail":
+        result["checks"]["facial_naturalness"] = "uncertain"
+    else:
+        return
+    result["evidence"] = "Facial movement. "+(detail or "Unable to verify visible facial motion.")+" "+result["evidence"]
 
 
 def verify_ending(spec, observed):

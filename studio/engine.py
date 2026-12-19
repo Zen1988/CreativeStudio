@@ -49,6 +49,7 @@ def bind(value: Any, context: dict) -> Any:
 
 
 class LiveEngine:
+    plans_blocking = True
     supports_storyline = True
     auto_recovery = True
     requires_single_view_references = True
@@ -112,6 +113,20 @@ class LiveEngine:
         marker.unlink()
 
     def _vision(self, job, config, prompt, images, director=False):
+        result = self._vision_once(job,config,prompt,images,director)
+        if not director or not result.get("review_declined"):
+            return result
+        fallback = config.get("fallback") or {}
+        if (fallback.get("model")!=config["model"] and
+                all(Path(fallback.get(k,"")).is_file() for k in ("model","mmproj"))):
+            # A separate worker releases the first model before loading the second.
+            alt = {**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),"review-"+fallback["model"]))}
+            result = self._vision_once(alt,{**config,**fallback},prompt,images,True)
+            if not result.get("review_declined"):
+                return {**result,"review_model":Path(fallback["model"]).name}
+        raise ValueError("Vision review declined. The candidate is saved. Configure another compatible image_quality.fallback model and projector to retry review.")
+
+    def _vision_once(self, job, config, prompt, images, director):
         directory = self.directory(job)
         result = directory/'image_quality.json'
         if result.exists():
@@ -130,12 +145,12 @@ class LiveEngine:
             process=subprocess.Popen([self.config['llm_python'],'-X','utf8','-B',str(Path(__file__).parent/'image_review_worker.py'),str(request),str(result)],stdout=log,stderr=log)
             atomic_write_json(str(marker),{'pid':process.pid})
             try:
-                process.wait(timeout=600)
+                process.wait(timeout=1800 if director else 600)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
                 if director:
-                    raise ValueError("Visual review timed out after 10 minutes. Check GPU availability and retry the review.")
+                    raise ValueError("Visual review timed out after 30 minutes. Check GPU availability and retry the review.")
         if process.returncode or not result.exists():
             if director:
                 log = (directory/'image_review.log').read_text(encoding='utf-8', errors='replace')
@@ -165,8 +180,18 @@ class LiveEngine:
         if not config.get('enabled') or not all(Path(config.get(k, '')).is_file() for k in ('model','mmproj')):
             raise ValueError('Enable a working local vision model and projector to review the film.')
         return self._vision(job, {**config, "checks":job["checks"], "findings":job.get("findings",[]),
+                                  "physical_plan":job.get("physical_plan"),
                                   "face_policy":job.get("face_policy",{}), "solo_face": job.get("solo_face",False)},
                             prompt, images, director=True)
+
+    def review_cut(self, job, prompt, images):
+        config = self.config.get("image_quality",{})
+        if not config.get("enabled"):
+            raise ValueError("Enable the local vision model for cut review.")
+        fields = {k:{"type":"string","maxLength":260} for k in ("exit","entry","connection","correction")}
+        fields["decision"] = {"type":"string","enum":["pass","repair_exit","repair_entry","uncertain"]}
+        schema = {"type":"object","additionalProperties":False,"required":list(fields),"properties":fields}
+        return self._vision(job,{**config,"cut_review":schema},prompt,images,director=True)
 
     def describe_reference(self, job, name, kind, images):
         config = self.config.get("image_quality",{})
@@ -509,9 +534,9 @@ class LiveEngine:
                     request["end_guide"] = min(.65,.28+.10*shot.get("motion_retry",0))
                     request["guide_frame"] = max(1, 3*frames//4)
                 elif shot.get("lock_projection"):
-                    # Anchor the wall early, leaving the ending free to deform or flash.
-                    request["end_guide"] = min(.65,.30+.08*shot.get("motion_retry",0))
-                    request["guide_frame"] = max(1, frames//3)
+                    # Keep the wall registered through the action, releasing for the final light cue.
+                    request["end_guide"] = min(.83,.53+.08*shot.get("motion_retry",0))
+                    request["guide_frame"] = max(1, 2*frames//3)
                 else:
                     request["end_guide"] = shot["empty_end_guide"]
                 if shot.get("push_in") and self.client.request("/object_info/ImageCrop").get("ImageCrop"):
@@ -556,6 +581,8 @@ class LiveEngine:
             if extra_time is None:
                 # Still check late turns when the optional detector is absent or finds no candidate.
                 extra_time = duration * 7 / 8
+        if shot.get("physical_plan",{}).get("stop") and extra_time is None:
+            extra_time = duration * .92
         frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration,
                                              detailed=bool(shot.get("detail_review")),extra_time=extra_time)
         return {"path": str(target), "duration": duration, "review_frames": frames,

@@ -26,6 +26,11 @@ class FilmEngine(StoryEngine):
         result = self.review_decisions.pop(0) if self.review_decisions else "pass"
         evidence = {"findings":dict.fromkeys(job["findings"],"Frame 1 through end: stable red sleeve"),
                     "observation":{"events":"The sleeve moves","last_focus":"person","last_gaze":"elsewhere"}}
+        count = sum(label.startswith("Candidate ") for label,_ in images)
+        evidence["physical"] = {"key":{"path":"continuous",**{
+            f"frame_{n+1}":{"holder":"lin","support":"right_hand","evidence":"Lin grips the brass key"}
+            for n in range(count)}}}
+        evidence["opening"] = evidence["physical"]
         if result in ("action","cast"):
             checks = dict.fromkeys(job["checks"],"pass")
             checks[result]="fail"
@@ -100,6 +105,24 @@ class DirectorTests(unittest.TestCase):
         self.assertIn("Part A",joined["A"]["opening"])
         self.assertIn("Part B",joined["B"]["resolution"])
         self.assertIn("Combining",result["resolution"])
+
+    def test_failed_take_replans_staging_before_next_render(self):
+        self.engine.plans_blocking = True
+        self.engine.review_decisions.extend(["pass","action","pass"])
+        prompts = []
+        original = self.engine.text
+        def direct(job,prompt):
+            if not prompt.startswith("Direct one film shot"):
+                return original(job,prompt)
+            prompts.append(prompt)
+            return {"text":json.dumps({"opening":"Stand beside the door","movement":"Grip the key",
+                                       "exit":"Settle at the threshold "+str(len(prompts))})}
+        self.engine.text = direct
+        result = self.run_job(seconds=18)
+        self.assertIn("sleeve motion",prompts[1])
+        self.assertIn("Settle at the threshold 1",prompts[1])
+        self.assertIn("Settle at the threshold 2",self.engine.video_calls[1]["shot"]["edit_direction"])
+        self.assertEqual(result["reviews"][1]["blocking"]["movement"],"Grip the key")
 
     def test_full_draft_retry_and_customer_review(self):
         self.engine.review_decisions.extend(["fail","pass","action","pass"])
