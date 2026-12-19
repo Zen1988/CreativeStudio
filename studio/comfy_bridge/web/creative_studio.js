@@ -3,7 +3,7 @@ import { app } from "../../scripts/app.js";
 app.registerExtension({
   name: "CreativeStudio.Launcher",
   async setup() {
-    if (document.getElementById("creative-studio-launcher")) return;
+    const existing = document.getElementById("creative-studio-launcher");
     let port;
     try {
       const response = await fetch(new URL("./launcher.json", import.meta.url), { cache: "no-store" });
@@ -17,7 +17,7 @@ app.registerExtension({
     const link = document.createElement("a");
     link.id = "creative-studio-launcher";
     link.textContent = "Creative Studio";
-    link.title = "Open your character, location and production library";
+    link.title = "Open the standalone Creative Studio Director and production library";
     link.href = `http://127.0.0.1:${port}/`;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
@@ -27,6 +27,7 @@ app.registerExtension({
       color: "white", textDecoration: "none", font: "14px system-ui",
       border: "1px solid #3d939c",
     });
-    document.body.append(link);
+    if (existing) existing.replaceWith(link);
+    else document.body.append(link);
   },
 });

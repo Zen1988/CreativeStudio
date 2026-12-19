@@ -49,6 +49,7 @@ def bind(value: Any, context: dict) -> Any:
 
 
 class LiveEngine:
+    expands_scene_plans = True
     plans_blocking = True
     supports_storyline = True
     auto_recovery = True

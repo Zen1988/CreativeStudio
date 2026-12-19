@@ -12,7 +12,7 @@ from . import contracts, media, music_map, storyline, shot_conditioning, bible, 
 from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
-from . import physical_logic, edit_continuity, staging, scene_blueprint
+from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music
 
 
 def basis(project):
@@ -612,6 +612,18 @@ def run(studio, job):
 
     family, target = "planner", ""
     try:
+        # A music Bible fixes the timeline and action, not every production choice.
+        # Complete it before reading pictures or rendering. Never replan live takes.
+        if getattr(engine,"expands_scene_plans",False) is True and not state["takes"]:
+            if (not state["shots"] and not state["rows"] and project["mode"]=="music"
+                    and scene_music.fully_directed(storyline.timeline(project))):
+                progress("Arranging Bible scenes against the song and lyrics")
+                arranged = storyline.generate(engine,child(job,"outline"),project)
+                state["rows"] = arranged["storyline"]
+                state["shots"] = studio.initialize_shots(arranged["arranged_shots"])
+                advance()
+            if state["shots"] and scene_expansion.step(engine,child(job,"scene-details"),project,state,progress):
+                advance()
         if project.get("bible"):
             project["assets"] = copy.deepcopy(project["assets"])
             project["bible"] = copy.deepcopy(project["bible"])
@@ -998,6 +1010,10 @@ def rebuild_guide(take, shot, outcome):
 
 
 def repair_direction(shot, outcome):
+    if outcome.get("checks",{}).get("set_scale") in ("fail","uncertain"):
+        return ("Restage at natural seated or standing eye level as scripted. Use a medium view, show torso "
+                "and elbow height relative to the surface, restore adult-size furniture and hand-sized props, "
+                "and move the camera back to reduce foreground distortion. Preserve the prescribed body and angle.")
     if any(outcome.get("checks",{}).get(k) in {"fail","uncertain"} for k in ("physical_evidence","physical_logic","opening_contact")) and outcome.get("correction"):
         return outcome["correction"]
     if outcome.get("checks",{}).get("face_visibility") in {"fail","uncertain"}:
@@ -1126,6 +1142,8 @@ def check_take(engine, job, shot, project, take, family, previous):
     if review_plan:
         spec["scene_plan"] = review_plan
     spec["required_people"] = [assets[key]["name"] for key in people]
+    if people:
+        spec["scale_cue"] = scene_expansion.scale_cue(shot,assets)
     if take.get("blocking"):
         spec["staging"] = staging.direction(take["blocking"],temporal)
     if plan:

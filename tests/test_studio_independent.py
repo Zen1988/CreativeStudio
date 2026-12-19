@@ -182,7 +182,8 @@ class OpeningTests(unittest.TestCase):
             def verdict(job,prompt,images):
                 checks=dict.fromkeys(job["checks"],"pass")
                 checks[field]="not_applicable"
-                return dict(checks=checks,evidence="Visible dog at gate",correction="none")
+                return dict(checks=checks,evidence="Visible dog at gate",correction="none",
+                            findings=dict.fromkeys(job["findings"],"Same brown fur, four intact legs at gate"))
             engine.director_review.side_effect=verdict
             result=director.check_take(engine,{},self.shot,project,{"image":{}},"image",None)
             self.assertEqual(result["decision"],decision)

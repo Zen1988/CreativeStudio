@@ -118,7 +118,7 @@ class PhysicalTests(unittest.TestCase):
 
     def test_gap_filling_uses_previous_ending_and_next_opening_and_failed_attempt(self):
         shots = [dict(shot("",""),id=k) for k in "abc"]
-        shots[2]["motion_prompt"]="The bell swings"
+        shots[2]["image_prompt"]="The bell swings"
         s = dict(shots[1],physical_plan={},face_policy={},edit_direction="connect motion")
         state = {"shots":shots,"takes":{"a":{"video_pass":True,"video":{"sha256":"yes"}}},
                  "reviews":[{"id":"a","stage":"video","sha256":"yes","observation":{"end_detail":"rope taut"}},

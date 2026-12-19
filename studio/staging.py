@@ -10,8 +10,12 @@ def context(state, index, directed, assets, take):
             return None
         shot = shots[n]
         saved = state["takes"].get(shot["id"],{})
-        result = {"script":shot["motion_prompt"][:700],
-                  "cut":edit_continuity.kind(*shots[min(n,index):min(n,index)+2])}
+        cut = edit_continuity.kind(*shots[min(n,index):min(n,index)+2])
+        result = {"cut":cut}
+        if cut in ("continuation","match cut"):
+            result["script"] = shot["motion_prompt"][:700]
+        elif n>index:
+            result["next_framing_only"] = shot["image_prompt"][:220]
         if saved.get("video_pass"):
             digest = saved["video"]["sha256"]
             review = next((r for r in reversed(state["reviews"]) if r["id"]==shot["id"]
@@ -46,6 +50,8 @@ def plan(engine,job,data):
         "Exit: specify a visible completed state and a concrete pose, shape, eyeline, light or movement to motivate the next cut. "
         "For empty views use only camera and environmental detail. Never import subjects or events from neighboring shots. "
         "Maintain momentum for continuations and honor deliberate hard cuts. Respect an approved opening. "
+        "For a new angle or beat, only current shot data defines visible props, camera scale and action. "
+        "Never replay an object movement or close-up from a neighboring insert. Respect normal seated scale and reach. "
         "If a prior attempt failed, change the staging that caused that specific failure, keeping successful details. "
         "Do not quote the criticism or describe unwanted objects. Use at most 30 words per field.\n"
         +json.dumps(data,ensure_ascii=False))

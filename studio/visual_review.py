@@ -85,6 +85,10 @@ def hidden_face(shot):
 def instructions(spec, temporal):
     rules = {}
     angle = str(spec.get("special_angle") or "").strip()
+    if spec.get("scale_cue"):
+        rules["set_scale"] = (spec["scale_cue"]+" Compare the shoulder, elbow and tabletop against the visible seat, "
+                              "cup or similar object. Account for depth. Reject a swallowed torso, child-sized adult, "
+                              "unreachable surface or implausibly oversized prop. Cite the actual scale cues.")
     if spec.get("staging"):
         rules["blocking"] = ("Check the visible staging and spatial relationships. Require credible motivation, "
                              "contact and weight where applicable. Judge the opening only for a still. Allow equivalent "
@@ -173,7 +177,7 @@ def instructions(spec, temporal):
 
 def build_problem(checks):
     return any(value!="pass" for key,value in checks.items()
-               if key=="proportions" or key=="build_match" or key.startswith("build_match_"))
+               if key in ("proportions","build_match","set_scale") or key.startswith("build_match_"))
 
 
 def ground_cues(text):

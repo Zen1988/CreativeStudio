@@ -1,7 +1,7 @@
 """Separate reusable identity from the appearance requested by one shot."""
 import json
 import re
-from . import face_visibility, physical_logic, scene_blueprint
+from . import face_visibility, physical_logic, scene_blueprint, scene_expansion
 
 
 def empty_cast(shot):
@@ -200,6 +200,9 @@ def constraints(shot, assets, temporal=False):
     smile = bool(re.search(r'\b(?:smil\w*|grin\w*|laugh\w*)\b|微笑|邪笑|獰笑|狞笑|笑意', positive, re.I))
     special = direction_rules(shot,assets)
     rules = [special] if special else []
+    scale = scene_expansion.scale_cue(shot,assets)
+    if scale:
+        rules.append(scale)
     if shot.get("physical_plan"):
         rules.insert(0,physical_logic.direction(shot["physical_plan"],temporal))
     if temporal and shot.get("edit_direction"):
