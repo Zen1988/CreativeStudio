@@ -8,6 +8,8 @@ studio_data/
 artifacts/
 studio/config.local*
 studio/comfy_bridge/bridge.json
+studio/comfy_bridge/web/launcher.json
+studio/launch.local.json
 *.sqlite3*
 *.log
 *.safetensors

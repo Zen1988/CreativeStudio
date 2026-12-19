@@ -71,6 +71,33 @@ def ensure_studio(repo, config_path, data_path, port=8767):
     raise RuntimeError(f"Studio is still starting. Read {log_dir / 'studio.log'}")
 
 
+def start_bridge(repo, settings, web_dir):
+    """Use the same local launcher settings as launch.ps1, including external libraries."""
+    root = Path(repo).resolve()
+    local = root / "studio" / "launch.local.json"
+    if local.is_file():
+        settings = {**settings, **json.loads(local.read_text(encoding="utf-8-sig"))}
+    port = settings.get("port", 8767)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid Studio launcher port")
+    config_path = (root / settings.get("config", "studio/config.local.json")).resolve()
+    data_path = (root / settings.get("data", "studio_data")).resolve()
+    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    # Only publish the port. The extension web directory is served by ComfyUI.
+    public = Path(web_dir) / "launcher.json"
+    content = json.dumps({"port": port})
+    if not public.is_file() or public.read_text(encoding="utf-8") != content:
+        temporary = public.with_suffix(".tmp")
+        temporary.write_text(content, encoding="utf-8")
+        temporary.replace(public)
+    # ComfyUI loads extensions before its HTTP listener is ready.
+    for _ in range(300):
+        if comfy_available(config.get("comfy_url", "http://127.0.0.1:8188")):
+            return ensure_studio(root, config_path, data_path, port)
+        time.sleep(1)
+    raise RuntimeError("ComfyUI API did not become ready. Use Start Creative Studio.cmd.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)

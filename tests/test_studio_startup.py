@@ -24,6 +24,30 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(startup.ensure_studio(self.repo, self.config, self.data), "http://127.0.0.1:8767")
         spawn.assert_not_called()
 
+    def test_bridge_uses_shared_external_library_and_only_publishes_port(self):
+        studio = self.repo / "studio"
+        studio.mkdir()
+        web = self.root / "web"
+        web.mkdir()
+        (studio/"launch.local.json").write_text(json.dumps({
+            "config":"config.json", "data":"../my library", "port":8768}), encoding="utf-8")
+        with patch.object(startup,"comfy_available",return_value=True), patch.object(startup,"ensure_studio") as ensure:
+            startup.start_bridge(self.repo,{"port":8767},web)
+            ensure.assert_called_once_with(self.repo,self.config,self.root/"my library",8768)
+        self.assertEqual(json.loads((web/"launcher.json").read_text()),{"port":8768})
+
+    def test_bridge_defaults_and_port_validation(self):
+        studio = self.repo / "studio"
+        studio.mkdir()
+        (studio/"config.local.json").write_text("{}", encoding="utf-8")
+        with patch.object(startup,"comfy_available",return_value=True), patch.object(startup,"ensure_studio") as ensure:
+            startup.start_bridge(self.repo,{},self.root)
+            ensure.assert_called_once_with(self.repo,studio/"config.local.json",self.data,8767)
+            for bad in [True,0,65536,"8768/other"]:
+                with self.assertRaises(ValueError):
+                    startup.start_bridge(self.repo,{"port":bad},self.root)
+            self.assertEqual(ensure.call_count,1)
+
     def test_different_data_library_is_not_silently_opened(self):
         with patch.object(startup, "health", return_value={"service": "creative-studio", "data_id": "another-library"}), patch.object(startup.subprocess, "Popen") as spawn:
             with self.assertRaisesRegex(RuntimeError, "another data directory"):

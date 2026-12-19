@@ -43,6 +43,14 @@ Start ComfyUI, then double-click **Start Creative Studio.cmd** or run the follow
 
 Open [Studio on localhost](http://127.0.0.1:8767/). The stock launcher can start Comfy Desktop if installed. For a different local API port change `comfy_url`. If another Studio already uses 8767, select a separate port and library. Keep only one production active on a shared GPU.
 
+### Optional ComfyUI launcher
+
+Copy the contents of `studio/comfy_bridge` into `ComfyUI/custom_nodes/comfyui-creative-studio`. In that installed folder, create `bridge.json` containing `{"repo":"C:/Projects/CreativeStudio"}` with the actual standalone checkout path. Keep this file outside the `web` subfolder. The bridge runs Studio with ComfyUI's Python, which needs the Studio prerequisites.
+
+The Windows shortcut and ComfyUI can share an external library. To override the defaults, create `studio/launch.local.json` in the standalone checkout. For example, use `{"config":"../CreativeStudio-local/config.local.json","data":"../CreativeStudio-local/library","port":8768}`. Paths are relative to the repository root or absolute. These local values override legacy bridge settings. Explicit Windows launcher arguments take priority.
+
+Restart ComfyUI when idle and refresh its page. The bridge publishes the selected port in `web/launcher.json` for the Creative Studio button. It reuses a running Studio with the same library. Keep the private config and production data outside the web directory.
+
 ### Setup diagnostics
 
 **Setup** runs on page load and after ComfyUI reconnects. **Check again** refreshes the results. It checks local tools and worker packages, inspects the node registry, validates graph connections and compares the requested filenames to each loader's choices. Missing items show the config setting, model folder or node pack. Offline models appear as unverified. The check never queues a prompt, downloads weights or substitutes a model. Restart Studio after editing the configuration.

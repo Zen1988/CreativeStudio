@@ -4,11 +4,21 @@ app.registerExtension({
   name: "CreativeStudio.Launcher",
   async setup() {
     if (document.getElementById("creative-studio-launcher")) return;
+    let port;
+    try {
+      const response = await fetch(new URL("./launcher.json", import.meta.url), { cache: "no-store" });
+      if (!response.ok) throw new Error("Studio launcher configuration is unavailable");
+      ({ port } = await response.json());
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid Studio port");
+    } catch (error) {
+      console.error("[Creative Studio]", error);
+      return;
+    }
     const link = document.createElement("a");
     link.id = "creative-studio-launcher";
     link.textContent = "Creative Studio";
     link.title = "Open your character, location and production library";
-    link.href = "http://127.0.0.1:8767/";
+    link.href = `http://127.0.0.1:${port}/`;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     Object.assign(link.style, {

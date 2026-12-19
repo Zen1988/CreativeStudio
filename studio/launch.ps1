@@ -1,6 +1,14 @@
 param([string]$ConfigPath = '', [string]$DataPath = '', [int]$Port = 8767)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$localPath = Join-Path $PSScriptRoot 'launch.local.json'
+if (Test-Path -LiteralPath $localPath) {
+    $local = Get-Content -LiteralPath $localPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $ConfigPath -and $local.config) { $ConfigPath = [IO.Path]::Combine($repoRoot, $local.config) }
+    if (-not $DataPath -and $local.data) { $DataPath = [IO.Path]::Combine($repoRoot, $local.data) }
+    if (-not $PSBoundParameters.ContainsKey('Port') -and $null -ne $local.port) { $Port = [int]$local.port }
+}
+if ($Port -lt 1 -or $Port -gt 65535) { throw 'Invalid Studio launcher port' }
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.local.json' }
 if (-not $DataPath) { $DataPath = Join-Path $repoRoot 'studio_data' }
 if (-not (Test-Path -LiteralPath $ConfigPath)) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config.example.json') -Destination $ConfigPath }

@@ -3,7 +3,6 @@ import importlib.util
 import json
 from pathlib import Path
 import threading
-import time
 import folder_paths
 from aiohttp import web
 from server import PromptServer
@@ -34,16 +33,8 @@ def start():
         spec = importlib.util.spec_from_file_location("_creative_studio_startup", root / "studio" / "startup.py")
         startup = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(startup)
-        config_path = root / "studio" / "config.local.json"
-        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
-        # ComfyUI loads extensions before its HTTP listener is ready.
-        for _ in range(300):
-            if startup.comfy_available(config.get("comfy_url", "http://127.0.0.1:8188")):
-                url = startup.ensure_studio(root, config_path, root / "studio_data", settings.get("port", 8767))
-                print(f"[Creative Studio] Ready: {url}", flush=True)
-                return
-            time.sleep(1)
-        print("[Creative Studio] ComfyUI API did not become ready. Use Start Creative Studio.cmd.", flush=True)
+        url = startup.start_bridge(root, settings, Path(__file__).parent / "web")
+        print(f"[Creative Studio] Ready: {url}", flush=True)
     except Exception as exc:
         print(f"[Creative Studio] Automatic startup failed: {exc}", flush=True)
 
