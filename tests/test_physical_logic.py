@@ -124,7 +124,7 @@ class PhysicalTests(unittest.TestCase):
                  "reviews":[{"id":"a","stage":"video","sha256":"yes","observation":{"end_detail":"rope taut"}},
                             {"id":"b","decision":"repair","evidence":"Missed rope","blocking":{"opening":"hands low"}}]}
         data = staging.context(state,1,s,self.assets,{"repair":"Raise elbow"})
-        proposal = {"opening":"Reach up","movement":"Tug rope","exit":"Hold tension"}
+        proposal = {**dict.fromkeys(staging.FIELDS,"Level view"),"opening":"Reach up","movement":"Tug rope","exit":"Hold tension"}
         engine = Mock()
         engine.text.return_value = {"text":json.dumps(proposal)}
         self.assertEqual(staging.plan(engine,{},data),proposal)

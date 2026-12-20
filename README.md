@@ -84,10 +84,16 @@ For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3v
 1. Choose silent, dialogue or music mode. Import a bible or enter a story. Supply the audio in Studio for music mode. Check the timing map when lyrics are included.
 2. Review each character and location. In a Character section with three inline pictures, add `Views: portrait, front, back` in the same order. Other supported views are `profile`, `three quarter` and `closeup`. Use one label per picture. Without this field Studio treats the first picture as the identity photo. A rear tracking shot uses the labelled back view first. Keep a projected shadow in its own section.
 3. Check the opening storyboard and selected references. An empty Cast field specifies an empty scene. For a tracking shot, name the character and specify “from behind”. A first-person observer is off camera.
-4. Choose **Direct and render full film**. The director reviews a keyframe before animation, then samples the start, middle and end of each clip. It changes staging or motion on retries. After three unsuccessful takes, it saves the problem, continues independent scenes, then makes up to two more attempts per stage. Dependent cuts and continuations wait for their source. If a shot still fails, the director asks for help before assembly. Equipment and model errors can stop work earlier.
+4. Choose **Direct and render full film**. The director plans each shot, checks its opening image, then inspects every frame of the generated video and reviews the overall action. It changes staging or motion on retries. After three unsuccessful takes, it saves the problem, continues independent scenes, then makes up to two more attempts per stage. Dependent cuts and continuations wait for their source. If a shot still fails, the director asks for help before assembly. Equipment and model errors can stop work earlier.
 5. Use **Watch a take** to compare saved clips. Take 3 of 3 means the last attempt is being used. A review verdict is recorded separately. Review the assembled movie and sign off or request a retake.
 
 Checkpoints and media live under the selected library. Keep the whole directory and its path stable. On restart, the director reconciles the saved ComfyUI prompt before retrying a missing render. **Resume saved take** is available after interruption. Resume older workflows with their original installation. A new standalone cut should use a separate library with the relevant source assets. Avoid sharing one mutable library between two servers.
+
+## Reading a take’s shooting plan
+
+During production, select a video in **Watch a take** and expand **Shooting plan**. The story and emotional beat come from the shot plan. Before rendering, the director uses the film look, scene reference, music timing, neighboring cuts and previous review to choose the camera angle and movement, screen direction, lighting, atmosphere, opening pose, performance and exit. A retake can change those choices. An authored starting image still supplies the first frame.
+
+The still prompt describes the opening. The video prompt adds the timed action and the landing for the cut. Expand **Exact LTX prompt** to read the text saved from the submitted video workflow. Takes made before this feature show only the direction recorded at the time. Camera and lighting instructions guide generation and do not guarantee an exact optical result.
 
 ## Face visibility in the film bible
 

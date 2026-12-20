@@ -32,6 +32,11 @@ def existing(shot, row):
             plan[key] = value.strip()
     if not plan["story"]:
         plan["story"] = row.get("summary") or shot["motion_prompt"]
+    # Older imports copied the entire picture description into an empty camera cell.
+    # Retain it as the opening reference, and still ask for actual camera decisions.
+    if (fields.get("image_prompt") and plan["camera"] == fields["image_prompt"].strip()
+            and not any(fields.get(k) for k in scene_blueprint.BIBLE_FIELD_MAP["camera"])):
+        plan["camera"] = ""
     return plan
 
 
@@ -74,7 +79,14 @@ def protect(data, extra):
         if locked and not re.search(r"zoom|变焦|變焦|推拉",script,re.I):
             result["camera"] = "Locked camera, fixed framing and focal length. "+opening[:350]
         elif lens:
-            result["camera"] = opening[:scene_blueprint.FIELD_LIMITS["camera"]]
+            inferred = result["camera"].strip()
+            # A lens does not specify height, axis, focus or camera movement.
+            inferred = re.sub(r"\d+(?:\.\d+)?\s*mm(?![a-z])",lens.group(),inferred,flags=re.I)
+            if lens.group().casefold() not in inferred.casefold():
+                inferred = lens.group()+" · "+inferred
+            result["camera"] = inferred
+        if result["camera"].strip()==opening.strip():
+            result["camera"] = "Opening framing · "+opening
     if cut and "continuity" in result:
         before = action[:cut.start()].strip()
         if before.startswith(data["opening"]):
@@ -95,7 +107,8 @@ def generate(engine,job,project,batch,retry=False):
         "Fill only the missing direction for each shot. Return JSON keyed by the exact shot IDs. "
         "Use concise English, 8 to 20 words per field. Preserve the written facts, timing, shot size, focal length, "
         "visibility, handedness, subject identity, emotional progression and intended ending. "
-        "beat: specific emotional or visual change. camera: shot size, angle, lens and camera motion. "
+        "beat: specific emotional or visual change. camera: shot size, height, viewing angle, lens, focus and camera path or lock. "
+        "Complete any partial lens notes. Never copy the opening as the camera field. "
         "look: direction and color of light. atmosphere: texture and environmental movement. "
         "continuity: physical contact, scale, screen direction, start pose and a motivated exit. "
         "Only the current shot's opening, action and assigned assets authorize visible subjects. Empty cast stays empty. "

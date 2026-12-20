@@ -81,6 +81,16 @@ async function projects(){
 }
 const shotLabel=id=>String(id||'').replace(/^shot_0*(\d+)$/i,'Shot $1');
 const verdict=r=>({pass:'Passed',repair:'Needs repair',pending:'Awaiting review',uncertain:'Needs review'}[r.decision]||'Needs review');
+function takePlan(session,clip){
+  const plan=session.plans?.[clip.id]||{}, b=clip.blocking||{};
+  const rows=[['Story',plan.story||plan.summary],['Lyric cue',plan.lyrics],['Beat',plan.beat],['Mood on screen',b.mood],
+    ['Camera & angle',b.framing||plan.camera],['Camera movement',b.camera_move],['Screen direction',b.axis],
+    ['Look & lighting',b.light||plan.look],['Atmosphere',b.air||plan.atmosphere],
+    ['Opening',b.opening||b.entry],['Performance',b.movement],['Exit',b.exit||plan.continuity]].filter(([,v])=>v);
+  if(!rows.length&&!clip.caption)return '';
+  return '<div class="scene-meta-tags">'+rows.map(([label,value])=>'<div><b>'+label+'</b>'+esc(value)+'</div>').join('')+'</div>'+
+    (clip.caption?'<details><summary>Exact LTX prompt</summary><pre>'+esc(clip.caption)+'</pre></details>':'');
+}
 function showScreening(p){
   const session=p.screening, panel=$('#screening');
   if(!session||!panel)return;
@@ -99,16 +109,25 @@ function showScreening(p){
       ${button('resume_director','Resume saved take',session.id,'class="primary"')}` : ''}`;
   if(panel.lastBanner!==banner){$('#screeningStatus').innerHTML=banner;panel.lastBanner=banner;}
   const clips=session.clips.slice().reverse();
-  const key=JSON.stringify([clips,session.still,session.target,session.references,session.status]);
+  const key=JSON.stringify([clips,session.still,session.target,session.references,session.status,session.plans,session.blocking]);
   if(panel.clipKey===key)return;
   panel.clipKey=key;
   const player=$('#screeningPlayer'), select=$('#screeningSelect');
+  function displayPlan(clip){
+    const plan=$('#takePlan'), body=$('#takePlanBody');
+    const content=takePlan(session,clip);
+    plan.hidden=!content;
+    const seconds=session.plans?.[clip.id]?.duration;
+    $('#takePlanTitle').textContent='Shooting plan · '+shotLabel(clip.id)+(seconds?' · '+seconds+'s':'');
+    if(body.lastContent!==content){body.innerHTML=content;body.lastContent=content;}
+  }
   if(!clips.length){
     $('#screeningTools').hidden=!session.still;
     if(session.still){
       $('#screeningTitle').textContent=shotLabel(session.target)+' · Keyframe';
       $('#screeningSelect').parentElement.hidden=true;
       $('#screeningReferences').innerHTML=referencePanel(session.references||[]);
+      displayPlan({id:session.target,blocking:session.blocking});
     }
     player.innerHTML=session.still?`<p>${esc(shotLabel(session.target))} · Keyframe</p>${image({path:session.still})}`:'<p class="muted">The first playable take will appear here.</p>';
     return;
@@ -123,6 +142,7 @@ function showScreening(p){
     const r=clips[i];
     select.value=String(i);
     $('#screeningTitle').textContent=label(r);
+    displayPlan(r);
     $('#screeningEvidence').textContent=r.evidence||'Waiting for the director’s quality check.';
     $('#screeningCorrection').textContent=r.decision==='pass'?'':r.applied_correction||r.correction||'';
     const refs=r.references||[];
@@ -199,6 +219,7 @@ function directorPanel(p){
       <div id="screeningTools" hidden><small>NOW VIEWING</small><h3 id="screeningTitle"></h3>
       <label>Watch a take<select id="screeningSelect"></select></label>
       <button id="screeningLatest" hidden>Watch latest take</button>
+      <details id="takePlan" hidden><summary id="takePlanTitle">Shooting plan</summary><div id="takePlanBody"></div></details>
       <p id="screeningEvidence"></p><p class="muted" id="screeningCorrection"></p><div id="screeningReferences"></div></div></div></div>`;
     if(active&&session.status!=='failed')return html+'</section>';
   }

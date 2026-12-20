@@ -59,7 +59,9 @@ def empty_motion(shot):
 
 def video_prompt(shot, assets):
     plan = shot.get("scene_plan")
-    base_motion = scene_blueprint.merge_prompt(shot["motion_prompt"], plan, temporal=True) if scene_blueprint.has_scene_plan(plan) and any(plan.get(k) for k in ("camera","look","atmosphere","continuity")) else shot["motion_prompt"]
+    base_motion = shot.get("caption") or shot["motion_prompt"]
+    if not shot.get("caption") and scene_blueprint.has_scene_plan(plan) and any(plan.get(k) for k in ("camera","look","atmosphere","continuity")):
+        base_motion = scene_blueprint.merge_prompt(base_motion, plan, temporal=True)
     if shot.get("director_motion") and empty_cast(shot) and not projected(shot,assets) and not any(a.get("form")=="shadow" for a in assets.values()):
         prompt = empty_motion({**shot, "motion_prompt": base_motion})
         if shot.get("edit_direction"):
@@ -222,7 +224,10 @@ def constraints(shot, assets, temporal=False):
     if len(people)==1 and policy.get(people[0],{}).get("mode") in {"mouth","insert"}:
         rules.append("Stay tight on the specified detail. Maintain natural local anatomy, exact five-finger hand structure and natural proportions.")
     elif people:
-        rules.append(build_direction(shot,assets))
+        if temporal and shot.get("shooting_plan"):
+            rules.append("Keep the approved age, stature, body proportions, clothing, natural eyes and five-finger hands throughout.")
+        else:
+            rules.append(build_direction(shot,assets))
     animal_lock = animal_direction(shot, assets)
     if animal_lock and not projected(shot, assets):
         rules.append(animal_lock)
@@ -240,6 +245,8 @@ def constraints(shot, assets, temporal=False):
         rules.append("REAR VIEW: follow behind the subject. Match the approved back view, hair, build, wardrobe and footwear. Keep the face out of view.")
     elif shot.get("relation")=="continue" and not smile:
         rules.append("Keep the expression from the previous ending unless this action changes it. Preserve differences between a person and a reflection.")
+    elif not smile and temporal and shot.get("shooting_plan"):
+        rules.append("Preserve the opening expression unless the scripted action changes it.")
     elif not smile:
         rules.append('EXPRESSION FOR THIS SHOT: neutral or serious, relaxed closed lips, level mouth corners, natural unposed face. No smile, grin, laughter or exposed teeth. A smile described elsewhere in the story belongs only to that later shot; never inherit expressions from reference images.')
     else:
@@ -340,7 +347,9 @@ def image_inputs(shot, assets, style, reserve=0):
             labels.append(f"Reference {len(references)}: alternate {other['role'].replace('_',' ')} of the SAME {asset['name']} as reference {primary}. Use for appearance only. Show that subject once, in the requested pose.")
     # Clarification answers may describe events at a different point in the story.
     # They inform planning, but must not be pasted into every character appearance.
-    plan = shot.get("scene_plan")
+    # A directed keyframe already contains the camera setup and opening light.
+    # Never merge the final pose or a later reveal into this still.
+    plan = None if shot.get("shooting_plan") else shot.get("scene_plan")
     base_image_prompt = (
         scene_blueprint.merge_prompt(shot["image_prompt"], plan, temporal=False)
         if scene_blueprint.has_scene_plan(plan) and any(plan.get(k) for k in ("camera", "look", "atmosphere", "continuity"))

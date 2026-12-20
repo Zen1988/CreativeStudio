@@ -513,6 +513,8 @@ def scan_take(engine,job,project,index,take):
             "movement":edit_continuity.local_instruction(shot["motion_prompt"])[:900],
             "cast":[assets[k]["name"] for k in dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])],
             "visibility":face_visibility.direction(policy,True),"physical":physical}
+    if take.get("shooting_plan"):
+        spec["planned_motion"] = {k:take["shooting_plan"][k] for k in ("camera_move","axis","movement","exit")}
     result = engine.review_all_frames(child(job,"frame-review-"+shot["id"]),video,spec)
     video["frame_review"] = result
     if not result.get("flagged") and not frame_review.passed(video):
@@ -571,13 +573,18 @@ def screening(directory, job):
     takes = state["takes"]
     session.update(saved=True, passed=sum(bool(t.get("video_pass")) for t in takes.values()),
                    total=len(state["shots"] or state["rows"]))
+    session["plans"] = {}
+    for index,shot in enumerate(state["shots"]):
+        row = state["rows"][index] if index<len(state["rows"]) else {}
+        session["plans"][shot["id"]] = {**(shot.get("scene_plan") or row.get("scene_plan") or {}),
+            "duration":shot["duration"],"lyrics":row.get("lyric_text",""),"summary":row.get("summary","")}
     for r in state["reviews"]:
         digest = r.get("sha256","")
         if r["stage"] != "video" or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
             continue
         path = directory.parent.parent / "media" / (digest+".mp4")
         if path.is_file():
-            session["clips"].append({**{k:r.get(k) for k in ("id","attempt","decision","evidence","correction","applied_correction","references")},
+            session["clips"].append({**{k:r.get(k) for k in ("id","attempt","decision","evidence","correction","applied_correction","references","blocking","caption")},
                                      "path":str(path)})
             if r.get("withdrawn"):
                 session["clips"][-1].update(decision="repair",evidence=r["withdrawn"])
@@ -588,10 +595,12 @@ def screening(directory, job):
         if take.get("video_pass"):
             continue
         session["target"] = target
+        session["blocking"] = take.get("shooting_plan") or take.get("blocking")
         if take.get("image"):
             session["still"] = take["image"]["path"]
         if take.get("video"):
             session["clips"].append({"id":target,"path":take["video"]["path"],
+                                     "blocking":session["blocking"],"caption":take["video"].get("render_prompt",""),
                                      "attempt":take.get("take_offset",0)+take.get("attempts",{}).get("video",0)+(4 if take.get("recovery") else 1),"decision":"pending"})
         break
     for clip in session["clips"]:
@@ -826,12 +835,12 @@ def run(studio, job):
                 if entry:
                     directed["image_prompt"] += "\nOpening position: "+entry
                 directed["edit_direction"] = " ".join([entry,lead,exit_cue,directed["edit_direction"]]).strip()
-            if (getattr(engine,"plans_blocking",False) and not take.get("blocking")
+            if (getattr(engine,"plans_blocking",False) and not (take.get("blocking") or {}).get("framing")
                     and not take.get(family) and not (engine.directory(node)/"graph.json").exists()
                     and not any(item.get("after_step") for item in state["takes"].values())):
-                progress(stage+"planning staging and cut")
+                progress(stage+"planning camera, performance and cut")
                 data = staging.context(state,index,directed,approved,take)
-                key = "blocking-"+node["id"]+"-"+contracts.digest(data)
+                key = "shooting-plan-"+node["id"]+"-"+contracts.digest(data)
                 proposal = staging.plan(engine,child(job,key),data)
                 take["blocking"] = staging.constrain(proposal,directed["physical_plan"])
                 advance()
@@ -842,10 +851,18 @@ def run(studio, job):
                         take["blocking"][field] = edit_continuity.local_instruction(take["blocking"][field]) or exit_cue
                     if fixed_end:
                         take["blocking"]["exit"] = exit_cue
-                directed["image_prompt"] += "\n"+staging.direction(take["blocking"],False)
-                directed["edit_direction"] += " "+staging.direction(take["blocking"],True)
+                if take["blocking"].get("framing"):
+                    row = state["rows"][index] if index<len(state["rows"]) else {}
+                    plan = staging.shooting_plan(take["blocking"],directed,row,entry,exit_cue)
+                    take["shooting_plan"] = directed["shooting_plan"] = plan
+                    directed["image_prompt"] += "\n"+staging.direction(plan,False)
+                    # The timed action and landing replace the rough edit suggestions.
+                    directed["edit_direction"] = ""
+                else:
+                    directed["image_prompt"] += "\n"+staging.direction(take["blocking"],False)
+                    directed["edit_direction"] += " "+staging.direction(take["blocking"],True)
             projection = shot_conditioning.locked_projection(shot,approved)
-            if not shot_conditioning.empty_cast(shot) and not projection and not shot_conditioning.handoff(shot):
+            if not directed.get("shooting_plan") and not shot_conditioning.empty_cast(shot) and not projection and not shot_conditioning.handoff(shot):
                 directed["motion_prompt"] += "\nMaintain the opening frame's subjects, setting and lighting throughout this take unless the action explicitly changes them."
             directed["repair_notes"] = take.get("repair","")
             if family=="video":
@@ -870,6 +887,8 @@ def run(studio, job):
                     directed["image_prompt"] += "\n"+strategy
                 else:
                     directed["motion_prompt"] += "\n"+strategy
+            if family=="video" and directed.get("shooting_plan"):
+                directed["caption"] = staging.caption(directed["shooting_plan"],directed["motion_prompt"],shot["duration"])
             shot_conditioning.check_framing(directed, approved)
             if family=="video" and (projection or shot_conditioning.handoff(shot) or shot_conditioning.required_people(shot,approved)
                                     or shot_conditioning.camera_approach(shot["motion_prompt"]) or directed["physical_plan"].get("door")
@@ -915,7 +934,8 @@ def run(studio, job):
                 if scan:
                     outcome["frame_review"] = scan
             state["reviews"].append({"id":target,"stage":family,"attempt":number+take.get("take_offset",0),
-                                     "blocking":take.get("blocking"),
+                                     "blocking":take.get("shooting_plan") or take.get("blocking"),
+                                     "caption":take[family].get("render_prompt",""),
                                      "references":take.get("references",[]),
                                      "sha256":take[family]["sha256"], **outcome})
             if outcome["decision"] == "pass":
@@ -928,6 +948,7 @@ def run(studio, job):
                         take.pop(key,None)
                 advance()
             take.pop("blocking",None)
+            take.pop("shooting_plan",None)
             fix = repair_direction(shot, outcome)
             bad_build = visual_review.build_problem(outcome["checks"])
             if bad_build and shot_conditioning.restage_body({**shot,"body_restage":True},approved):
@@ -1069,7 +1090,7 @@ def prepare_recovery(item,shot,project,index):
         _,outgoing = edit_continuity.arrival_cues(project["shots"],index)
         if outgoing and scene.get("use")!="start":
             # Repeated failed exits can be baked into an otherwise approved guide.
-            for key in ("image_pass","image","references","blocking"):
+            for key in ("image_pass","image","references","blocking","shooting_plan"):
                 item.pop(key,None)
             item.update(fresh=True,repair="Keep the opening light subdued. Preserve legible distant landmarks at the requested scale.",
                         motion_fix=outgoing["exit"])
@@ -1295,6 +1316,8 @@ def check_take(engine, job, shot, project, take, family, previous):
     spec.update(visible_cast=list(dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])), style=project["style"],
                 exact_text=[a["design_spec"]["exact_text"] for a in assets.values() if (a.get("design_spec") or {}).get("exact_text")])
     plan_for_review = shot.get("scene_plan") or (project.get("storyline")[index].get("scene_plan") if index < len(project.get("storyline") or []) else None) or (scene.get("scene_plan") if scene else None)
+    if take.get("shooting_plan"):
+        plan_for_review = staging.review_plan(take["shooting_plan"],(plan_for_review or {}).get("story"),temporal)
     review_plan = scene_blueprint.review_contract(plan_for_review, temporal)
     if review_plan:
         spec["scene_plan"] = review_plan
@@ -1302,7 +1325,7 @@ def check_take(engine, job, shot, project, take, family, previous):
     if people:
         spec["scale_cue"] = scene_expansion.scale_cue(shot,assets)
     if take.get("blocking"):
-        spec["staging"] = staging.direction(take["blocking"],temporal)
+        spec["staging"] = staging.direction(take.get("shooting_plan") or take["blocking"],temporal)
     if plan:
         spec["physical_plan"] = plan
         spec["physical_direction"] = physical_logic.direction(plan,temporal)

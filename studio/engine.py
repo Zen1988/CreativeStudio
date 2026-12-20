@@ -616,6 +616,7 @@ class LiveEngine:
         frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration,
                                              detailed=bool(shot.get("detail_review")),extra_time=extra_time)
         return {"path": str(target), "duration": duration, "review_frames": frames,
+                "render_prompt":graph.get("caption",{}).get("inputs",{}).get("text",""),
                 "checks": {"duration": "pass", "audio_stream": "pass", "identity": "human_review_required",
                            "boundary": "human_review_required"}, "context_frames": overlap, "graph_path": str(graph_path),
                 "lip_sync": "not automatically verified"}

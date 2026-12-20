@@ -115,13 +115,14 @@ class DirectorTests(unittest.TestCase):
             if not prompt.startswith("Direct one film shot"):
                 return original(job,prompt)
             prompts.append(prompt)
-            return {"text":json.dumps({"opening":"Stand beside the door","movement":"Grip the key",
+            return {"text":json.dumps({**dict.fromkeys(job["json_schema"]["required"],"Eye level"),
+                                       "opening":"Stand beside the door","movement":"Grip the key",
                                        "exit":"Settle at the threshold "+str(len(prompts))})}
         self.engine.text = direct
         result = self.run_job(seconds=18)
         self.assertIn("sleeve motion",prompts[1])
         self.assertIn("Settle at the threshold 1",prompts[1])
-        self.assertIn("Settle at the threshold 2",self.engine.video_calls[1]["shot"]["edit_direction"])
+        self.assertIn("Settle at the threshold 2",self.engine.video_calls[1]["shot"]["motion_prompt"])
         self.assertEqual(result["reviews"][1]["blocking"]["movement"],"Grip the key")
 
     def test_one_bad_frame_overrules_a_passing_take_and_prompts_retry(self):

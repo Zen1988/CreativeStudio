@@ -85,7 +85,11 @@ class ShotDetailTests(unittest.TestCase):
     def test_lens_in_opening_survives_conflicting_inference(self):
         for opening in ("长焦全身，灯影立于桌旁。","Telephoto full shot.","85mm profile.","广角。"):
             data = {"opening":opening,"action":"Raise wrist.","missing":["camera"]}
-            self.assertEqual(expand.protect(data,{"camera":"35mm close-up"})["camera"],opening)
+            camera = expand.protect(data,{"camera":"35mm eye level, gentle pan"})["camera"]
+            self.assertNotIn("35mm",camera)
+            self.assertIn("eye level",camera)
+            self.assertIn("gentle pan",camera)
+            self.assertIn(opening.split()[0].strip("。")[:2],camera)
         data["opening"] = "锁定越肩机位，前景是肩。"
         self.assertIn("Locked camera",expand.protect(data,{"camera":"Dolly in."})["camera"])
 

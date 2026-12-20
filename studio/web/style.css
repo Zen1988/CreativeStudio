@@ -26,6 +26,9 @@ header h1,#production>section:first-child h2{margin:0}
 #screeningTools{max-height:57vh;overflow:auto;padding-right:8px}
 #screeningTools select{display:block;width:100%;margin-top:5px}
 #screeningTools h3{margin:6px 0}
+#takePlan{margin-top:12px;padding:10px 12px;overflow-wrap:anywhere}
+#takePlan .scene-meta-tags{grid-template-columns:1fr;line-height:1.45;padding:0}
+#takePlan summary{color:#a0e3cc}
 #screeningTools p{font-size:14px}
 #screeningReferences figure{margin:8px 0;display:flex;align-items:center;gap:8px}
 #screeningReferences img{max-height:100px;max-width:45%}

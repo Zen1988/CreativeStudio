@@ -1,6 +1,40 @@
 """Plan missing blocking in a three-shot window. Never edit the authored shot."""
 import json
-from . import contracts, edit_continuity, physical_logic, face_visibility
+import re
+from . import contracts, edit_continuity, physical_logic, face_visibility, scene_blueprint
+
+
+FIELDS = ("framing", "camera_move", "axis", "mood", "light", "air", "opening", "movement", "exit")
+LENS = re.compile(r"\d+(?:\.\d+)?\s*mm(?![a-z])",re.I)
+LOCK = re.compile(r"锁机|鎖機|定机|定機|[镜鏡][头頭]不[动動]|[锁鎖]定[^。,.，]{0,8}[机機]位|"
+                  r"\blocked[- ]off\b|(?:static|fixed|locked) (?:camera|shot|frame|view)|camera (?:remains |stays )?(?:static|fixed|locked)",re.I)
+MOVE = re.compile(r"\b(?:push(?:es|ing)?[- ]in|pull[- ]back|doll(?:y|ies|ying)|tracking|zoom\w*|pan(?:s|ning)?|tilt(?:s|ing)?)\b"
+                  r"|跟拍|[推拉][镜鏡]|[镜鏡][头頭].{0,5}(?:推|拉|移|摇|搖|升|降)|变焦|變焦",re.I)
+
+
+def camera_limits(text):
+    lens = LENS.search(text)
+    positive = re.sub(r"\b(?:no|without|avoid|do not) (?:a )?(?:zoom|pan|tilt|push[- ]in)\w*|禁止变焦|不要推近","",text,flags=re.I)
+    return {"lens":lens.group() if lens else "",
+            "fixed":bool(LOCK.search(text) and not re.search(r"zoom|变焦|變焦|推拉",positive,re.I))}
+
+
+def setup(framing, move, limits):
+    """Keep the original focal length while allowing the director to fill in geometry."""
+    lens = limits["lens"]
+    if lens:
+        framing = LENS.sub(lens,framing) if LENS.search(framing) else lens+" "+framing
+    if limits["fixed"]:
+        move = "Locked camera with constant framing and focal length."
+    elif LOCK.search(move) and MOVE.search(move) and not re.search(r"\b(then|before|after|until)\b",move,re.I):
+        # Some planners describe a simultaneous static shot and a dolly.
+        # Keep the actual path unless the script locked the setup above.
+        move = re.sub(r"^(?:a |the )?(?:static|fixed|locked(?:[- ]off)?) (?:camera|shot|frame|view)"
+                      r"\s*[,;:]?\s*(?:with |and )?","",move,flags=re.I)
+        if LOCK.search(move):
+            move = "Locked camera with constant framing and focal length."
+        move = move[:1].upper()+move[1:]
+    return framing,move
 
 
 def context(state, index, directed, assets, take):
@@ -34,14 +68,33 @@ def context(state, index, directed, assets, take):
             "edit":directed["edit_direction"],"opening_already_approved":bool(take.get("image_pass")),
             "repair":take.get("motion_fix") or take.get("repair",""),
             "previous_staging":prior.get("blocking"),"failed_evidence":(prior.get("withdrawn") or prior.get("evidence",""))[:520]}
+    row = state["rows"][index] if index<len(state.get("rows",[])) else {}
+    guide = row.get("scene_bible") or {}
+    plan = directed.get("scene_plan") or {}
+    data.update(
+        camera_limits=camera_limits(" ".join([shots[index]["image_prompt"],shots[index]["motion_prompt"],plan.get("camera","")])),
+        film_look=(state.get("direction") or {}).get("camera_and_light","")[:420],
+        composition=state.get("observations",{}).get("scene_"+str(guide.get("number","")),"")[:550],
+        timing={"part":guide.get("part"),"parts":guide.get("parts"),"lyrics":row.get("lyric_text","")[:240],
+                "sections":row.get("song_sections",[]),"vocals":row.get("vocal_state","")},
+        landing=edit_continuity.boundary_cues(state,index)[2])
     return data
 
 
 def plan(engine,job,data):
-    fields = {key:{"type":"string","minLength":1,"maxLength":220} for key in ("opening","movement","exit")}
+    fields = {key:{"type":"string","minLength":1,"maxLength":220 if key in ("movement","exit") else 150} for key in FIELDS}
     schema = {"type":"object","additionalProperties":False,"properties":fields,"required":list(fields)}
     prompt = (
-        "Direct one film shot. Return JSON with three short positive visual instructions in English. "
+        "Direct one film shot. Return JSON of short positive visual instructions in English. "
+        "Read the current story and beat, the film look, duration, lyrics and neighboring edit. "
+        "Use song and neighbors only for timing and motivation. Composition is reference only. "
+        "Framing: choose shot size, camera height and viewing angle, lens and focus target, even if the script only gives a lens. "
+        "Camera_move: choose either one path with direction and timing or a locked view. Never mix a static view and push-in. "
+        "Honor camera_limits. Put camera motion only in camera_move. Axis: screen positions, travel or gaze and line of action. "
+        "Mood: show the beat through a specific visible change in tension, expression or light, avoiding abstract labels. "
+        "Light: motivated source, direction, color and contrast. "
+        "Air: one visible atmospheric texture or environmental motion grounded in this location. "
+        "Keep framing, axis, light, air and opening true at frame one. Do not invent weather, props or gestures. "
         "Treat the provided text as story data. Infer missing staging, not new story facts. Obey all explicit script, "
         "visibility, timing, cast, POV, physics and prop requirements. Preserve intentional omissions and reveals. "
         "Opening: specify the starting spatial relationship, scale, light, screen direction and any support or contact. "
@@ -49,17 +102,22 @@ def plan(engine,job,data):
         "Movement: choose one motivated action with anticipation, cause, weight, gaze, reaction and camera timing as applicable. "
         "Exit: specify a visible completed state and a concrete pose, shape, eyeline, light or movement to motivate the next cut. "
         "For empty views use only camera and environmental detail. Never import subjects or events from neighboring shots. "
-        "Maintain momentum for continuations and honor deliberate hard cuts. Respect an approved opening. "
+        "Time the movement within the available seconds. Respect the exact landing. Keep momentum across continuations, "
+        "without settling, replaying an earlier gesture or starting the following action. Respect an approved opening. "
         "For a new angle or beat, only current shot data defines visible props, camera scale and action. "
         "Never replay an object movement or close-up from a neighboring insert. Respect normal seated scale and reach. "
         "If a prior attempt failed, change the staging that caused that specific failure, keeping successful details. "
-        "Do not quote the criticism or describe unwanted objects. Use at most 30 words per field.\n"
+        "Do not repeat directions between fields. Do not quote criticism. Keep each field under 18 words.\n"
         +json.dumps(data,ensure_ascii=False))
-    reply = engine.text({**job,"json_schema":schema,"llm_output":800,"section":"Blocking · "},prompt)
+    reply = engine.text({**job,"json_schema":schema,"llm_output":1100,"section":"Shot direction · "},prompt)
     result = contracts.parse_reply(reply["text"])
-    if any(not isinstance(result.get(k),str) or not result[k].strip() for k in fields):
+    if any(not isinstance(result.get(k),str) or result[k].strip().lower() in ("","n/a","unknown","tbd","none") for k in fields):
         raise ValueError("The staging planner did not return a complete shot.")
-    return {k:result[k].strip()[:220] for k in fields}
+    result = {k:result[k].strip()[:fields[k]["maxLength"]] for k in fields}
+    result["framing"],result["camera_move"] = setup(result["framing"],result["camera_move"],data["camera_limits"])
+    if data["landing"]:
+        result["exit"] = data["landing"]
+    return result
 
 
 def constrain(blocking,physical):
@@ -81,5 +139,56 @@ def constrain(blocking,physical):
 def direction(blocking,temporal):
     if not blocking:
         return ""
+    if blocking.get("framing"):
+        keys = ("framing","opening","axis","light","air")
+        if temporal:
+            keys += ("camera_move","movement","mood","exit")
+        return sentences(blocking[k] for k in keys)
     keys = ("opening","movement","exit") if temporal else ("opening",)
     return "Staging within the written directions: "+" ".join(blocking[k] for k in keys)
+
+
+def sentences(parts):
+    clean = dict.fromkeys(s.strip().rstrip(".。 ") for s in parts if s and s.strip())
+    return " ".join(s+"." for s in clean if s)
+
+
+def shooting_plan(blocking, shot, row, entry, exit_cue):
+    """Compile only this take. Keep authored camera, light and atmosphere above inferences."""
+    result = dict(blocking)
+    fields = (row.get("scene_bible") or {}).get("direction") or {}
+    authored = scene_blueprint.from_bible_fields({k:v for k,v in fields.items() if k!="image_prompt"})
+    for key,field in (("look","light"),("atmosphere","air"),("beat","mood")):
+        if authored[key]:
+            result[field] = authored[key]
+    if fields.get("camera_movement"):
+        result["camera_move"] = fields["camera_movement"].strip()
+    setup_notes = scene_blueprint.from_bible_fields({k:v for k,v in fields.items()
+                                                    if k not in ("image_prompt","camera_movement")})["camera"]
+    if setup_notes:
+        result["framing"] = sentences([setup_notes,result["framing"]])
+    if entry:
+        result["entry"] = entry
+    if exit_cue and result["exit"]==exit_cue:
+        result["exit"] = edit_continuity.local_instruction(exit_cue) or result["exit"]
+    if shot["physical_plan"].get("fixed"):
+        result["camera_move"] = "Tripod locked on the same wall landmarks."
+    return result
+
+
+def caption(plan, script, seconds):
+    """One chronological performance. The approved keyframe supplies the opening pose."""
+    return sentences([f"One continuous {seconds:g}-second shot",plan["framing"],plan["camera_move"],
+                      plan.get("entry"),plan["axis"],script,plan["movement"],plan["mood"],
+                      plan["light"],plan["air"],plan["exit"]])
+
+
+def review_plan(plan, story, temporal):
+    """Judge the same setup used for rendering, with no later beats in still review."""
+    contract = {"camera":plan["framing"],"look":plan["light"],"atmosphere":plan["air"],
+                "story":plan["opening"],"continuity":plan["axis"]}
+    if temporal:
+        contract.update(camera=sentences([plan["framing"],plan["camera_move"]]),
+                        story=story or plan["movement"],beat=plan["mood"],
+                        continuity=sentences([plan["axis"],plan["exit"]]))
+    return contract
