@@ -197,6 +197,30 @@ class LiveEngine:
         reply = self._vision(worker,options,prompt,[],director=True)
         return frame_review.evaluate(scan,reply,prompt)
 
+    def survey_layout(self,job,image,names):
+        """Ask which crop contains each object without providing the intended layout."""
+        import io
+        from PIL import Image
+        folder = self.directory(job)
+        crops = []
+        with Image.open(media.verify(image)) as frame:
+            w,h = frame.size
+            for label,left,right in (("A",0,w//2),("B",w//2,w)):
+                data = io.BytesIO()
+                frame.crop((left,0,right,h)).save(data,format="PNG")
+                crops.append(("Crop "+label,media.save_bytes(folder,data.getvalue(),".png",label+".png")))
+        items = {f"item_{i}":name for i,name in enumerate(names)}
+        fields = {"evidence":{"type":"string","minLength":1,"maxLength":300}}
+        fields.update({k:{"type":"string","enum":["A","B","unclear"]} for k in items})
+        prompt = ("Which photograph shows each object? Use the ordinary visual meaning of the Chinese or English "
+                  "words. These are physical objects. No printed text or proof of identity is needed. "
+                  "先列出照片A和B各自能看到的实物。再逐项判断该实物主要在A还是B。"
+                  "只看物体，不需要文字标签，不需证明身份或温度。以躯干判断人物位置。"
+                  "Use unclear only for missing objects or a genuine tie. "
+                  +json.dumps(items,ensure_ascii=False))
+        config = {**self.config["image_quality"],"cut_review":frame_review.obj(fields)}
+        return self._vision(job,config,prompt,crops,director=True)
+
     def survey_cast(self, job, images, solo=False):
         config = self.config.get("image_quality", {})
         if not config.get("enabled") or not all(Path(config.get(k, "")).is_file() for k in ("model","mmproj")):

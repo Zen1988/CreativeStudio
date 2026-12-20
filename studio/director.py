@@ -13,7 +13,7 @@ from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review
-from . import hand_continuity, saved_review
+from . import hand_continuity, saved_review, camera_motion
 
 
 def basis(project):
@@ -1161,7 +1161,7 @@ def apply_recheck(state,row,candidate,result,shot):
         item.pop(k,None)
     if item.get("deferred"):
         item["deferred"]["reason"] = result["evidence"]+" Next step: "+fix
-    if guide_failure(result) or result["checks"].get("edit_entry")=="fail":
+    if guide_failure(result) or result["checks"].get("edit_entry")=="fail" or result["checks"].get("screen_layout")=="uncertain":
         rebuild_guide(item,shot,result)
         item["attempts"]["image"] = item["attempts"].get("image",0)+1
         if item["attempts"]["image"]>=3 and not item.get("deferred"):
@@ -1262,6 +1262,8 @@ def rebuild_guide(take, shot, outcome):
 
 
 def repair_direction(shot, outcome):
+    if outcome.get("checks",{}).get("camera_motion")=="fail":
+        return outcome["correction"]
     if outcome.get("checks",{}).get("screen_layout") in ("fail","uncertain") and edit_continuity.layout(shot):
         return "Restore the scripted opening positions as seen by the camera. "+edit_continuity.layout(shot)
     if outcome.get("checks",{}).get("frame_continuity")=="fail":
@@ -1335,6 +1337,10 @@ def dark_transition(frames, direction):
 def check_take(engine, job, shot, project, take, family, previous):
     candidates = take["video"]["review_frames"] if family=="video" else [take["image"]]
     scan = take["video"].get("frame_review",{}) if family=="video" else {}
+    if scan and getattr(engine,"scans_every_frame",False) is True:
+        fault = camera_motion.mismatch(shot,take.get("shooting_plan") or {},take["video"])
+        if fault:
+            return fault
     if scan.get("confirm"):
         numbers,candidates = frame_review.comparison_images(engine,job,take["video"],scan)
     if family=="video" and len(candidates)<3:
@@ -1349,6 +1355,15 @@ def check_take(engine, job, shot, project, take, family, previous):
         return {"decision":"repair","checks":{"stability":"fail"},
                 "evidence":"A sampled frame went almost completely black during a visible shot.",
                 "correction":"Maintain readable exposure through the final frame without fading out."}
+    targets = edit_continuity.layout_targets(shot)
+    if targets and getattr(engine,"scans_every_frame",False) is True:
+        labels = edit_continuity.layout_labels(shot,project["assets"],targets)
+        key = "layout-v2-"+contracts.digest([labels,candidates[0]["sha256"]])
+        observed = engine.survey_layout(child(job,key),candidates[0],labels)
+        fault = edit_continuity.layout_failure(targets,observed)
+        if fault:
+            return fault
+    absence = ""
     if shot_conditioning.empty_cast(shot) and hasattr(engine,"survey_cast"):
         inventory = engine.survey_cast(child(job,"cast-survey"),
             [(f"Frame {i+1}",item) for i,item in enumerate(candidates)])
@@ -1357,6 +1372,7 @@ def check_take(engine, job, shot, project, take, family, previous):
             return {"decision":"repair" if found else "uncertain","checks":{"cast":"fail" if found else "uncertain"},
                     "evidence":"This shot requires an empty setting. "+str(inventory.get("evidence",""))[:600],
                     "correction":"Keep the reviewed empty setting and correct the motion." if family=="video" else "Rebuild the empty setting before animating it."}
+        absence = inventory["evidence"]
     assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
     index = next((i for i,s in enumerate(project.get("shots",[])) if s["id"]==shot["id"]),0)
     scene = bible.scene_for(project,index)
@@ -1405,7 +1421,10 @@ def check_take(engine, job, shot, project, take, family, previous):
     if edit_continuity.layout(shot):
         spec["screen_layout"] = edit_continuity.layout(shot)
     if scan.get("confirm"):
-        spec["compare_frames"] = {"source":numbers,"issues":scan["confirm"],"contacts":scan["contact_frames"]}
+        issues = dict(scan["confirm"])
+        if absence:
+            issues.pop("identity_drift",None)
+        spec["compare_frames"] = {"source":numbers,"issues":issues,"contacts":scan["contact_frames"]}
     if shot.get("edit_entry") and shot["relation"]!="continue":
         spec["edit_entry"] = shot["edit_entry"]
         spec["arrival_entry"] = shot.get("arrival_entry",False)
@@ -1455,5 +1474,9 @@ def check_take(engine, job, shot, project, take, family, previous):
     if any(r.get("role")=="identity_photo" for r in references):
         spec["match_photo"] = True
     result = inspect(engine,job,images,spec,temporal)
+    if absence and "identity_drift" in scan.get("confirm",{}) and result["checks"].get("cast")=="pass":
+        # Both the blind inventory and the main review verified an empty set.
+        result["checks"]["confirm_identity_drift"] = "pass"
+        result["findings"] = {**result.get("findings",{}),"confirm_identity_drift":absence}
     result["review_references"] = reference_labels({"conditioning":{"references":references}}, assets)
     return result

@@ -100,17 +100,72 @@ def plan_boundary(engine,job,left,right,observed=None):
 # coordinates. This works across languages without guessing that e.g. a mug
 # in an English edit suggestion is the coffee in a Chinese composition.
 PLACEMENT = re.compile(
-    r"\b(?:(?:on|at|to|occupies|fills|frame|screen|camera)[ -]+(?:the )?(?:far )?(?:left|right)"
+    r"\b(?:(?:on|at|occupies|fills|frame|screen|camera)[ -]+(?:the )?(?:far )?(?:left|right)"
     r"(?![ -]+(?:hand|wrist|arm|foot|eye|shoulder)\b)|(?:left|right)[ -]+(?:side|half|foreground|background|of|third))\b"
     r"|(?:在|居|占|佔|靠|画面|畫面|位于|位於|分列)[左右](?![手臂眼肩脚腳])|[左右](?:侧|側|半|边|邊|前景|后景|後景)",re.I)
 
 
 def layout(shot):
     opening = shot.get("image_prompt","").split("\nOpening position:")[0]
-    return " ".join(c.strip() for c in re.split(r"[。；;\n]|(?<=\.)\s+",opening) if PLACEMENT.search(c))
+    return "; ".join(c.strip() for c in re.split(r"[。；;\n]|(?<=\.)\s+",opening) if PLACEMENT.search(c))
+
+
+def layout_targets(shot):
+    """Only unambiguous absolute positions. Exclude relative positions and body sides."""
+    targets = {}
+    for clause in re.split(r"[，。；,;.\n]",layout(shot)):
+        match = re.fullmatch(r"([\u4e00-\u9fff]{1,16}?)(?:位于|位於|在|居|占|佔)(左|右)(?:半|侧|側|边|邊)?",clause.strip())
+        if match:
+            side = "left" if match[2]=="左" else "right"
+        else:
+            match = re.fullmatch(r"([a-zA-Z '-]{1,50}?) (?:is |are |sits? |stands? )?(?:on |at )?(?:the )?(?:screen[ -])?(left|right)(?: half| side)?",clause.strip(),re.I)
+            if not match or re.search(r"\b(looks?|moves?|walks?|turns?|to|from|facing|camera|pan|pans)\b",match[1],re.I):
+                continue
+            side = match[2].lower()
+        for name in re.split(r"和|与|與|及| and ",match[1]):
+            if name.strip():
+                targets[name.strip()] = side
+    return targets if len(targets)<=6 else {}
+
+
+def layout_labels(shot,assets,targets):
+    """Identify objects without requiring the model to read a name on screen."""
+    cast = shot["incoming"]["cast"]
+    approved = {k:assets[k]["approved"] for k in shot["asset_ids"]}
+    labels = []
+    for name in targets:
+        key = next((k for k,a in approved.items() if a["name"]==name),None)
+        if key in cast and len(cast)==1 and not shot_conditioning.nonhuman(approved[key]):
+            labels.append("person (torso)")
+        elif key in cast:
+            labels.append(name+" "+str((approved[key].get("design_spec") or {}).get("outfit",""))[:80])
+        elif key and approved[key]["kind"]=="prop":
+            labels.append(name+" "+(approved[key].get("description") or "")[:80])
+        else:
+            labels.append(name)
+    return labels
+
+
+def layout_failure(targets,observed):
+    wrong,missing = [],[]
+    for i,(name,side) in enumerate(targets.items()):
+        actual = observed.get(f"item_{i}")
+        if actual not in ("A","B"):
+            missing.append(name)
+        elif (actual=="A")!=(side=="left"):
+            wrong.append(f"{name} is on the {'left' if actual=='A' else 'right'}, expected {side}.")
+    if wrong or missing or not str(observed.get("evidence") or "").strip():
+        evidence = " ".join(wrong) or "Opening placement unverified. "+", ".join(missing)
+        return dict(decision="repair" if wrong else "uncertain",checks={"screen_layout":"fail" if wrong else "uncertain"},
+                    evidence=evidence+" "+str(observed.get("evidence",""))[:250],
+                    correction="Frame the opening with "+", ".join(f"{k} on screen {v}" for k,v in targets.items())+".")
 
 
 def layout_cue(shot,cue):
+    opening = shot.get("image_prompt","").split("\nOpening position:")[0]
+    if (re.search(r"灯亮着|燈亮著|(?:lamp|light) (?:is )?(?:already )?(?:lit|on)\b",opening,re.I)
+            and re.search(r"(?:lamp|light).{0,24}(?:flickers? to life|turns? on|switches? on|goes out)",cue,re.I)):
+        return opening
     fixed = layout(shot)
     if not fixed or not PLACEMENT.search(cue):
         return cue
