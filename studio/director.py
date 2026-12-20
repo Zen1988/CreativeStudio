@@ -12,7 +12,7 @@ from . import contracts, media, music_map, storyline, shot_conditioning, bible, 
 from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
-from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music
+from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold
 
 
 def basis(project):
@@ -696,6 +696,13 @@ def run(studio, job):
                 progress(target+" · preparing soundtrack")
                 take["audio"] = shot.get("audio") or worker.render_shot(child(job,target+"-audio","shot_audio",target),project,target)
                 advance()
+            if getattr(engine,"plans_edits",False) is True and black_hold.requested(state,index):
+                family = "video"
+                progress(target+" · checking every frame of the black background")
+                node = child(job,target+"-black-hold","shot_video",target)
+                video = black_hold.render(worker,node,shot,take)
+                black_hold.install(state,index,video)
+                advance()
             family = "video" if take.get("image_pass") else "image"
             attempts = take.setdefault("attempts", {})
             attempt = attempts.get(family,0)
@@ -949,6 +956,10 @@ def run(studio, job):
     for i, shot in enumerate(state["shots"]):
         take = state["takes"][shot["id"]]
         clips.append(media.verify(take["video"]))
+        if getattr(engine,"plans_edits",False) is True and black_hold.requested(state,i):
+            report = black_hold.measure(engine.ffmpeg,clips[-1],round(shot["duration"]*24))
+            if report["nonblack"]:
+                raise ValueError(f"{shot['id']} has a nonblack frame at {report['first_bad']} before titles.")
         beat = state["rows"][i] if state["rows"] else {}
         timeline.append({"id":shot["id"], "start":elapsed, "duration":shot["duration"],
                          "summary":beat.get("summary",shot["motion_prompt"])})

@@ -4,7 +4,7 @@ import json
 import re
 import statistics
 import subprocess
-from . import contracts, media, physical_logic, shot_conditioning
+from . import black_hold, contracts, media, physical_logic, shot_conditioning
 
 
 _CUT_TO = re.compile(r"(?:切到|切至)(?!\s*(?:全黑|黑场|黑屏|白光|白场))|(?<=[，。；,; ])切(?=[^，。；]{1,20}(?:横线|竖线|轮廓|形状))|\bcut to\b(?!\s+(?:black|white)\b)",re.I)
@@ -292,6 +292,16 @@ def review(engine,job,state,i):
     left,right = state["shots"][i:i+2]
     clips = [state["takes"][s["id"]]["video"] for s in (left,right)]
     cut = kind(left,right)
+    if clips[1].get("black_hold") and cut=="continuation":
+        tail = black_hold.measure(engine.ffmpeg,media.verify(clips[0]),tail=True)
+        hold = black_hold.measure(engine.ffmpeg,media.verify(clips[1]),round(right["duration"]*24))
+        if hold["nonblack"]:
+            return dict(decision="repair_entry",exit="Checked outgoing frame",entry="Nonblack credit background",
+                        connection="Black hold changed.",correction="Restore a clean black background.")
+        if not tail["nonblack"]:
+            return dict(decision="pass",exit="Previous take ends in black.",entry="Verified full black hold.",
+                        handoff="visible",connection=f"Black continues through all {hold['frames']} frames before titles.",
+                        correction="")
     images = []
     directory = engine.directory(job)
     for side,video in zip(("A","B"),clips):
@@ -314,7 +324,11 @@ def review(engine,job,state,i):
         "or uncertain. For a repair give a single positive staging instruction for the affected side only. "
         f"Outgoing direction: {left['motion_prompt'][:650]}\nIncoming framing: {right['image_prompt'][:450]}")
     plan = state.get("edit_plans",{}).get(left["id"])
-    if plan and plan["kind"]!="hard cut":
+    if clips[0].get("black_hold") or clips[1].get("black_hold"):
+        prompt += (" This is an intentional black background for later credit compositing. "
+                   "An abrupt cut from a black hold to the next scene on the beat is expected. "
+                   "Do not require the next image or lettering within the black background.")
+    elif plan and plan["kind"]!="hard cut":
         prompt += ("\nCheck this planned handoff against adjacent frames. A single last-frame flash is not a completed action. "
                    "Identify actual screen positions, scale, direction of movement or a shared landmark on both sides. "
                    "Shared mood or color grading alone cannot connect an approach. If a causal step is missing, repair "
