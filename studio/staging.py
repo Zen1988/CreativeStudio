@@ -37,6 +37,35 @@ def setup(framing, move, limits):
     return framing,move
 
 
+def preserve(take, outcome):
+    """Carry forward independent choices, releasing the ones implicated by the review."""
+    plan = take.get("shooting_plan") or take.get("blocking") or {}
+    bad = {k for k,v in outcome.get("checks",{}).items() if v in ("fail","uncertain")}
+    bad.update((outcome.get("frame_review") or {}).get("issues",{}))
+    change = {"movement","exit"}
+    checks = outcome.get("checks",{})
+    if (not bad.intersection({"action","action_completion","continuity","stability","anatomical_motion",
+                             "frame_continuity","physical_logic","hand_continuity","edit_exit","blocking"})
+            and checks.get("action")=="pass" and checks.get("action_completion")=="pass"):
+        change.discard("movement")
+        if checks.get("edit_exit")=="pass":
+            change.discard("exit")
+    if not take.get("image_pass") or bad & {"opening_contact","edit_entry","cast","anatomy",
+            "face_match","face_visibility","identity","wardrobe","hand_and_limb_integrity"}:
+        change.add("opening")
+    if bad & {"framing","camera","camera_approach","set_scale","proportions","build_match","edit_entry","cast","face_visibility","face_exposed"}:
+        change.update(("framing","opening","axis","camera_move"))
+    if bad & {"lighting","setting","exposure","atmosphere","face_visibility","face_exposed"}:
+        change.update(("light","air","opening"))
+    if bad & {"blocking","edit_entry","edit_exit","continuity","wrong_grip","hand_continuity","physical_logic","physical_contact"}:
+        change.add("axis")
+    if bad & {"stability","unexpected_cut","freeze","edit_exit","camera_motion"}:
+        change.add("camera_move")
+    if bad & {"expression","acting","facial_naturalness","face_visibility"}:
+        change.add("mood")
+    return {k:plan[k] for k in FIELDS if k not in change and plan.get(k)}
+
+
 def context(state, index, directed, assets, take):
     shots = state["shots"]
     def neighbor(n):
@@ -60,6 +89,10 @@ def context(state, index, directed, assets, take):
 
     prior = next((r for r in reversed(state["reviews"]) if r["id"]==directed["id"]
                   and (r.get("withdrawn") or r["decision"]!="pass")),{})
+    keep = take.get("preserve")
+    if keep is None and prior.get("blocking") and not prior.get("withdrawn"):
+        # A saved cut from before selective retakes can already have a reviewed plan.
+        keep = preserve({"blocking":prior["blocking"],"image_pass":take.get("image_pass")},prior)
     data = {"previous":neighbor(index-1),"following":neighbor(index+1),
             "current":{k:directed.get(k) for k in ("image_prompt","motion_prompt","duration","incoming","outgoing","scene_plan") if directed.get(k) is not None},
             "cast_and_set":{k:a["name"] for k,a in assets.items()},
@@ -67,6 +100,8 @@ def context(state, index, directed, assets, take):
             "required_physics":physical_logic.direction(directed["physical_plan"],True),
             "edit":directed["edit_direction"],"opening_already_approved":bool(take.get("image_pass")),
             "repair":take.get("motion_fix") or take.get("repair",""),
+            "hand_direction":directed.get("hand_direction",""),
+            "preserve":keep or {},
             "previous_staging":prior.get("blocking"),"failed_evidence":(prior.get("withdrawn") or prior.get("evidence",""))[:520]}
     row = state["rows"][index] if index<len(state.get("rows",[])) else {}
     guide = row.get("scene_bible") or {}
@@ -82,7 +117,9 @@ def context(state, index, directed, assets, take):
 
 
 def plan(engine,job,data):
-    fields = {key:{"type":"string","minLength":1,"maxLength":220 if key in ("movement","exit") else 150} for key in FIELDS}
+    keep = data.get("preserve",{})
+    fields = {key:{"type":"string","minLength":1,"maxLength":220 if key in ("movement","exit") else 150}
+              for key in FIELDS if key not in keep}
     schema = {"type":"object","additionalProperties":False,"properties":fields,"required":list(fields)}
     prompt = (
         "Direct one film shot. Return JSON of short positive visual instructions in English. "
@@ -106,14 +143,18 @@ def plan(engine,job,data):
         "without settling, replaying an earlier gesture or starting the following action. Respect an approved opening. "
         "For a new angle or beat, only current shot data defines visible props, camera scale and action. "
         "Never replay an object movement or close-up from a neighboring insert. Respect normal seated scale and reach. "
-        "If a prior attempt failed, change the staging that caused that specific failure, keeping successful details. "
+        "On a retake the preserve fields are fixed. Return only requested fields. Fix the specific failure while matching "
+        "the approved opening and preserved choices. Maintain anatomical hand use independently for each actor. "
         "Do not repeat directions between fields. Do not quote criticism. Keep each field under 18 words.\n"
         +json.dumps(data,ensure_ascii=False))
+    if not fields:
+        return dict(keep)
     reply = engine.text({**job,"json_schema":schema,"llm_output":1100,"section":"Shot direction · "},prompt)
     result = contracts.parse_reply(reply["text"])
     if any(not isinstance(result.get(k),str) or result[k].strip().lower() in ("","n/a","unknown","tbd","none") for k in fields):
         raise ValueError("The staging planner did not return a complete shot.")
     result = {k:result[k].strip()[:fields[k]["maxLength"]] for k in fields}
+    result.update(keep)
     result["framing"],result["camera_move"] = setup(result["framing"],result["camera_move"],data["camera_limits"])
     if data["landing"]:
         result["exit"] = data["landing"]

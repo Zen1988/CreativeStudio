@@ -66,6 +66,11 @@ def main():
     try:
         if request.get("frame_scan"):
             scan = request["frame_scan"]
+            pose = None
+            if len(scan["spec"].get("hands",{}).get("actors",{}))==1:
+                from studio import wrist_pose
+                pose = wrist_pose.load()
+                print("Wrist pose check:", "CPU" if pose else "no local weights, using vision",flush=True)
             def ask(images,schema):
                 return review_json(model,images,{"type":"json_object","schema":schema},1800)
             def notify(done):
@@ -74,7 +79,7 @@ def main():
                 stage = f"{scan['spec']['id']} · reviewing frames {done}/{scan['count']}"
                 atomic_write_json(path,{**current,"stage":stage})
                 print(stage,flush=True)
-            report = frame_review.run(scan,request["ffmpeg"],Path(sys.argv[2]).parent,request["prompt"],ask,notify)
+            report = frame_review.run(scan,request["ffmpeg"],Path(sys.argv[2]).parent,request["prompt"],ask,notify,pose)
             atomic_write_json(sys.argv[2],report)
             return
         print('Inspecting reference images and candidate',flush=True)

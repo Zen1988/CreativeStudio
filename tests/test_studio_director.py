@@ -124,6 +124,10 @@ class DirectorTests(unittest.TestCase):
         self.assertIn("Settle at the threshold 1",prompts[1])
         self.assertIn("Settle at the threshold 2",self.engine.video_calls[1]["shot"]["motion_prompt"])
         self.assertEqual(result["reviews"][1]["blocking"]["movement"],"Grip the key")
+        self.assertIn("light",result["reviews"][1]["preserved"])
+        self.assertEqual(self.engine.video_calls[0]["shot"]["keyframe"]["sha256"],
+                         self.engine.video_calls[1]["shot"]["keyframe"]["sha256"])
+        self.assertEqual(self.engine.video_calls[0]["audio"],self.engine.video_calls[1]["audio"])
 
     def test_one_bad_frame_overrules_a_passing_take_and_prompts_retry(self):
         self.engine.scans_every_frame = True

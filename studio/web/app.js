@@ -87,6 +87,10 @@ function takePlan(session,clip){
     ['Camera & angle',b.framing||plan.camera],['Camera movement',b.camera_move],['Screen direction',b.axis],
     ['Look & lighting',b.light||plan.look],['Atmosphere',b.air||plan.atmosphere],
     ['Opening',b.opening||b.entry],['Performance',b.movement],['Exit',b.exit||plan.continuity]].filter(([,v])=>v);
+  if(clip.preserved?.length){
+    const names={camera_move:'camera movement',air:'atmosphere',axis:'screen direction',light:'lighting',opening:'opening pose'};
+    rows.unshift(['Keep for retake',clip.preserved.map(k=>names[k]||k).join(', ')]);
+  }
   if(!rows.length&&!clip.caption)return '';
   return '<div class="scene-meta-tags">'+rows.map(([label,value])=>'<div><b>'+label+'</b>'+esc(value)+'</div>').join('')+'</div>'+
     (clip.caption?'<details><summary>Exact LTX prompt</summary><pre>'+esc(clip.caption)+'</pre></details>':'');

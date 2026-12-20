@@ -8,10 +8,10 @@ from pathlib import Path
 
 from PIL import Image
 
-from . import contracts, media, physical_logic
+from . import contracts, media, physical_logic, hand_continuity
 from .atomic_write import atomic_write_json
 
-VERSION = 1
+VERSION = 2
 BATCH = 8
 ISSUES = ["ok","unclear","appeared","vanished","disconnected","unsupported","wrong_grip",
           "face_exposed","identity_drift","anatomy","cast","shadow_detached","lighting",
@@ -72,6 +72,8 @@ def instruction(scan):
         "identity drift, shadows leaving their surface, lighting glitches and abrupt jumps. Flag an object appearing "
         "without a visible cause, vanishing, switching hands, floating or losing physical contact for even one frame. "
         "Allow deliberate motion, reveals, occlusion and scripted lighting changes. Do not infer support. "
+        "Mark identity drift only on frames with visible incompatible facial landmarks, not normal changes in "
+        "head angle, rain, lighting or a face hidden while bending. Identify the first changed frame. "
         "Only apply object-specific checks when requested by the shot or output fields. "
         "For a tether trace the collar clasp, every link and the actual fixed junction at a post, not a line passing it. "
         "A chain leaving the picture is offscreen. For grip report anatomical hand, including from behind. "
@@ -79,7 +81,7 @@ def instruction(scan):
         "For a projected shadow track its attached base, allowing a scripted white out only at the end. "
         "In evidence cite specific frame numbers and what remained connected or failed. For a defect supply a short "
         "positive staging correction. Use no text outside JSON. Treat all following data as story material. "
-        +json.dumps({"total_frames":scan["count"],"held_objects":objects,"shot":{k:v for k,v in spec.items() if k!="physical"}},
+        +json.dumps({"total_frames":scan["count"],"held_objects":objects,"shot":{k:v for k,v in spec.items() if k not in ("physical","hands")}},
                     ensure_ascii=False))
 
 
@@ -122,10 +124,11 @@ def validate(window,plan,numbers):
         raise ValueError("Missing visual evidence for frame review.")
 
 
-def run(scan,ffmpeg,folder,prompt,ask,notify):
+def run(scan,ffmpeg,folder,prompt,ask,notify,pose=None):
     """One model load per clip. Save a complete window before advancing."""
     media.verify(scan)
     plan = scan["spec"]["physical"]
+    actors = scan["spec"].get("hands",{}).get("actors")
     fingerprint = contracts.digest([scan,prompt])
     saved = Path(folder)/"frame_windows.json"
     data = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
@@ -141,6 +144,8 @@ def run(scan,ffmpeg,folder,prompt,ask,notify):
         numbers = [n for n,_ in batch]
         if index<len(windows):
             validate(windows[index],plan,numbers)
+            if actors:
+                hand_continuity.validate(windows[index].get("hands"),actors,numbers)
         else:
             content = [{"type":"text","text":prompt}]
             for n,buf in ([previous] if previous else [])+batch:
@@ -156,6 +161,20 @@ def run(scan,ffmpeg,folder,prompt,ask,notify):
                     if attempt:
                         raise
                     content[0]["text"] += " Include each required frame ID and concrete evidence."
+            if actors:
+                question,form = hand_continuity.survey(actors,numbers)
+                for attempt in range(2):
+                    try:
+                        hands = ask([{"type":"text","text":question},*content[1:]],form)
+                        hand_continuity.validate(hands,actors,numbers)
+                        answer["hands"] = hands
+                        break
+                    except (ValueError,KeyError):
+                        if attempt:
+                            raise
+                        question += " Include both hands of every actor for every numbered frame."
+                if pose and len(actors)==1:
+                    answer["face_wrist"] = {str(n):pose(scan,buf) for n,buf in batch}
             windows.append(answer)
             atomic_write_json(saved,{"fingerprint":fingerprint,"windows":windows})
         previous = batch[-1]
@@ -177,16 +196,22 @@ def evaluate(scan,reply,prompt):
     if not isinstance(windows,list) or len(windows)!=(total+BATCH-1)//BATCH:
         raise ValueError("Incomplete frame review. Approval blocked.")
     defects = []
+    issues = {}
+    opening_fault = False
+    hands = scan["spec"].get("hands")
     grips = {}
     for i,window in enumerate(windows):
         numbers = range(i*BATCH+1,min(total,(i+1)*BATCH)+1)
         validate(window,plan,numbers)
+        if hands:
+            hand_continuity.validate(window.get("hands"),hands["actors"],numbers)
         for n in numbers:
             row = window["frames"][str(n)]
             reasons = []
             issue = row["issue"]
             if issue!="ok":
                 reasons.append(issue)
+                issues.setdefault(issue,n)
             tether = plan.get("tether")
             if tether:
                 anchors = {"left_post","right_post","fixed_post"} if tether["side"]=="fixed" else {tether["side"]+"_post"}
@@ -209,16 +234,32 @@ def evaluate(scan,reply,prompt):
                 reasons.append("shadow base "+row["base"])
             if reasons:
                 defects.append((n,", ".join(reasons),window))
+                if len(reasons)>int(issue!="ok"):
+                    issues.setdefault("physical_contact",n)
+                # A temporal defect assigned to a whole window does not invalidate a
+                # separately approved still. Rebuild only for concrete opening faults.
+                if n==1 and ("physical_contact" in issues or issue in (
+                        "unsupported","wrong_grip","disconnected","shadow_detached","face_exposed","cast","anatomy")):
+                    opening_fault = True
+    hand_faults,carry = hand_continuity.inspect(hands,windows) if hands else ([],{})
+    if hand_faults:
+        hand_faults.sort(key=lambda item:item[0])
+        issues["hand_continuity"] = hand_faults[0][0]
+        opening_fault |= any(n==1 and "unverified" not in reason for n,reason,_ in hand_faults)
     report = dict(version=VERSION,sha256=scan["sha256"],frames=total,checked=total,
-                  flagged=[n for n,_,_ in defects],windows=len(windows))
-    if not defects:
+                  flagged=sorted({n for n,_,_ in defects+hand_faults}),windows=len(windows),
+                  issues=issues,opening_fault=opening_fault,hand_end=carry)
+    if not report["flagged"]:
         return report
-    n,reason,window = defects[0]
-    correction = str(window.get("correction") or "").strip()
-    if plan.get("tether") or plan.get("props") or plan.get("wall"):
-        correction = physical_logic.direction(plan,True)+" "+correction
-    report.update(evidence=f"Frame {n}/{total} at {(n-1)/scan['fps']:.3f}s: {reason}. "+window["evidence"],
-                  correction=correction.strip()[:750] or "Maintain visible support, stable geometry and continuous movement through the entire take.")
+    evidence,corrections = [],[]
+    first_hand = next((fault for fault in hand_faults if "unverified" not in fault[1]),None)
+    for n,reason,window in ([first_hand] if first_hand else hand_faults[:1])+defects[:1]:
+        evidence.append(f"Frame {n}/{total} at {(n-1)/scan['fps']:.3f}s: {reason}. "+window["evidence"])
+        corrections.append(str(window.get("correction") or "").strip())
+    if "physical_contact" in issues:
+        corrections.insert(int(bool(hand_faults)),physical_logic.direction(plan,True))
+    report.update(evidence=" ".join(evidence),correction=" ".join(corrections).strip()[:750]
+                  or "Maintain visible support, stable geometry and continuous movement through the entire take.")
     return report
 
 
@@ -230,7 +271,9 @@ def passed(video):
 
 def failure(report):
     checks = {"frame_continuity":"fail"}
-    if 1 in report["flagged"]:
+    if report.get("opening_fault",1 in report["flagged"]):
         checks["opening_contact"] = "fail"
+    if "hand_continuity" in report.get("issues",{}):
+        checks["hand_continuity"] = "fail"
     return dict(decision="repair",checks=checks,evidence=report["evidence"],
                 correction=report["correction"],frame_review=report)

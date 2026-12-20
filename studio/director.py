@@ -13,6 +13,7 @@ from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review
+from . import hand_continuity
 
 
 def basis(project):
@@ -490,6 +491,8 @@ def record_edit(state, index, pair, result):
                 updated[key_to_keep] = old[key_to_keep]
         if n==start:
             fix = str(result.get("correction") or edit_continuity.direction(shots,start))[:360]
+            fault = "edit_exit" if start==index else "edit_entry"
+            updated["preserve"] = staging.preserve(old,{"checks":{fault:"fail"}})
             history.append({"pair":pair,"shot":key,"finding":result["connection"],"correction":fix})
             if start==index and old.get("image_pass"):
                 updated.update(image=old["image"],image_pass=True,references=old.get("references",[]))
@@ -498,7 +501,14 @@ def record_edit(state, index, pair, result):
     record["repairs"] = attempts+1
 
 
-def scan_take(engine,job,project,index,take):
+def hand_plan(shot,assets,physical,previous):
+    cast = dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])
+    actors = {k:assets[k]["name"] for k in cast if k in assets and not shot_conditioning.nonhuman(assets[k])
+              and not (physical.get("wall") and assets[k].get("form")=="shadow")}
+    return hand_continuity.resolve(shot,actors,physical,previous)
+
+
+def scan_take(engine,job,project,index,take,previous=None):
     """Review the actual final render, including any optical transition, before a pass."""
     shot = project["shots"][index]
     video = take["video"]
@@ -512,7 +522,8 @@ def scan_take(engine,job,project,index,take):
     spec = {"id":shot["id"],"opening":shot["image_prompt"][:600],
             "movement":edit_continuity.local_instruction(shot["motion_prompt"])[:900],
             "cast":[assets[k]["name"] for k in dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])],
-            "visibility":face_visibility.direction(policy,True),"physical":physical}
+            "visibility":face_visibility.direction(policy,True),"physical":physical,
+            "hands":hand_plan(shot,assets,physical,previous)}
     if take.get("shooting_plan"):
         spec["planned_motion"] = {k:take["shooting_plan"][k] for k in ("camera_move","axis","movement","exit")}
     result = engine.review_all_frames(child(job,"frame-review-"+shot["id"]),video,spec)
@@ -544,7 +555,8 @@ def withdraw_frame_failure(state,index,report):
                    take_offset=max((r["attempt"] for r in reviews),default=0))
         if n==index:
             new.update(repair=report["correction"],motion_fix=report["correction"])
-            if 1 not in report["flagged"] and old.get("image_pass"):
+            new["preserve"] = staging.preserve(old,frame_review.failure(report))
+            if not report.get("opening_fault",1 in report["flagged"]) and old.get("image_pass"):
                 new.update(image=old["image"],image_pass=True,references=old.get("references",[]))
         state["takes"][key] = new
 
@@ -584,7 +596,7 @@ def screening(directory, job):
             continue
         path = directory.parent.parent / "media" / (digest+".mp4")
         if path.is_file():
-            session["clips"].append({**{k:r.get(k) for k in ("id","attempt","decision","evidence","correction","applied_correction","references","blocking","caption")},
+            session["clips"].append({**{k:r.get(k) for k in ("id","attempt","decision","evidence","correction","applied_correction","references","blocking","caption","preserved")},
                                      "path":str(path)})
             if r.get("withdrawn"):
                 session["clips"][-1].update(decision="repair",evidence=r["withdrawn"])
@@ -824,6 +836,7 @@ def run(studio, job):
             people = shot_conditioning.required_people(shot,approved)
             directed["face_policy"] = face_visibility.resolve(shot,approved,people,scene,project,index)
             directed["physical_plan"] = edit_continuity.physical_plan(project,index,approved,scene)
+            directed["hand_direction"] = hand_continuity.direction(hand_plan(shot,approved,directed["physical_plan"],previous))
             physical_logic.bind_holds(directed,directed["physical_plan"])
             directed["edit_direction"] = edit_continuity.direction(project["shots"],index)
             entry,lead,exit_cue = edit_continuity.boundary_cues(state,index)
@@ -840,6 +853,7 @@ def run(studio, job):
                     and not any(item.get("after_step") for item in state["takes"].values())):
                 progress(stage+"planning camera, performance and cut")
                 data = staging.context(state,index,directed,approved,take)
+                take["preserve"] = data["preserve"]
                 key = "shooting-plan-"+node["id"]+"-"+contracts.digest(data)
                 proposal = staging.plan(engine,child(job,key),data)
                 take["blocking"] = staging.constrain(proposal,directed["physical_plan"])
@@ -881,7 +895,7 @@ def run(studio, job):
                 directed["image_prompt"] += "\n"+directed["repair_notes"]
             if projection and family=="video":
                 directed["lock_projection"] = True
-            elif number>1 and not projection and (family=="image" or not shot_conditioning.empty_cast(shot)):
+            elif number>1 and not take.get("preserve") and not projection and (family=="image" or not shot_conditioning.empty_cast(shot)):
                 strategy = retry_strategy(family,number,take.get("motion_checks",{}))
                 if family=="image":
                     directed["image_prompt"] += "\n"+strategy
@@ -926,7 +940,7 @@ def run(studio, job):
                 edit_continuity.stage_exit(review_shot,edit_continuity.arrival_cues(state["shots"],index)[1],render=False)
             scan = None
             if family=="video" and getattr(engine,"scans_every_frame",False) is True:
-                scan = scan_take(engine,job,project,index,take)
+                scan = scan_take(engine,job,project,index,take,previous)
             if scan and scan["flagged"]:
                 outcome = frame_review.failure(scan)
             else:
@@ -947,6 +961,8 @@ def run(studio, job):
                     for key in ("motion_fix","motion_checks","motion_offset"):
                         take.pop(key,None)
                 advance()
+            take["preserve"] = staging.preserve(take,outcome)
+            state["reviews"][-1]["preserved"] = list(take["preserve"])
             take.pop("blocking",None)
             take.pop("shooting_plan",None)
             fix = repair_direction(shot, outcome)
@@ -969,6 +985,8 @@ def run(studio, job):
             bad_cast = guide_failure(outcome) and not shot_conditioning.empty_cast(shot)
             bad_opening = any(outcome["checks"].get(k)=="fail" for k in ("opening_contact","edit_entry"))
             if family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast or bad_opening):
+                take["preserve"].pop("opening",None)
+                state["reviews"][-1]["preserved"] = list(take["preserve"])
                 rebuild_guide(take,shot,outcome)
                 if bad_frame:
                     take["repair"] = shot_conditioning.direction_rules(shot,approved)
@@ -987,6 +1005,9 @@ def run(studio, job):
                 parent.pop("video_pass",None)
                 parent["rejected"] = parent.pop("video")
                 parent["motion_fix"] = take["repair"]
+                parent["preserve"] = staging.preserve(parent,{"checks":{"edit_exit":"fail"}})
+                parent.pop("blocking",None)
+                parent.pop("shooting_plan",None)
                 count = parent["attempts"].get("video",0)+1
                 parent["attempts"]["video"] = count
                 state["takes"][target] = {"audio":take["audio"],"source_revision":"-"+node["id"]}
@@ -1009,7 +1030,8 @@ def run(studio, job):
                     continue  # Full-frame pixel verification runs again before titles.
                 family = "video"
                 progress(target+" · auditing previously approved video")
-                scan = scan_take(engine,job,project,index,item)
+                previous = state["takes"].get(state["shots"][index-1]["id"],{}).get("video") if index else None
+                scan = scan_take(engine,job,project,index,item,previous)
                 if scan["flagged"]:
                     withdraw_frame_failure(state,index,scan)
                 else:

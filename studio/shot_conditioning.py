@@ -68,6 +68,8 @@ def video_prompt(shot, assets):
             prompt += "\n"+shot["edit_direction"]
     else:
         prompt = base_motion + "\n" + constraints(shot,assets,temporal=True)
+    if shot.get("hand_direction"):
+        prompt += "\n"+shot["hand_direction"]
     if shot.get("repair_notes"):
         prompt += "\nCorrection from preceding review: " + shot["repair_notes"]
     return prompt
@@ -356,6 +358,8 @@ def image_inputs(shot, assets, style, reserve=0):
         else shot["image_prompt"]
     )
     prompt = f"{base_image_prompt}\n{constraints(shot,assets)}\nShared style: {style}\n"+'\n'.join(labels)
+    if shot.get("hand_direction"):
+        prompt += "\n"+shot["hand_direction"]
     prompt += '\nIncoming scene state: '+json.dumps(shot['incoming'],ensure_ascii=False)
     people = [assets[key]['name'] for key in required_people(shot, assets)]
     if people:
