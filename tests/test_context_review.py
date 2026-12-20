@@ -1,12 +1,23 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from studio import camera_motion, director, edit_continuity, frame_review, saved_review, staging, visual_review
+from studio import camera_motion, director, edit_continuity, frame_review, saved_review, staging, visual_review, wrist_pose
 from tests.test_frame_review import candidate, packet
-from tests.test_hand_continuity import evaluate
+from tests.test_hand_continuity import evaluate, observe
 
 
 class ContextTests(unittest.TestCase):
+    def test_missing_pose_must_agree_in_both_views_of_same_frame(self):
+        for mirror,padded,blocked in [("left","right",False),("left","left",True),("right","left",True),("","right",True)]:
+            scan,reply = observe("He leans.",["right_face","left_face","right_face"],"Right hand covers nose.")
+            reply["windows"][0]["face_wrist"] = {"1":"right","2":"","3":"right"}
+            pose = Mock(side_effect=[mirror,padded])
+            with patch.object(wrist_pose,"load",return_value=pose):
+                verified = wrist_pose.verify_conflicts(scan,reply["windows"],lambda:[(n,bytes(12)) for n in (1,2,3)])
+            self.assertEqual(set(verified),{"2"})
+            report = frame_review.evaluate(scan,reply,"p")
+            self.assertEqual(bool(report["flagged"]),blocked)
+
     def test_empty_office_requires_blind_absence_and_full_cast_pass(self):
         report = self.blanket()
         video = {"sha256":"abc","frame_review":report,"review_frames":[{}]*3}

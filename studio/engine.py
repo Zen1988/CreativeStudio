@@ -189,13 +189,23 @@ class LiveEngine:
             key = contracts.digest([scan,old,config.get("model"),config.get("mmproj")])
             saved = self.directory(job).parent/str(uuid.uuid5(uuid.UUID(job["id"]),key))/"image_quality.json"
             if saved.is_file():
-                return frame_review.evaluate(scan,json.loads(saved.read_text(encoding="utf-8")),old)
+                return self._evaluate_scan(scan,json.loads(saved.read_text(encoding="utf-8")),old)
         key = contracts.digest([scan,prompt,config.get("model"),config.get("mmproj")])
         worker = {**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),key))}
         progress = self.directory({**job,"id":job["progress_id"]})/"planning_progress.json"
         options = {**config,"frame_scan":scan,"ffmpeg":self.ffmpeg,"scan_progress":str(progress)}
         reply = self._vision(worker,options,prompt,[],director=True)
-        return frame_review.evaluate(scan,reply,prompt)
+        return self._evaluate_scan(scan,reply,prompt)
+
+    def _evaluate_scan(self,scan,reply,prompt):
+        from . import wrist_pose
+        report = frame_review.evaluate(scan,reply,prompt)
+        if "hand_continuity" in report.get("issues",{}):
+            verified = wrist_pose.verify_conflicts(scan,reply["windows"],lambda:frame_review.decode(scan,self.ffmpeg))
+            if verified:
+                report = frame_review.evaluate(scan,reply,prompt)
+                report["wrist_cross_check"] = verified
+        return report
 
     def survey_layout(self,job,image,names):
         """Ask which crop contains each object without providing the intended layout."""

@@ -8,6 +8,57 @@ from pathlib import Path
 WEIGHTS = "keypointrcnn_resnet50_fpn_coco-fc266e95.pth"
 
 
+def cross_check(scan,raw,pose):
+    """Two views of the identical frame. No interpolation across a possible switch."""
+    from PIL import Image,ImageOps
+    size = scan["width"],scan["height"]
+    with Image.frombytes("RGB",size,raw) as image:
+        flipped = pose(scan,ImageOps.mirror(image).tobytes())
+        anatomical = {"left":"right","right":"left"}.get(flipped)
+        if not anatomical:
+            return ""
+        border = max(1,round(scan["height"]/12))
+        with ImageOps.expand(image,border=border,fill="black") as padded:
+            adjusted = {**scan,"width":padded.width,"height":padded.height}
+            return anatomical if pose(adjusted,padded.tobytes())==anatomical else ""
+
+
+def verify_conflicts(scan,windows,decode):
+    """Recheck only ambiguous face-side contradictions. Keep original evidence on disk."""
+    from . import hand_continuity
+    hands = scan["spec"].get("hands") or {}
+    if len(hands.get("actors",{}))!=1:
+        return {}
+    key = next(iter(hands["actors"]))
+    rule = hands["rules"][key]
+    if rule["switch"] or rule["role"]!="face" or rule["side"] not in hand_continuity.SIDES:
+        return {}
+    disputed = {}
+    for window in windows:
+        for n,wrist in window.get("face_wrist",{}).items():
+            if wrist or n not in window["hands"]["frames"]:
+                continue
+            pair = hand_continuity.decode(window["hands"]["frames"][n][key])
+            if list(pair.values()).count("face")==1 and pair[rule["side"]] in ("hidden","idle","unclear"):
+                disputed[int(n)] = window
+    if not disputed:
+        return {}
+    try:
+        pose = load()
+    except ImportError:
+        return {}
+    if not pose:
+        return {}
+    observations = {}
+    for n,raw in decode():
+        if n in disputed:
+            verified = cross_check(scan,raw,pose)
+            observations[str(n)] = verified or "unresolved"
+            if verified:
+                disputed[n]["face_wrist"][str(n)] = verified
+    return observations
+
+
 def cached():
     home = Path(os.environ.get("TORCH_HOME") or Path(os.environ.get("XDG_CACHE_HOME",Path.home()/".cache"))/"torch")
     path = home/"hub"/"checkpoints"/WEIGHTS
