@@ -297,6 +297,8 @@ def image_inputs(shot, assets, style, reserve=0):
                 roles = ()
             item = next((image for role in roles for image in asset['images'] if image.get('role')==role),asset['images'][0])
             label = f"{asset['name']}: {asset['description']}; {asset.get('design_notes','')}"
+            if asset["kind"]=="location" and shot.get("arrival_entry"):
+                label += " Reference for architecture and materials only. Recompose from farther outside to reveal the entrance and the open approach."
             if asset['kind']=='character':
                 if re.search(r'\bmirror\b|镜|鏡',text,re.I):
                     extra = ('identity_photo','face_closeup','full_body_back','full_body_front')

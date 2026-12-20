@@ -89,6 +89,9 @@ def instructions(spec, temporal):
     if spec.get("edit_entry"):
         rules["edit_entry"] = ("Judge the first candidate only. Identify foreground and background evidence of the "
                                "intended starting position or inherited action. Reject skipped approach or reset. "+spec["edit_entry"])
+        if spec.get("arrival_entry"):
+            rules["edit_entry"] += (" Locate the exterior wall termination or threshold and the open space before it. "
+                                    "If parallel walls already surround the camera, fail. A lamp or a view down a path alone cannot prove arrival.")
     if temporal and spec.get("edit_exit"):
         rules["edit_exit"] = ("Compare early, middle and last candidate. Cite visible progress and the completed result "
                               "needed for the next shot. A push without an opening, a static view instead of a scripted "

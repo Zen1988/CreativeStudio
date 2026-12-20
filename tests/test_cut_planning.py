@@ -13,6 +13,18 @@ def shot(opening,action,cast=None):
 
 
 class CutPlanningTests(unittest.TestCase):
+    def test_explicit_endpoint_wins_even_when_old_plan_leaks_next_action(self):
+        a=shot("Alley","向内走两步，视线停在墙脚的反光。")
+        b=shot("Wall","把裂纹移到中央。")
+        state={"shots":[a,b],"edit_plans":{"Alley":dict(kind="same space",lead="Zoom to crack",exit="Center the crack",entry="Wall")}}
+        _,lead,exit_cue=edit.boundary_cues(state,0)
+        self.assertIn("墙脚的反光",exit_cue)
+        self.assertNotIn("crack",lead+exit_cue)
+        engine=Mock()
+        engine.text.return_value={"text":json.dumps(dict(lead="Advance",exit="Arrive",entry="Wall"))}
+        self.assertIn("反光",edit.plan_boundary(engine,{},a,b)["exit"])
+        self.assertNotIn("裂纹",engine.text.call_args.args[1])
+
     def test_review_and_recovery_keep_destination_out_of_current_take(self):
         a=shot("高位远景","锁机。暖窗，切到巷口。")
         b=shot("灯在右","向内走两步。")

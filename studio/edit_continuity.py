@@ -24,8 +24,8 @@ def arrival(left,right):
     if not wide or not entry or not (shot_conditioning.forward_move(b) or _THRESHOLD.search(right.get("image_prompt",""))):
         return {}
     exit_cue = "Keep the wide geography legible. Lead the eye along a visible path or landmark and hold the final composition for half a second."
-    entry_cue = ("Start just outside the entrance at the scripted height. Frame the near threshold and a clear path beyond it "
-                 "in the first frame. Establish the approach before advancing into depth.")
+    entry_cue = ("Start outside the entrance at the scripted height. Show an exterior corner where the near wall ends, "
+                 "open foreground across the threshold, then the path narrowing beyond. Approach before entering.")
     warm = bool(re.search(r"暖窗|暖[光色].{0,6}窗|(?:warm|amber|glowing|lit) (?:\w+ ){0,2}windows?",destination[0],re.I)
                 and re.search(r"灯|燈|lantern|lamp",b,re.I)
                 and not re.search(r"冷[光色]|蓝灯|藍燈|熄灭|熄滅|unlit|extinguished|blue light|cold light",b,re.I))
@@ -56,8 +56,10 @@ def plan_boundary(engine,job,left,right,observed=None):
         return {"kind":"arrival","lead":"Keep the wide camera locked. Develop the light cue during the shot, well before the final beat.",
                 "exit":bridge["exit"],"entry":bridge["entry"]}
     def describe(s):
-        return {"opening":s["image_prompt"][:500],"action":s["motion_prompt"][:800],
-                "camera":(s.get("scene_plan") or {}).get("camera","")[:240],"seconds":s["duration"]}
+        data = {"opening":s["image_prompt"][:500],"camera":(s.get("scene_plan") or {}).get("camera","")[:240],"seconds":s["duration"]}
+        if s is left or cut=="continuation":
+            data["action"] = s["motion_prompt"][:800]
+        return data
     fields = {k:{"type":"string","minLength":1,"maxLength":190} for k in ("lead","exit","entry")}
     schema = {"type":"object","properties":fields,"required":list(fields),"additionalProperties":False}
     prompt = (
@@ -89,13 +91,31 @@ def plan_boundary(engine,job,left,right,observed=None):
     if bridge:
         result["entry"] = bridge["entry"]
         result["exit"] = bridge["exit"] if not travel else "Settle on the approach landmark at the scripted final scale. Keep the route legible into the cut."
-    return {"kind":"arrival" if bridge else cut,**result}
+    return protect_endpoint(left,{"kind":"arrival" if bridge else cut,**result})
+
+
+def endpoint(shot):
+    """An authored landing takes precedence over an inferred start for the next shot."""
+    action = shot["motion_prompt"].removeprefix(shot.get("image_prompt","")).strip()
+    match = re.search(r"(?:视线|視線|镜头|鏡頭|焦点|目光|最后|最後)?停在[^。，,；;]{1,80}|"
+                      r"(?:止于|止於)[^。，,；;]{1,80}|\b(?:ends? on|settles? on|stops? at|comes? to rest on)\b[^.,;]{1,90}",action,re.I)
+    return match.group() if match else ""
+
+
+def protect_endpoint(shot,plan):
+    landing = endpoint(shot)
+    if landing and plan.get("kind") in ("same space","scene change","match cut"):
+        return {**plan,"scripted_endpoint":True,"lead":"Begin the scripted action early enough to reach its stated endpoint.",
+                "exit":"Finish on this exact scripted detail before the edit: "+landing}
+    return plan
 
 
 def boundary_cues(state,index):
     plans,shots = state.get("edit_plans",{}),state["shots"]
     before = plans.get(shots[index-1]["id"],{}) if index else {}
-    after = plans.get(shots[index]["id"],{})
+    after = protect_endpoint(shots[index],plans.get(shots[index]["id"],{}))
+    if before.get("kind")=="arrival":
+        before = arrival(shots[index-1],shots[index]) or before
     return before.get("entry",""),after.get("lead",""),after.get("exit","")
 
 
@@ -299,7 +319,7 @@ def review(engine,job,state,i):
                    "Identify actual screen positions, scale, direction of movement or a shared landmark on both sides. "
                    "Shared mood or color grading alone cannot connect an approach. If a causal step is missing, repair "
                    "the side where it must happen. Explicit script overrides inferred staging. "
-                   "A must finish: "+plan["exit"]+"\nB must begin: "+plan["entry"])
+                   "A must finish: "+protect_endpoint(left,plan)["exit"]+"\nB must begin: "+plan["entry"])
     prompt += ("\nReport handoff as visible, missing_exit, missing_entry or unclear. For a deliberate hard cut "
                "visible means the intended contrast is present. Use missing_exit for an unfinished action.")
     result = engine.review_cut(job,prompt,images)

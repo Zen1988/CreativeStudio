@@ -762,6 +762,9 @@ def run(studio, job):
             physical_logic.bind_holds(directed,directed["physical_plan"])
             directed["edit_direction"] = edit_continuity.direction(project["shots"],index)
             entry,lead,exit_cue = edit_continuity.boundary_cues(state,index)
+            fixed_end = edit_continuity.protect_endpoint(shot,state.get("edit_plans",{}).get(target,{})).get("scripted_endpoint")
+            arrival_entry = bool(entry and index and state["edit_plans"][state["shots"][index-1]["id"]]["kind"]=="arrival")
+            directed["arrival_entry"] = arrival_entry
             if entry or lead or exit_cue:
                 edit_continuity.stage_exit(directed,edit_continuity.arrival_cues(state["shots"],index)[1])
                 if entry:
@@ -781,6 +784,8 @@ def run(studio, job):
                 if exit_cue:
                     for field in ("movement","exit"):
                         take["blocking"][field] = edit_continuity.local_instruction(take["blocking"][field]) or exit_cue
+                    if fixed_end:
+                        take["blocking"]["exit"] = exit_cue
                 directed["image_prompt"] += "\n"+staging.direction(take["blocking"],False)
                 directed["edit_direction"] += " "+staging.direction(take["blocking"],True)
             projection = shot_conditioning.locked_projection(shot,approved)
@@ -791,6 +796,8 @@ def run(studio, job):
                 level = number-1+take.get("motion_offset",0)
                 directed.update(director_motion=True, motion_retry=level,
                                 repair_notes=take.get("motion_fix",directed["repair_notes"]))
+                if fixed_end and take.get("motion_checks",{}).get("edit_exit")=="fail":
+                    directed["repair_notes"] = exit_cue
                 if (len(people)==1 and directed["face_policy"].get(people[0],{}).get("mode") in {"hidden","insert"}
                         and not directed["physical_plan"]):
                     directed["lock_visibility"] = True
@@ -838,7 +845,7 @@ def run(studio, job):
             review_job = child(job, node["id"]+"-review-v4")
             # Judge the planned beat. Retry captions can contain directions that
             # contradict the action, including the requested end state.
-            review_shot = {**shot,"edit_entry":entry,"edit_lead":lead,"edit_exit":exit_cue}
+            review_shot = {**shot,"edit_entry":entry,"edit_lead":lead,"edit_exit":exit_cue,"arrival_entry":arrival_entry}
             if exit_cue:
                 review_shot["scene_plan"] = copy.deepcopy(shot.get("scene_plan") or {})
                 edit_continuity.stage_exit(review_shot,edit_continuity.arrival_cues(state["shots"],index)[1],render=False)
@@ -1189,6 +1196,7 @@ def check_take(engine, job, shot, project, take, family, previous):
     spec = {key:shot[key] for key in ("image_prompt","motion_prompt","incoming","outgoing","relation")}
     if shot.get("edit_entry") and shot["relation"]!="continue":
         spec["edit_entry"] = shot["edit_entry"]
+        spec["arrival_entry"] = shot.get("arrival_entry",False)
     if temporal and shot.get("edit_exit"):
         spec["edit_exit"] = shot["edit_lead"]+" "+shot["edit_exit"]
     if temporal and shot_conditioning.camera_approach(shot["motion_prompt"]):
