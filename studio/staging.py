@@ -53,7 +53,7 @@ def preserve(take, outcome):
     if not take.get("image_pass") or bad & {"opening_contact","edit_entry","cast","anatomy",
             "face_match","face_visibility","identity","wardrobe","hand_and_limb_integrity"}:
         change.add("opening")
-    if bad & {"framing","camera","camera_approach","set_scale","proportions","build_match","edit_entry","cast","face_visibility","face_exposed"}:
+    if bad & {"framing","screen_layout","camera","camera_approach","set_scale","proportions","build_match","edit_entry","cast","face_visibility","face_exposed"}:
         change.update(("framing","opening","axis","camera_move"))
     if bad & {"lighting","setting","exposure","atmosphere","face_visibility","face_exposed"}:
         change.update(("light","air","opening"))
@@ -101,8 +101,8 @@ def context(state, index, directed, assets, take):
             "edit":directed["edit_direction"],"opening_already_approved":bool(take.get("image_pass")),
             "repair":take.get("motion_fix") or take.get("repair",""),
             "hand_direction":directed.get("hand_direction",""),
-            "preserve":keep or {},
-            "previous_staging":prior.get("blocking"),"failed_evidence":(prior.get("withdrawn") or prior.get("evidence",""))[:520]}
+            "preserve":protect_layout(shots[index],keep or {}),
+            "previous_staging":protect_layout(shots[index],prior.get("blocking") or {}),"failed_evidence":(prior.get("withdrawn") or prior.get("evidence",""))[:520]}
     row = state["rows"][index] if index<len(state.get("rows",[])) else {}
     guide = row.get("scene_bible") or {}
     plan = directed.get("scene_plan") or {}
@@ -140,6 +140,7 @@ def plan(engine,job,data):
         "Exit: specify a visible completed state and a concrete pose, shape, eyeline, light or movement to motivate the next cut. "
         "For empty views use only camera and environmental detail. Never import subjects or events from neighboring shots. "
         "Time the movement within the available seconds. Respect the exact landing. Keep momentum across continuations, "
+        "In short shots overlap compatible actions and omit invented secondary beats so the scripted finish fits. "
         "without settling, replaying an earlier gesture or starting the following action. Respect an approved opening. "
         "For a new angle or beat, only current shot data defines visible props, camera scale and action. "
         "Never replay an object movement or close-up from a neighboring insert. Respect normal seated scale and reach. "
@@ -194,9 +195,17 @@ def sentences(parts):
     return " ".join(s+"." for s in clean if s)
 
 
+def protect_layout(shot,blocking):
+    result = dict(blocking)
+    for key in ("entry","opening","framing","axis"):
+        if result.get(key):
+            result[key] = edit_continuity.layout_cue(shot,result[key])
+    return result
+
+
 def shooting_plan(blocking, shot, row, entry, exit_cue):
     """Compile only this take. Keep authored camera, light and atmosphere above inferences."""
-    result = dict(blocking)
+    result = protect_layout(shot,blocking)
     fields = (row.get("scene_bible") or {}).get("direction") or {}
     authored = scene_blueprint.from_bible_fields({k:v for k,v in fields.items() if k!="image_prompt"})
     for key,field in (("look","light"),("atmosphere","air"),("beat","mood")):
@@ -209,7 +218,7 @@ def shooting_plan(blocking, shot, row, entry, exit_cue):
     if setup_notes:
         result["framing"] = sentences([setup_notes,result["framing"]])
     if entry:
-        result["entry"] = entry
+        result["entry"] = edit_continuity.layout_cue(shot,entry)
     if exit_cue and result["exit"]==exit_cue:
         result["exit"] = edit_continuity.local_instruction(exit_cue) or result["exit"]
     if shot["physical_plan"].get("fixed"):

@@ -99,7 +99,15 @@ def inspect(plan, windows):
                 def fault(detail,expected):
                     hand = "both hands" if expected=="both" else ("anatomical "+expected+" hand" if expected else "same hand")
                     fix = f"{owner}: maintain the {hand} for this action. Show the connected wrist, elbow and shoulder through the motion."
-                    faults.append((n,owner+" "+detail,{"evidence":evidence,"correction":fix}))
+                    # A category is not an object ID. Two wrists can touch different
+                    # surfaces or carry different objects. Require a visual comparison
+                    # across the change before calling it a handoff.
+                    incidental = not (rule["side"] or rule["sustained"] or rule["switch"] or rule["prior"])
+                    compare = incidental and (detail=="hand continuity unverified" or
+                        (detail.startswith(("holding switched","surface switched")) and
+                         not detail.startswith(rule["role"]+" switched")))
+                    faults.append((n,owner+" "+detail,{"evidence":evidence,"correction":fix,
+                                                       "compare_contact":compare}))
                 if "unclear" in pair.values():
                     fault("hand continuity unverified",rule["side"])
                 if rule["sustained"] and "face" not in pair.values():

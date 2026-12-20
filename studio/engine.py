@@ -182,6 +182,14 @@ class LiveEngine:
             raise ValueError("Enable a working local vision model for frame review.")
         scan = frame_review.describe(self.ffprobe,video,spec)
         prompt = frame_review.instruction(scan)
+        # Reinterpret complete observations from this exact take, model and
+        # direction. Never reuse the old verdict or an incomplete window.
+        if job.get("recheck"):
+            old = frame_review.instruction(scan,legacy=True)
+            key = contracts.digest([scan,old,config.get("model"),config.get("mmproj")])
+            saved = self.directory(job).parent/str(uuid.uuid5(uuid.UUID(job["id"]),key))/"image_quality.json"
+            if saved.is_file():
+                return frame_review.evaluate(scan,json.loads(saved.read_text(encoding="utf-8")),old)
         key = contracts.digest([scan,prompt,config.get("model"),config.get("mmproj")])
         worker = {**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),key))}
         progress = self.directory({**job,"id":job["progress_id"]})/"planning_progress.json"

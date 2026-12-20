@@ -84,6 +84,22 @@ def hidden_face(shot):
 
 def instructions(spec, temporal):
     rules = {}
+    if spec.get("screen_layout"):
+        rules["screen_layout"] = ("Locate each required person and object in the opening. Screen sides are the viewer's. "
+                                  "Fail a reversed placement. Follow the current composition: "+spec["screen_layout"])
+    if temporal and spec.get("compare_frames"):
+        compare = spec["compare_frames"]
+        questions = {
+            "identity_drift":"Compare visible identity to the Bible through the shot. For concealed faces judge only silhouette, costume and hair. Edge light changes alone are normal.",
+            "lighting":"Distinguish a real flash or exposure jump from scripted light or motion. Cite what changes.",
+            "freeze":"Check actual progression over the shot. A short hold or locked camera is legitimate. Fail a stalled required action.",
+            "unclear":"Verify required details across the shot. A scripted absence, stillness or occlusion is legitimate. Missing required evidence is uncertain.",
+            "hand_continuity":"Compare wrists immediately before and at each marked contact. Trace the same actor and object. Distinct resting contacts or intentionally hidden idle hands are fine. Fail an unmotivated switch. Unresolved required contact is uncertain."}
+        for key,n in compare["issues"].items():
+            frames = compare["contacts"] if key=="hand_continuity" else [n]
+            positions = [compare["source"].index(f)+1 for f in frames]
+            rules["confirm_"+key] = (f"Inspect candidate sample(s) {positions} in context. "+questions[key]+
+                                    " Cite visible evidence. Pass only if consistent.")
     if temporal and spec.get("camera_approach"):
         rules["camera_progress"] = "Track a landmark across early, middle and late samples. Require gradual enlargement before the cut."
     if spec.get("edit_entry"):

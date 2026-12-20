@@ -60,11 +60,18 @@ def schema(plan, numbers):
                 "correction":{"type":"string","maxLength":180}})
 
 
-def instruction(scan):
+def instruction(scan, legacy=False):
     spec = scan["spec"]
     plan = spec["physical"]
     objects = {key:rule["name"] for key,rule in plan.get("props",{}).items() if rule["mode"]=="hold"}
-    return (
+    guidance = "" if legacy else (
+        "Start each row with issue=ok unless you can point to a visible defect in THAT frame. "
+        "A correct frame needs no correction. Do not copy a verdict down a window. "
+        "The first frame establishes the baseline. A still pose in a fraction of a second is normal. "
+        "Never demand motion before its cue. For concealed faces compare contour and wardrobe only. "
+        "An expected silhouette has no facial landmarks to drift. Check actual exposure separately. "
+        "Use unclear only when a REQUIRED visible detail cannot be verified. ")
+    return guidance+(
         "Inspect EVERY labelled video frame separately, comparing consecutive frames including the context frame. "
         "Each numbered frame needs its own observations. Only the prior context frame has no output row. "
         "This is a short continuous portion, not the entire take. Do not require the end action in each group. "
@@ -246,11 +253,30 @@ def evaluate(scan,reply,prompt):
         hand_faults.sort(key=lambda item:item[0])
         issues["hand_continuity"] = hand_faults[0][0]
         opening_fault |= any(n==1 and "unverified" not in reason for n,reason,_ in hand_faults)
-    report = dict(version=VERSION,sha256=scan["sha256"],frames=total,checked=total,
+    report = dict(version=VERSION,context_review=True,sha256=scan["sha256"],frames=total,checked=total,
                   flagged=sorted({n for n,_,_ in defects+hand_faults}),windows=len(windows),
                   issues=issues,opening_fault=opening_fault,hand_end=carry)
     if not report["flagged"]:
         return report
+    # Some short windows are labelled wholesale, including their baseline
+    # frame. These comparisons need longer time separation and Bible references.
+    # A local glitch, a broken physical constraint or a definite switch still vetoes.
+    contextual = {"identity_drift","freeze","lighting","unclear","hand_continuity"}
+    if (issues.keys() <= contextual
+            and all(w["compare_contact"] for _,_,w in hand_faults)
+            and all(all(row["issue"]==reason for row in w["frames"].values())
+                    for _,reason,w in defects)):
+        contacts = []
+        last = {}
+        for n,reason,_ in hand_faults:
+            if last.get(reason)!=n-1:
+                contacts.append(n)
+            last[reason] = n
+        # Always include both sides of a suspected change. Too many distinct
+        # transitions to show safely in one review remain blocked.
+        if len(set(contacts))<=3 and len(comparison_frames(scan,{"contact_frames":contacts,"confirm":issues}))<=8:
+            report["confirm"] = dict(issues)
+            report["contact_frames"] = sorted(set(contacts))
     evidence,corrections = [],[]
     first_hand = next((fault for fault in hand_faults if "unverified" not in fault[1]),None)
     for n,reason,window in ([first_hand] if first_hand else hand_faults[:1])+defects[:1]:
@@ -263,10 +289,60 @@ def evaluate(scan,reply,prompt):
     return report
 
 
+def comparison_frames(scan,report):
+    """Map ordered, 1-based samples to the exact source frames under review."""
+    count = scan["count"]
+    points = {1,count,(count+1)//2}
+    for n in report["contact_frames"]:
+        points.update((max(1,n-1),n))
+    for issue,n in report["confirm"].items():
+        if issue!="hand_continuity":
+            points.add(n)
+    for n in (1+count//4,1+count*3//4):
+        if len(points)<6:
+            points.add(n)
+    return sorted(points)
+
+
+def comparison_images(engine,job,video,report):
+    scan = describe(engine.ffprobe,video,{})
+    if scan["sha256"]!=report["sha256"] or scan["count"]!=report["checked"] or report["frames"]!=report["checked"]:
+        raise ValueError("Context review does not match the complete scan.")
+    numbers = comparison_frames(scan,report)
+    folder = engine.directory(job)
+    images = []
+    for n,raw in decode(scan,engine.ffmpeg):
+        if n in numbers:
+            with Image.frombytes("RGB",(scan["width"],scan["height"]),raw) as image:
+                data = io.BytesIO()
+                image.save(data,format="PNG")
+                images.append(media.save_bytes(folder,data.getvalue(),".png",f"source_{n}.png"))
+    return numbers,images
+
+
+def settle(report,outcome):
+    """Only a separately evidenced, complete shot pass can clear suspicions."""
+    if report.get("confirm"):
+        checks = outcome["checks"]
+        required = {"confirm_"+key for key in report["confirm"]}
+        if outcome["decision"]=="pass":
+            if not all(checks.get(key)=="pass" and (outcome.get("findings") or {}).get(key)
+                       for key in required):
+                raise ValueError("Missing evidence for frame confirmation.")
+            report["suspected"] = report["flagged"]
+            report["flagged"] = []
+            report["resolved"] = {key:outcome["findings"][key] for key in sorted(required)}
+        elif checks.get("confirm_hand_continuity") in ("fail","uncertain"):
+            checks["hand_continuity"] = checks["confirm_hand_continuity"]
+    outcome["frame_review"] = report
+    return outcome
+
+
 def passed(video):
     report = video.get("frame_review") or {}
     return (report.get("version")==VERSION and report.get("sha256")==video.get("sha256")
-            and report.get("frames",0)>0 and report.get("checked")==report["frames"] and report.get("flagged")==[])
+            and report.get("frames",0)>0 and report.get("checked")==report["frames"] and report.get("flagged")==[]
+            and all((report.get("resolved") or {}).get("confirm_"+k) for k in report.get("confirm",{})))
 
 
 def failure(report):

@@ -67,6 +67,7 @@ def plan_boundary(engine,job,left,right,observed=None):
         "Find the missing visual or causal step a viewer would need between A and B. Budget that step INSIDE A's duration. "
         "lead: what must start early in A, and when? exit: observable result by the last half second of A. "
         "entry: first visible state in B before further action. Use only each side's own subjects, props, setting and camera. "
+        "Preserve B's explicit screen layout even when an object was on the opposite side in A's reverse angle. "
         "Never name B-only content in lead or exit, or A-only content in entry. Never add people to empty frames. "
         "If approaching a destination, establish the route, start travel early and carry its axis into B. "
         "A held camera stays fixed: use an existing landmark, gaze, shape or light. For physical actions show cause, "
@@ -91,7 +92,31 @@ def plan_boundary(engine,job,left,right,observed=None):
     if bridge:
         result["entry"] = bridge["entry"]
         result["exit"] = bridge["exit"] if not travel else "Settle on the approach landmark at the scripted final scale. Keep the route legible into the cut."
+    result["entry"] = layout_cue(right,result["entry"])
     return protect_endpoint(left,{"kind":"arrival" if bridge else cut,**result})
+
+
+# If the author fixes screen positions, don't also issue an inferred set of
+# coordinates. This works across languages without guessing that e.g. a mug
+# in an English edit suggestion is the coffee in a Chinese composition.
+PLACEMENT = re.compile(
+    r"\b(?:(?:on|at|to|occupies|fills|frame|screen|camera)[ -]+(?:the )?(?:far )?(?:left|right)"
+    r"(?![ -]+(?:hand|wrist|arm|foot|eye|shoulder)\b)|(?:left|right)[ -]+(?:side|half|foreground|background|of|third))\b"
+    r"|(?:在|居|占|佔|靠|画面|畫面|位于|位於|分列)[左右](?![手臂眼肩脚腳])|[左右](?:侧|側|半|边|邊|前景|后景|後景)",re.I)
+
+
+def layout(shot):
+    opening = shot.get("image_prompt","").split("\nOpening position:")[0]
+    return " ".join(c.strip() for c in re.split(r"[。；;\n]|(?<=\.)\s+",opening) if PLACEMENT.search(c))
+
+
+def layout_cue(shot,cue):
+    fixed = layout(shot)
+    if not fixed or not PLACEMENT.search(cue):
+        return cue
+    other = [c.strip() for c in re.split(r"[。；;\n]|(?<=\.)\s+",cue) if c.strip() and not PLACEMENT.search(c)]
+    stop = "。" if re.search(r"[\u4e00-\u9fff]",fixed) else "."
+    return " ".join([fixed.rstrip(".")+stop,*other])
 
 
 def endpoint(shot):
@@ -116,7 +141,7 @@ def boundary_cues(state,index):
     after = protect_endpoint(shots[index],plans.get(shots[index]["id"],{}))
     if before.get("kind")=="arrival":
         before = arrival(shots[index-1],shots[index]) or before
-    return before.get("entry",""),after.get("lead",""),after.get("exit","")
+    return layout_cue(shots[index],before.get("entry","")),after.get("lead",""),after.get("exit","")
 
 
 def local_instruction(text):
@@ -333,7 +358,7 @@ def review(engine,job,state,i):
                    "Identify actual screen positions, scale, direction of movement or a shared landmark on both sides. "
                    "Shared mood or color grading alone cannot connect an approach. If a causal step is missing, repair "
                    "the side where it must happen. Explicit script overrides inferred staging. "
-                   "A must finish: "+protect_endpoint(left,plan)["exit"]+"\nB must begin: "+plan["entry"])
+                   "A must finish: "+protect_endpoint(left,plan)["exit"]+"\nB must begin: "+layout_cue(right,plan["entry"]))
     prompt += ("\nReport handoff as visible, missing_exit, missing_entry or unclear. For a deliberate hard cut "
                "visible means the intended contrast is present. Use missing_exit for an unfinished action.")
     result = engine.review_cut(job,prompt,images)
@@ -346,5 +371,5 @@ def review(engine,job,state,i):
     if result["decision"]=="pass" and result.get("handoff")!="visible":
         result["decision"] = {"missing_exit":"repair_exit","missing_entry":"repair_entry"}.get(result.get("handoff"),"uncertain")
     if plan and result["decision"] in ("repair_exit","repair_entry") and not str(result.get("correction") or "").strip():
-        result["correction"] = plan["exit" if result["decision"]=="repair_exit" else "entry"]
+        result["correction"] = plan["exit"] if result["decision"]=="repair_exit" else layout_cue(right,plan["entry"])
     return result

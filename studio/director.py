@@ -13,7 +13,7 @@ from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review
-from . import hand_continuity
+from . import hand_continuity, saved_review
 
 
 def basis(project):
@@ -508,7 +508,7 @@ def hand_plan(shot,assets,physical,previous):
     return hand_continuity.resolve(shot,actors,physical,previous)
 
 
-def scan_take(engine,job,project,index,take,previous=None):
+def scan_take(engine,job,project,index,take,previous=None,recheck=False):
     """Review the actual final render, including any optical transition, before a pass."""
     shot = project["shots"][index]
     video = take["video"]
@@ -526,10 +526,33 @@ def scan_take(engine,job,project,index,take,previous=None):
             "hands":hand_plan(shot,assets,physical,previous)}
     if take.get("shooting_plan"):
         spec["planned_motion"] = {k:take["shooting_plan"][k] for k in ("camera_move","axis","movement","exit")}
-    result = engine.review_all_frames(child(job,"frame-review-"+shot["id"]),video,spec)
+    node = child(job,"frame-review-"+shot["id"])
+    if recheck:
+        node["recheck"] = True
+    result = engine.review_all_frames(node,video,spec)
     video["frame_review"] = result
     if not result.get("flagged") and not frame_review.passed(video):
         raise ValueError("Incomplete frame review. Approval blocked.")
+    return result
+
+
+def review_candidate(engine,job,shot,project,take,family,previous,scan):
+    if scan and scan["flagged"] and not scan.get("confirm"):
+        return frame_review.failure(scan)
+    if scan and scan.get("confirm"):
+        job = child(job,"context-"+contracts.digest([scan,shot]))
+    outcome = check_take(engine,job,shot,project,take,family,previous)
+    return frame_review.settle(scan,outcome) if scan else outcome
+
+
+def review_direction(state,index):
+    shot = state["shots"][index]
+    entry,lead,exit_cue = edit_continuity.boundary_cues(state,index)
+    arrival = bool(entry and index and state["edit_plans"][state["shots"][index-1]["id"]]["kind"]=="arrival")
+    result = {**shot,"edit_entry":entry,"edit_lead":lead,"edit_exit":exit_cue,"arrival_entry":arrival}
+    if exit_cue:
+        result["scene_plan"] = copy.deepcopy(shot.get("scene_plan") or {})
+        edit_continuity.stage_exit(result,edit_continuity.arrival_cues(state["shots"],index)[1],render=False)
     return result
 
 
@@ -755,6 +778,24 @@ def run(studio, job):
                 if state["screen_next"] in (state["shots"][index]["id"],state["shots"][index+1]["id"]):
                     screen_cut(index,pair)
             state.pop("screen_next")
+        if getattr(engine,"scans_every_frame",False) is True and not job.get("remote_id"):
+            for index,row in saved_review.pending(state):
+                target,family = row["id"],"video"
+                item = state["takes"][target]
+                progress(f"{target} · rechecking saved video take {row['attempt']} before rendering")
+                node = child(job,f"{target}-video-{row['attempt']-1}")
+                try:
+                    candidate = saved_review.restore(engine,worker.project_root(project["id"]),
+                        directory.parent/node["id"],project,index,item,state["reviews"],row)
+                except (ValueError,OSError) as error:
+                    row["recheck"] = {"unavailable":str(error)[:240]}
+                    advance()
+                scan = scan_take(engine,job,project,index,candidate,recheck=True)
+                shot = review_direction(state,index)
+                result = review_candidate(engine,child(job,"recheck-"+target+row["sha256"]),shot,
+                                          project,candidate,"video",None,scan)
+                apply_recheck(state,row,candidate,result,shot)
+                advance()
         for index, shot in work_order(state):
             target = shot["id"]
             take = state["takes"].setdefault(target, {})
@@ -859,7 +900,7 @@ def run(studio, job):
                 take["blocking"] = staging.constrain(proposal,directed["physical_plan"])
                 advance()
             if take.get("blocking"):
-                take["blocking"] = staging.constrain(take["blocking"],directed["physical_plan"])
+                take["blocking"] = staging.protect_layout(shot,staging.constrain(take["blocking"],directed["physical_plan"]))
                 if exit_cue:
                     for field in ("movement","exit"):
                         take["blocking"][field] = edit_continuity.local_instruction(take["blocking"][field]) or exit_cue
@@ -931,22 +972,14 @@ def run(studio, job):
                 take["video"] = edit_continuity.finish_exit(worker,node,take["video"],white)
                 advance()
             progress(f"{stage}checking {family} take {attempt+1}/{limit}")
-            review_job = child(job, node["id"]+"-review-v4")
+            review_job = child(job, node["id"]+"-review-v5")
             # Judge the planned beat. Retry captions can contain directions that
             # contradict the action, including the requested end state.
-            review_shot = {**shot,"edit_entry":entry,"edit_lead":lead,"edit_exit":exit_cue,"arrival_entry":arrival_entry}
-            if exit_cue:
-                review_shot["scene_plan"] = copy.deepcopy(shot.get("scene_plan") or {})
-                edit_continuity.stage_exit(review_shot,edit_continuity.arrival_cues(state["shots"],index)[1],render=False)
+            review_shot = review_direction(state,index)
             scan = None
             if family=="video" and getattr(engine,"scans_every_frame",False) is True:
                 scan = scan_take(engine,job,project,index,take,previous)
-            if scan and scan["flagged"]:
-                outcome = frame_review.failure(scan)
-            else:
-                outcome = check_take(engine, review_job, review_shot, project, take, family, previous)
-                if scan:
-                    outcome["frame_review"] = scan
+            outcome = review_candidate(engine,review_job,review_shot,project,take,family,previous,scan)
             state["reviews"].append({"id":target,"stage":family,"attempt":number+take.get("take_offset",0),
                                      "blocking":take.get("shooting_plan") or take.get("blocking"),
                                      "caption":take[family].get("render_prompt",""),
@@ -1032,6 +1065,11 @@ def run(studio, job):
                 progress(target+" · auditing previously approved video")
                 previous = state["takes"].get(state["shots"][index-1]["id"],{}).get("video") if index else None
                 scan = scan_take(engine,job,project,index,item,previous)
+                if scan.get("confirm"):
+                    outcome = review_candidate(engine,child(job,"audit-"+target),review_direction(state,index),
+                                               project,item,"video",previous,scan)
+                    if outcome["decision"]!="pass":
+                        scan.update(evidence=outcome["evidence"],correction=repair_direction(shot,outcome))
                 if scan["flagged"]:
                     withdraw_frame_failure(state,index,scan)
                 else:
@@ -1099,6 +1137,37 @@ def run(studio, job):
     return {**summary("Full cut ready for your final picture and sound review."), "timeline":timeline, "film":film}
 
 
+def apply_recheck(state,row,candidate,result,shot):
+    """Replace a verdict, never count a second look as another generation."""
+    key = row["id"]
+    item = state["takes"][key]
+    if result["decision"]=="pass" and not frame_review.passed(candidate["video"]):
+        raise ValueError("A saved take requires a verified full scan.")
+    row["recheck"] = {"original":{k:row.pop(k) for k in (*result,"applied_correction","preserved") if k in row}}
+    row.update(result)
+    if result["decision"]=="pass":
+        candidate["video_pass"] = True
+        state["takes"][key] = candidate
+        state["screen_next"] = key
+        return
+    fix = repair_direction(shot,result)
+    row["applied_correction"] = fix
+    # Older attempts must not overwrite the latest diagnosis or guide.
+    if (item.get("rejected") or {}).get("sha256")!=row["sha256"]:
+        return
+    item["rejected"] = candidate["video"]
+    item.update(motion_fix=fix,motion_checks=result["checks"],preserve=staging.preserve(candidate,result))
+    for k in ("blocking","shooting_plan"):
+        item.pop(k,None)
+    if item.get("deferred"):
+        item["deferred"]["reason"] = result["evidence"]+" Next step: "+fix
+    if guide_failure(result) or result["checks"].get("edit_entry")=="fail":
+        rebuild_guide(item,shot,result)
+        item["attempts"]["image"] = item["attempts"].get("image",0)+1
+        if item["attempts"]["image"]>=3 and not item.get("deferred"):
+            item["deferred"] = {"family":"image","reason":result["evidence"]}
+
+
 def prepare_recovery(item,shot,project,index):
     """Refresh stale guide choices from earlier versions before the next review."""
     item.update(recovery=True, attempts={})
@@ -1155,7 +1224,7 @@ def matching_references(image, shot, assets, style, scene=None):
 def guide_failure(outcome):
     checks = outcome.get("checks",{})
     return visual_review.build_problem(checks) or any(
-        checks.get(k)=="fail" for k in ("cast","identity","wardrobe","anatomy","face_match","animal_match","hand_and_limb_integrity")
+        checks.get(k)=="fail" for k in ("cast","identity","wardrobe","anatomy","face_match","animal_match","hand_and_limb_integrity","screen_layout")
     )
 
 
@@ -1193,6 +1262,8 @@ def rebuild_guide(take, shot, outcome):
 
 
 def repair_direction(shot, outcome):
+    if outcome.get("checks",{}).get("screen_layout") in ("fail","uncertain") and edit_continuity.layout(shot):
+        return "Restore the scripted opening positions as seen by the camera. "+edit_continuity.layout(shot)
     if outcome.get("checks",{}).get("frame_continuity")=="fail":
         return outcome["correction"]
     if any(outcome.get("checks",{}).get(k) in ("fail","uncertain") for k in ("edit_entry","edit_exit")) and outcome.get("correction"):
@@ -1263,6 +1334,9 @@ def dark_transition(frames, direction):
 
 def check_take(engine, job, shot, project, take, family, previous):
     candidates = take["video"]["review_frames"] if family=="video" else [take["image"]]
+    scan = take["video"].get("frame_review",{}) if family=="video" else {}
+    if scan.get("confirm"):
+        numbers,candidates = frame_review.comparison_images(engine,job,take["video"],scan)
     if family=="video" and len(candidates)<3:
         raise ValueError("Video review needs start, middle and end frames.")
     if family=="video" and getattr(engine,"plans_edits",False) is True:
@@ -1322,12 +1396,16 @@ def check_take(engine, job, shot, project, take, family, previous):
     if previous and shot["relation"]!="new_scene":
         images.append(("Previous ending", previous["review_frames"][-1]))
     if temporal:
-        frames = take["video"]["review_frames"]
+        frames = candidates
         images.append(("Starting guide",take["image"]))
         images.extend((f"Candidate frame {i+1}",frame) for i,frame in enumerate(frames))
     else:
         images.append(("Candidate image",take["image"]))
     spec = {key:shot[key] for key in ("image_prompt","motion_prompt","incoming","outgoing","relation")}
+    if edit_continuity.layout(shot):
+        spec["screen_layout"] = edit_continuity.layout(shot)
+    if scan.get("confirm"):
+        spec["compare_frames"] = {"source":numbers,"issues":scan["confirm"],"contacts":scan["contact_frames"]}
     if shot.get("edit_entry") and shot["relation"]!="continue":
         spec["edit_entry"] = shot["edit_entry"]
         spec["arrival_entry"] = shot.get("arrival_entry",False)
