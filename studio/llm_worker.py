@@ -55,7 +55,7 @@ def messages(request):
     return [{"role": "user", "content": request["prompt"]}]
 
 
-def plan(request, llama, report):
+def plan(request, llama, report, shared=None):
     report("Checking planning context")
     sizing = preflight(request, llama)
     print("Planning preflight:", sizing, flush=True)
@@ -64,7 +64,7 @@ def plan(request, llama, report):
     context = sizing["context"]
     report(f"Planning · {sizing['prompt_tokens']:,} input + {sizing['output_budget']:,} output reserved · {context:,} context")
     try:
-        model = llama(model_path=request["model"], n_ctx=context,
+        model = shared(context) if shared else llama(model_path=request["model"], n_ctx=context,
                       n_gpu_layers=request.get("gpu_layers", -1), flash_attn=True, verbose=False)
     except (MemoryError, RuntimeError, ValueError) as exc:
         if context <= sizing["base"] or not (isinstance(exc, MemoryError) or
@@ -81,7 +81,8 @@ def plan(request, llama, report):
         return {**sizing, "text": choice["message"]["content"],
                 "finish_reason": choice.get("finish_reason"), "usage": result.get("usage")}
     finally:
-        model.close()
+        if not shared:
+            model.close()
 
 
 def main():

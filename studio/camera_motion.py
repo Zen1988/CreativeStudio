@@ -6,6 +6,8 @@ from . import media
 
 
 def expected(shot,plan):
+    if (shot.get("single_take") or {}).get("mode"):
+        return shot["single_take"]["mode"]
     script = shot.get("motion_prompt","").removeprefix(shot.get("image_prompt",""))
     text = script+" "+plan.get("camera_move","")
     if re.search(r"dolly zoom|vertigo|希区柯克|no zoom|without zoom|do not zoom|禁止变焦",text,re.I):

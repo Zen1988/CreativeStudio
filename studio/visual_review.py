@@ -84,6 +84,12 @@ def hidden_face(shot):
 
 def instructions(spec, temporal):
     rules = {}
+    if temporal and spec.get("single_take"):
+        flow = spec["single_take"]
+        rules["momentum"] = (
+            "This is part of one uninterrupted take. Track the same landmarks, actor and screen direction at the start, "
+            "middle AND end. Cite their changing positions and sizes. Fail a second establishing pose, unexplained pause, "
+            "late zoom, speed reset or reversal. Honor scripted stops or changes only. "+flow["cue"])
     if spec.get("screen_layout"):
         rules["screen_layout"] = ("Locate each required person and object in the opening. Screen sides are the viewer's. "
                                   "Fail a reversed placement. Follow the current composition: "+spec["screen_layout"])
@@ -121,6 +127,10 @@ def instructions(spec, temporal):
         rules["blocking"] = ("Check the visible staging and spatial relationships. Require credible motivation, "
                              "contact and weight where applicable. Judge the opening only for a still. Allow equivalent "
                              "natural staging. Written script and visibility rules override inferred choices.")
+        if spec.get("blocking_marks"):
+            rules["blocking"] += (" Compare the visible start, travel and end to blocking_marks. Check world-space "
+                                  "landmarks through camera changes. Allow equivalent routes and unshown offscreen details."
+                                  if temporal else " Check only the visible starting mark against blocking_marks.")
     if temporal or spec.get("physical_plan"):
         rules["physical_logic"] = (
             "Check cause and effect, contact, weight, balance, continuous trajectories and changes of state. "

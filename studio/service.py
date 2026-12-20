@@ -839,7 +839,23 @@ class Studio:
         project, target = job["payload"]["snapshot"], job["payload"]["target"]
         kind = job["kind"]
         if kind == "direct":
-            return director.run(self, job)
+            try:
+                result = director.run(self, job)
+            except Pending:
+                # Keep the shared weights through checkpoint and scheduler
+                # waits. A deliberate project pause returns the GPU.
+                if getattr(self.engine,"session",None) and self.store.get(job["project_id"])["paused"]:
+                    self.engine.session.release()
+                raise
+            except Exception:
+                if getattr(self.engine,"session",None):
+                    self.engine.session.release()
+                raise
+            if getattr(self.engine,"session",None):
+                self.engine.session.release()
+            return result
+        if getattr(self.engine,"session",None):
+            self.engine.session.release()
         if kind=='train_lora':
             return lora_training.train(self.engine,job,project['assets'][target])
         if kind=='evaluate_lora':
@@ -1005,6 +1021,10 @@ class Studio:
         if kind == "shot_video":
             previous = media.verify(previous_take or project["shots"][index-1]["accepted"]) if index and shot["relation"] == "continue" else ""
             request = copy.deepcopy(shot)
+            if previous and job.get("director"):
+                request["previous_clip"] = previous_take or project["shots"][index-1]["accepted"]
+            if job.get("director") and index+1<len(project["shots"]):
+                request["extend_motion"] = project["shots"][index+1]["relation"]=="continue"
             if job.get("director"):
                 request["seed"] = job["payload"]["options"]["seed"]
             request["motion_prompt"] = shot_conditioning.video_prompt(shot, approved)

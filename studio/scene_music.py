@@ -6,7 +6,7 @@ import unicodedata
 from bisect import bisect_left
 from collections import defaultdict
 
-from . import contracts, music_map, physical_logic
+from . import contracts, music_map, physical_logic, take_flow
 
 FPS = contracts.CAPABILITIES["fps"]
 LIMIT = FPS * contracts.CAPABILITIES["max_duration"]
@@ -219,7 +219,7 @@ def movement(guide):
 def outline(slots):
     from . import scene_blueprint
     rows = []
-    for slot in slots:
+    for index,slot in enumerate(slots):
         guide = slot["scene_bible"]
         label = guide["name"]
         if guide["parts"]>1:
@@ -228,9 +228,10 @@ def outline(slots):
         plan = dict(guide.get("scene_plan") or scene_blueprint.from_bible_fields(guide["direction"]))
         if guide["parts"]>1:
             plan["story"] = action
+        carry = guide["part"]>1 or (index and take_flow.link(slots[index-1],slot))
         rows.append({"id":slot["id"],"summary":label+" · "+action,
                      "location_id":guide["location_id"],"cast":guide["cast"],
-                     "asset_ids":[],"relation":"continue" if guide["part"]>1 else "new_scene",
+                     "asset_ids":[],"relation":"continue" if carry else "new_scene",
                      "scene_plan":plan})
     return rows
 
@@ -245,8 +246,8 @@ def details(rows,assets):
         # Keep any subsequent story edit, without appending the whole scene again.
         if row["summary"]!=outline([row])[0]["summary"]:
             action = row["summary"]
-        if guide["part"]>1:
-            action = "Continue from the previous ending. Keep the current pose and expression until the next action. "+action
+        if row["relation"]=="continue":
+            action = take_flow.CARRY+" "+action
         plan = row.get("scene_plan") or guide.get("scene_plan") or scene_blueprint.from_bible_fields(guide["direction"])
         img_prompt = frame
         mot_prompt = frame+" "+action

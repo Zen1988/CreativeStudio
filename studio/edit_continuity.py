@@ -4,7 +4,7 @@ import json
 import re
 import statistics
 import subprocess
-from . import black_hold, contracts, media, physical_logic, shot_conditioning
+from . import black_hold, contracts, media, physical_logic, shot_conditioning, take_flow, overlap
 
 
 _CUT_TO = re.compile(r"(?:切到|切至)(?!\s*(?:全黑|黑场|黑屏|白光|白场))|(?<=[，。；,; ])切(?=[^，。；]{1,20}(?:横线|竖线|轮廓|形状))|\bcut to\b(?!\s+(?:black|white)\b)",re.I)
@@ -75,6 +75,9 @@ def plan_boundary(engine,job,left,right,observed=None):
         "props, hand sides, exact opening widths and screen direction. Continuations carry velocity without replay. "
         "Respect intentional changes of place/time, match on a visible beat rather than inventing travel. "
         "Never invent a zoom, dissolve or an extra shot. Keep each field below 25 words.\n"
+        "For adjacent angles within a scene, choose a motivated cut on motion, eyeline or an object crossing. "
+        "Carry an ongoing gesture into B in its next phase. Avoid a full stop and a new establishing pose unless scripted. "
+        "A continuation is one take. Preserve lens, height, axis and speed across the render boundary. "
         "If a neighboring take is already approved, match its actual boundary while keeping this side's own subjects. "
         "For a graphic match, align the shape, angle and screen position across the cut, never overlay the two images.\n"
         +json.dumps({"cut":cut,"A":describe(left),"B":describe(right),"filmed":observed or {}},ensure_ascii=False))
@@ -196,13 +199,14 @@ def boundary_cues(state,index):
     after = protect_endpoint(shots[index],plans.get(shots[index]["id"],{}))
     if before.get("kind")=="arrival":
         before = arrival(shots[index-1],shots[index]) or before
-    return layout_cue(shots[index],before.get("entry","")),after.get("lead",""),after.get("exit","")
+    return take_flow.boundary(take_flow.direction(state,index),layout_cue(shots[index],before.get("entry","")),
+                              after.get("lead",""),after.get("exit",""))
 
 
 def local_instruction(text):
     """Remove a destination from generated blocking or a model's suggested correction."""
     text = re.split(r"(?:before|after|through|into|until|for|perform|then|and)\s+(?:(?:the|a)\s+)?(?:hard )?cut to\b",text,maxsplit=1,flags=re.I)[0]
-    return _CUT_TO.split(text,maxsplit=1)[0].rstrip(" ,，。.")
+    return _CUT_TO.split(re.split(r"切进|切入",text,maxsplit=1)[0],maxsplit=1)[0].rstrip(" ,，。.")
 
 
 def stage_exit(shot,outgoing,render=True):
@@ -253,7 +257,8 @@ def check_edges(engine,video,shots,index):
     incoming,outgoing = arrival_cues(shots,index)
     script = shots[index]["motion_prompt"]
     locked = re.search(r"锁机|鎖機|定机|定機|镜头不动|鏡頭不動|locked[- ]off|static camera|fixed camera",script,re.I)
-    if not (incoming or outgoing or locked or shot_conditioning.camera_approach(script)) or not isinstance(getattr(engine,"ffmpeg",None),(str,bytes)):
+    continuous = shots[index].get("relation")=="continue"
+    if not (incoming or outgoing or continuous or locked or shot_conditioning.camera_approach(script)) or not isinstance(getattr(engine,"ffmpeg",None),(str,bytes)):
         return None
     result = subprocess.run([engine.ffmpeg,"-v","error","-i",media.verify(video),"-an","-vf","scale=96:54:flags=area",
                              "-pix_fmt","rgb24","-vsync","0","-f","rawvideo","-"],capture_output=True,timeout=90)
@@ -264,7 +269,8 @@ def check_edges(engine,video,shots,index):
     fault = edge_fault(frames,float(video["duration"]),script,incoming,outgoing)
     if fault:
         side,reason = fault
-        fix = (incoming if side=="entry" else outgoing).get(side,"Keep the camera fixed and the composition continuous through the entire take.")
+        fallback = take_flow.CARRY if continuous else "Keep the camera fixed and the composition continuous through the entire take."
+        fix = (incoming if side=="entry" else outgoing).get(side,fallback)
         return {"decision":"repair","checks":{"edit_"+side:"fail","stability":"fail"},"evidence":reason,"correction":fix}
 
 
@@ -384,17 +390,25 @@ def review(engine,job,state,i):
                         correction="")
     images = []
     directory = engine.directory(job)
+    flow = take_flow.direction(state,i+1) if cut=="continuation" else {}
     for side,video in zip(("A","B"),clips):
         duration = float(video["duration"])
-        times = [max(0,duration-.5),max(0,duration-.22),max(0,duration-.055)] if side=="A" else [0,.16,min(.45,duration/2)]
+        times = [max(0,duration-.5),None,None] if side=="A" else [None,None,min(.45,duration/2)]
+        edge = iter(overlap.pair(engine,video,directory,side=="A"))
+        if flow and side=="B":
+            times.extend([duration/2,duration-.08])
         source = media.verify(video)
         for n,t in enumerate(times):
+            if t is None:
+                images.append((f"{side} {n+1}",next(edge)))
+                continue
             path = directory/f"{side}_{n}.png"
             media.run([engine.ffmpeg,"-y","-v","error","-ss",str(t),"-i",source,
                        "-frames:v","1",str(path)])
             images.append((f"{side} {n+1}",{"path":str(path),"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}))
     prompt = (
         f"Screen a {cut} in order. A1-A3 are the actual outgoing half second, B1-B3 the incoming half second. "
+        "A2,A3 and B1,B2 are consecutive pairs at the join. Check their order and direction of travel. "
         "Describe what visibly connects these shots and cite a concrete detail on each side. Check unfinished action, "
         "unmotivated resets, eyelines, screen direction, repeated action, changes in contact, wardrobe and physical state. "
         "A continuation must preserve pose and momentum. A new angle can change scale. A match cut must show the "
@@ -404,6 +418,14 @@ def review(engine,job,state,i):
         "or uncertain. For a repair give a single positive staging instruction for the affected side only. "
         f"Outgoing direction: {left['motion_prompt'][:650]}\nIncoming framing: {right['image_prompt'][:450]}")
     plan = state.get("edit_plans",{}).get(left["id"])
+    if flow:
+        prompt += ("\nB4 and B5 show the middle and end of the same uninterrupted take. Compare motion across all "
+                   "five B samples. A shared object or a matching first frame cannot justify stopping or reversing. "
+                   "Reject a replay or reversal in B as missing_entry. Follow this camera path: "+flow["cue"]+
+                   " B action: "+flow["action"][:400])
+    elif cut in ("same space","match cut"):
+        prompt += ("\nIdentify the exact phase of the gesture, direction of gaze, moving edge or light that motivates "
+                   "this angle change. Fail unrelated stops and starts. A shared setting alone is insufficient.")
     if clips[0].get("black_hold") or clips[1].get("black_hold"):
         prompt += (" This is an intentional black background for later credit compositing. "
                    "An abrupt cut from a black hold to the next scene on the beat is expected. "
@@ -413,7 +435,7 @@ def review(engine,job,state,i):
                    "Identify actual screen positions, scale, direction of movement or a shared landmark on both sides. "
                    "Shared mood or color grading alone cannot connect an approach. If a causal step is missing, repair "
                    "the side where it must happen. Explicit script overrides inferred staging. "
-                   "A must finish: "+protect_endpoint(left,plan)["exit"]+"\nB must begin: "+layout_cue(right,plan["entry"]))
+                   "A must finish: "+boundary_cues(state,i)[2]+"\nB must begin: "+boundary_cues(state,i+1)[0])
     prompt += ("\nReport handoff as visible, missing_exit, missing_entry or unclear. For a deliberate hard cut "
                "visible means the intended contrast is present. Use missing_exit for an unfinished action.")
     result = engine.review_cut(job,prompt,images)
@@ -425,6 +447,9 @@ def review(engine,job,state,i):
         result["decision"] = "uncertain"
     if result["decision"]=="pass" and result.get("handoff")!="visible":
         result["decision"] = {"missing_exit":"repair_exit","missing_entry":"repair_entry"}.get(result.get("handoff"),"uncertain")
+    if flow and result["decision"]=="repair_entry":
+        result["motion_reset"] = True
+        result["correction"] = flow["cue"]+" "+flow["action"]
     if plan and result["decision"] in ("repair_exit","repair_entry") and not str(result.get("correction") or "").strip():
         result["correction"] = plan["exit"] if result["decision"]=="repair_exit" else layout_cue(right,plan["entry"])
     return result

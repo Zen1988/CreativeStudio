@@ -31,11 +31,14 @@ p.screening.plans={shot_001:{story:'Reach for door',duration:4,beat:'Resolve',ca
 p.screening.clips[1].blocking={framing:'Eye level',camera_move:'Push slowly',movement:'Turn the handle',exit:'Open door'};
 p.screening.clips[1].caption='Exact <script> prompt';
 p.screening.clips[1].preserved=['framing','light','air'];
+p.screening.production_bible={sets:{hall:{name:'Hall',layout:'North window'}},routes:{shot_001:{location:'hall',origin:'Door',path:'Two steps',destination:'Window'}},discoveries:{a:{name:'<Window>',kind:'landmark',source:'shot_001',location:'hall',detail:'Wood'}}};
 vm.runInContext('draw(projectFixture)',context);
 assert.match(get('#screeningStatus').innerHTML,/Resume saved take/);
 assert.match(get('#screeningStatus').innerHTML,/video take 3 of 3/);
 assert.match(get('#screeningTitle').textContent,/Take 2 · Needs repair/);
 assert.match(get('#takePlanTitle').textContent,/Shot 1 · 4s/);
+assert.match(get('#bibleNotes').innerHTML,/North window.*&lt;Window&gt;.*Door.*Two steps.*Window/);
+assert.match(get('#takePlanBody').innerHTML,/Starting mark.*Door.*Two steps.*Window/);
 assert.match(get('#takePlanBody').innerHTML,/Keep for retake.*framing, lighting, atmosphere/);
 assert.match(get('#takePlanBody').innerHTML,/Reach for door.*Resolve.*Eye level.*Push slowly.*Warm sidelight.*Rain.*Open door.*Exact &lt;script&gt; prompt/s);
 assert.match(get('#production').innerHTML,/<details id="library" *>/);

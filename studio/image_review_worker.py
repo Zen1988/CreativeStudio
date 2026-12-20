@@ -59,6 +59,13 @@ def main():
     print("Vision GPU layers:", layers,flush=True)
     handler=Gemma4ChatHandler(clip_model_path=request['mmproj'],verbose=False,use_gpu=layers!=0)
     model=Llama(model_path=request['model'],chat_handler=handler,n_ctx=16384,n_gpu_layers=layers,flash_attn=True,verbose=False)
+    try:
+        review(model,request,sys.argv[2])
+    finally:
+        model.close()
+
+
+def review(model,request,destination):
     content=[{'type':'text','text':request['prompt']}]
     for label,path in request['images']:
         content.append({'type':'text','text':label})
@@ -79,8 +86,8 @@ def main():
                 stage = f"{scan['spec']['id']} · reviewing frames {done}/{scan['count']}"
                 atomic_write_json(path,{**current,"stage":stage})
                 print(stage,flush=True)
-            report = frame_review.run(scan,request["ffmpeg"],Path(sys.argv[2]).parent,request["prompt"],ask,notify,pose)
-            atomic_write_json(sys.argv[2],report)
+            report = frame_review.run(scan,request["ffmpeg"],Path(destination).parent,request["prompt"],ask,notify,pose)
+            atomic_write_json(destination,report)
             return
         print('Inspecting reference images and candidate',flush=True)
         output = {'type':'json_object'}
@@ -170,9 +177,7 @@ def main():
         if not request.get("director"):
             raise
         result = {"review_declined":True}
-    finally:
-        model.close()
-    atomic_write_json(sys.argv[2],result)
+    atomic_write_json(destination,result)
 
 
 if __name__=='__main__':main()

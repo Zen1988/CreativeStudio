@@ -14,12 +14,13 @@ from typing import Any
 
 from studio.atomic_write import atomic_write_json, atomic_write_text
 
-from . import media
+from . import media, overlap as motion_overlap
 from . import contracts
 from . import image_quality, frame_review
 from .planning_context import read_reply
 from . import lora_binding, workflows
 from .comfy import Client, Pending, Uncertain, outputs_of
+from .shared_gemma import Session
 
 
 def omit_unused_cleanup(graph: dict, available: dict) -> tuple:
@@ -53,6 +54,7 @@ class LiveEngine:
     plans_edits = True
     expands_scene_plans = True
     plans_blocking = True
+    maps_production = True
     supports_storyline = True
     auto_recovery = True
     requires_single_view_references = True
@@ -62,6 +64,11 @@ class LiveEngine:
         self.ffmpeg = config.get("ffmpeg", "ffmpeg")
         self.ffprobe = config.get("ffprobe", "ffprobe")
         self._voice_model_cache = None
+        self.session = Session()
+
+    def shared_model(self,job,config):
+        return (job.get("director") and self.config.get("share_director_model",False)
+                and config.get("model")==self.config.get("llm_model") and bool(config.get("mmproj")))
 
     def directory(self, job: dict) -> Path:
         directory = self.root / "projects" / job["project_id"] / "jobs" / job["id"]
@@ -104,7 +111,9 @@ class LiveEngine:
             else:
                 workers = psutil.process_iter(["name"])
             for worker in workers:
-                if "python" in worker.name().lower() and str(result) in worker.cmdline():
+                command = worker.cmdline()
+                if "python" in worker.name().lower() and (str(result) in command or
+                        (saved.get("shared") and any(arg.endswith("shared_gemma.py") for arg in command))):
                     raise Pending("Waiting for the existing director worker.")
         except psutil.NoSuchProcess:
             if not saved.get("pid"):
@@ -140,9 +149,12 @@ class LiveEngine:
         self._recover_worker(marker, result)
         if marker.exists():
             raise Uncertain('Visual review was interrupted. Check image_review.log before retrying.')
-        self.client.request('/free', {'unload_models':True, 'free_memory':True})
         request=directory/'image_review.request.json'
         atomic_write_json(str(request),{**config,'director':director,'prompt':prompt,'images':[(label,media.verify(item)) for label,item in images]})
+        if director and self.shared_model(job,config):
+            return self.session.run(self,"review",request,result,marker,directory/"image_review.log",config)
+        self.session.release()
+        self.client.request('/free', {'unload_models':True, 'free_memory':True})
         atomic_write_json(str(marker),{'state':'starting'})
         with (directory/'image_review.log').open('wb') as log:
             process=subprocess.Popen([self.config['llm_python'],'-X','utf8','-B',str(Path(__file__).parent/'image_review_worker.py'),str(request),str(result)],stdout=log,stderr=log)
@@ -351,7 +363,6 @@ class LiveEngine:
         context = int(self.config.get("llm_context", 16384))
         max_tokens = int(job.get("llm_output", self.config.get("llm_output", 5000)))
         cap = int(self.config.get("llm_context_max", max(context, 32768)))
-        self.client.request("/free", {"unload_models": True, "free_memory": True})
         request = {"model": model, "prompt": instruction, "context": context,
                    "context_max": min(cap, job.get("context_limit", cap)),
                    "gpu_layers": self.config.get("llm_gpu_layers", -1), "max_tokens": max_tokens}
@@ -361,6 +372,11 @@ class LiveEngine:
         if job.get("json_schema"):
             request["json_schema"] = job["json_schema"]
         atomic_write_json(str(directory / "request.json"), request)
+        config = self.config.get("image_quality",{})
+        if self.shared_model(job,config):
+            return read_reply(self.session.run(self,"plan",directory/"request.json",result,started,directory/"llm.log",config))
+        self.session.release()
+        self.client.request("/free", {"unload_models": True, "free_memory": True})
         atomic_write_json(str(started), {"state": "launching"})
         with (directory / "llm.log").open("wb") as log:
             process = subprocess.Popen([python, "-B", str(Path(__file__).parent / "llm_worker.py"),
@@ -531,6 +547,7 @@ class LiveEngine:
         return json.loads(result.read_text(encoding="utf-8"))
 
     def image(self, job: dict, instruction: str, references: list, seed: int = 42) -> dict:
+        self.session.release()
         directory = self.directory(job)
         graph_path = directory / "graph.json"
         adapter_request={**self.config.get('image',{}),**job.get('image_overrides',{})}
@@ -577,16 +594,30 @@ class LiveEngine:
         return {"path": str(target), "source": "accepted_previous_clip", "context_frames": 9}
 
     def video(self, job: dict, shot: dict, keyframe: dict, audio: str, previous: str = "") -> dict:
+        self.session.release()
         directory = self.directory(job)
         graph_path = directory / "graph.json"
         fps, overlap = 24, 9 if shot["relation"] == "continue" else 0
+        manifest = directory/"motion_context.json"
+        context = None
+        if overlap and manifest.exists():
+            context = json.loads(manifest.read_text(encoding="utf-8"))
+            if context["parent"]!=(shot.get("previous_clip") or {}).get("sha256"):
+                raise ValueError("Continuation context belongs to another preceding take.")
+        elif overlap and not graph_path.exists() and shot.get("previous_clip"):
+            context = motion_overlap.prepare(self,shot["previous_clip"],directory)
+            if context:
+                atomic_write_json(manifest,context)
+        carried = context["frames"] if context else 0
+        if context:
+            previous = media.verify(context)
         if graph_path.exists():
             graph = json.loads(graph_path.read_text(encoding="utf-8"))
         else:
             media.verify(keyframe)
-            frames = math.ceil((shot["duration"] * fps + overlap - 1) / 8) * 8 + 1
+            frames = motion_overlap.length(shot["duration"],overlap,carried,shot.get("extend_motion"))
             duration = frames / fps
-            prefix = overlap / fps
+            prefix = (overlap-carried) / fps
             prepared_audio = directory / "prepared.wav"
             media.concatenate_audio([audio], str(prepared_audio), duration=duration-prefix, prefix=prefix)
             skip = 0
@@ -636,9 +667,13 @@ class LiveEngine:
             partial = directory / "clip.partial.mp4"
             # Use the reviewed/locked speech or source music as the final audio;
             # the video engine must not replace the character's canonical voice.
-            media.run([self.ffmpeg, "-y", "-v", "error", "-ss", str(overlap / fps), "-i", str(source),
-                "-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-t", str(shot["duration"]),
-                "-r", str(fps), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(partial)], timeout=300)
+            if context:
+                motion_overlap.finish(self.ffmpeg,source,audio,context,partial,shot["duration"])
+                motion_overlap.verify(self,context,partial,round(shot["duration"]*fps))
+            else:
+                media.run([self.ffmpeg, "-y", "-v", "error", "-ss", str(overlap / fps), "-i", str(source),
+                    "-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-t", str(shot["duration"]),
+                    "-r", str(fps), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(partial)], timeout=300)
             partial.replace(target)
         info = media.probe(str(target), self.ffprobe)
         duration = float(info["format"]["duration"])
@@ -661,6 +696,7 @@ class LiveEngine:
                 "render_prompt":graph.get("caption",{}).get("inputs",{}).get("text",""),
                 "checks": {"duration": "pass", "audio_stream": "pass", "identity": "human_review_required",
                            "boundary": "human_review_required"}, "context_frames": overlap, "graph_path": str(graph_path),
+                "carried_frames":carried,"motion_parent":context["parent"] if context else "",
                 "lip_sync": "not automatically verified"}
 
     def export(self, job: dict, clips: list, music: str = "") -> dict:

@@ -6,6 +6,8 @@
   "llm_context_max": 32768,
   "llm_output": 5000,
   "llm_gpu_layers": -1,
+  "share_director_model": false,
+  "director_batch": true,
   "voxcpm_python": "",
   "voxcpm_model": "",
   "ffmpeg": "ffmpeg",

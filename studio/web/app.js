@@ -83,10 +83,12 @@ const shotLabel=id=>String(id||'').replace(/^shot_0*(\d+)$/i,'Shot $1');
 const verdict=r=>({pass:'Passed',repair:'Needs repair',pending:'Awaiting review',uncertain:'Needs review'}[r.decision]||'Needs review');
 function takePlan(session,clip){
   const plan=session.plans?.[clip.id]||{}, b=clip.blocking||{};
+  const route=session.production_bible?.routes?.[clip.id];
   const rows=[['Story',plan.story||plan.summary],['Lyric cue',plan.lyrics],['Beat',plan.beat],['Mood on screen',b.mood],
     ['Camera & angle',b.framing||plan.camera],['Camera movement',b.camera_move],['Screen direction',b.axis],
     ['Look & lighting',b.light||plan.look],['Atmosphere',b.air||plan.atmosphere],
     ['Opening',b.opening||b.entry],['Performance',b.movement],['Exit',b.exit||plan.continuity]].filter(([,v])=>v);
+  if(route)rows.push(['Starting mark',route.origin],['Path',route.path],['End mark',route.destination]);
   if(clip.preserved?.length){
     const names={camera_move:'camera movement',air:'atmosphere',axis:'screen direction',light:'lighting',opening:'opening pose'};
     rows.unshift(['Keep for retake',clip.preserved.map(k=>names[k]||k).join(', ')]);
@@ -95,9 +97,28 @@ function takePlan(session,clip){
   return '<div class="scene-meta-tags">'+rows.map(([label,value])=>'<div><b>'+label+'</b>'+esc(value)+'</div>').join('')+'</div>'+
     (clip.caption?'<details><summary>Exact LTX prompt</summary><pre>'+esc(clip.caption)+'</pre></details>':'');
 }
+function showBibleAddendum(book){
+  const panel=$('#bibleAddendum');
+  if(!panel)return;
+  const routes=Object.entries(book?.routes||{}).sort(([a],[b])=>a.localeCompare(b));
+  panel.hidden=!routes.length;
+  if(!routes.length)return;
+  const version=JSON.stringify(book);
+  if(panel.lastVersion===version)return;
+  panel.lastVersion=version;
+  const cards=Object.entries(book.sets).map(([key,set])=>{
+    const entries=Object.values(book.discoveries||{}).filter(d=>d.location===key);
+    const extra=entries.map(d=>'<p><b>'+esc(d.name)+'</b> · '+esc(d.kind)+' · '+esc(shotLabel(d.source))+'<br>'+esc(d.detail)+'</p>').join('');
+    const marks=routes.filter(([,r])=>r.location===key).map(([id,r])=>
+      '<p><b>'+esc(shotLabel(id))+'</b><br>'+esc(r.origin)+' → '+esc(r.path)+' → '+esc(r.destination)+'</p>').join('');
+    return '<details><summary>'+esc(set.name)+'</summary><p>'+esc(set.layout)+'</p>'+extra+marks+'</details>';
+  });
+  $('#bibleNotes').innerHTML='<p class="muted">Director inferences for this cut only. Published Bible entries stay unchanged.</p>'+cards.join('');
+}
 function showScreening(p){
   const session=p.screening, panel=$('#screening');
   if(!session||!panel)return;
+  showBibleAddendum(session.production_bible);
   const interrupted=['failed','uncertain'].includes(session.status);
   const stage=session.status==='completed'?(p.director?.issue?.replacement?'Replacement ready for review':p.director?.issue?'Director needs your input':'Cut finished'):
     session.progress?.stage||'Preparing the cut';
@@ -107,13 +128,14 @@ function showScreening(p){
   const banner=`<div class="row"><strong>${status}</strong>
     <span>${esc(stage.replace(/shot_0*(\d+)/gi,'Shot $1').replace(/take (\d+)\/(\d+)/,'take $1 of $2'))}</span>
     <span class="pill">${count}</span>${session.saved?'<span class="muted">Checkpoint saved</span>':''}</div>
+    ${session.batch?.length?'<p class="muted">'+session.batch.map(t=>esc(shotLabel(t.id)+(t.repair?' repair':'')+' · '+t.phase)).join(' &nbsp; / &nbsp; ')+'</p>':''}
     ${session.deferred?.length?'<p>'+esc(session.deferred.map(shotLabel).join(', '))+' · '+(session.status==='running'?'Set aside for repair. Independent scenes can continue.':'Still needs repair.')+'</p>':''}
     ${!p.paused&&session.status==='running'&&['repair','uncertain'].includes(session.clips.at(-1)?.decision)?'<p>Director is handling the rejected take. No action needed.</p>':''}
     ${interrupted?`<p>${esc(session.error?.startsWith('Submission has no queue')?'ComfyUI lost this render. Studio will check for an existing result before retrying the same take.':session.error)}</p>
       ${button('resume_director','Resume saved take',session.id,'class="primary"')}` : ''}`;
   if(panel.lastBanner!==banner){$('#screeningStatus').innerHTML=banner;panel.lastBanner=banner;}
   const clips=session.clips.slice().reverse();
-  const key=JSON.stringify([clips,session.still,session.target,session.references,session.status,session.plans,session.blocking]);
+  const key=JSON.stringify([clips,session.still,session.target,session.references,session.status,session.plans,session.blocking,session.production_bible]);
   if(panel.clipKey===key)return;
   panel.clipKey=key;
   const player=$('#screeningPlayer'), select=$('#screeningSelect');
@@ -219,6 +241,7 @@ function directorPanel(p){
   if(session&&!cut?.film){
     html=`<section class="director"><div class="row"><h2>Film director</h2></div>
       <div id="screening"><div id="screeningStatus" role="status"></div>
+      <details id="bibleAddendum" hidden><summary>Production Bible addendum · locations, characters and routes</summary><div id="bibleNotes"></div></details>
       <div class="screeningGrid"><div id="screeningPlayer"></div>
       <div id="screeningTools" hidden><small>NOW VIEWING</small><h3 id="screeningTitle"></h3>
       <label>Watch a take<select id="screeningSelect"></select></label>

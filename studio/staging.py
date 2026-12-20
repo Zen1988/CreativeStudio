@@ -1,7 +1,7 @@
 """Plan missing blocking in a three-shot window. Never edit the authored shot."""
 import json
 import re
-from . import contracts, edit_continuity, physical_logic, face_visibility, scene_blueprint
+from . import contracts, edit_continuity, physical_logic, face_visibility, scene_blueprint, take_flow, production_bible
 
 
 FIELDS = ("framing", "camera_move", "axis", "mood", "light", "air", "opening", "movement", "exit")
@@ -59,7 +59,7 @@ def preserve(take, outcome):
         change.update(("light","air","opening"))
     if bad & {"blocking","edit_entry","edit_exit","continuity","wrong_grip","hand_continuity","physical_logic","physical_contact"}:
         change.add("axis")
-    if bad & {"stability","unexpected_cut","freeze","edit_exit","camera_motion"}:
+    if bad & {"stability","unexpected_cut","freeze","edit_exit","camera_motion","momentum"}:
         change.add("camera_move")
     if bad & {"expression","acting","facial_naturalness","face_visibility"}:
         change.add("mood")
@@ -113,6 +113,12 @@ def context(state, index, directed, assets, take):
         timing={"part":guide.get("part"),"parts":guide.get("parts"),"lyrics":row.get("lyric_text","")[:240],
                 "sections":row.get("song_sections",[]),"vocals":row.get("vocal_state","")},
         landing=edit_continuity.boundary_cues(state,index)[2])
+    flow = take_flow.direction(state,index)
+    data["production_bible"] = production_bible.context(state,index)
+    if flow:
+        data["single_take"] = flow
+        data["preserve"] = take_flow.enforce(flow,data["preserve"])
+        data["previous_staging"] = take_flow.enforce(flow,data["previous_staging"])
     return data
 
 
@@ -144,6 +150,11 @@ def plan(engine,job,data):
         "without settling, replaying an earlier gesture or starting the following action. Respect an approved opening. "
         "For a new angle or beat, only current shot data defines visible props, camera scale and action. "
         "Never replay an object movement or close-up from a neighboring insert. Respect normal seated scale and reach. "
+        "single_take means the renderer split one take for length. Continue from setup.exit at the same speed, "
+        "lens, camera height and angle. The camera cue outranks inferred staging. Only an authored change may reverse it. "
+        "No new establishing pose or pause at a render boundary. "
+        "The production_bible supplies consistent set geography, landmarks and character details. Use only elements "
+        "in the current shot. Anchor the opening, path and end relative to those marks. The script takes precedence. "
         "On a retake the preserve fields are fixed. Return only requested fields. Fix the specific failure while matching "
         "the approved opening and preserved choices. Maintain anatomical hand use independently for each actor. "
         "Do not repeat directions between fields. Do not quote criticism. Keep each field under 18 words.\n"
