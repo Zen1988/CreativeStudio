@@ -84,6 +84,15 @@ def hidden_face(shot):
 
 def instructions(spec, temporal):
     rules = {}
+    if temporal and spec.get("camera_approach"):
+        rules["camera_progress"] = "Track a landmark across early, middle and late samples. Require gradual enlargement before the cut."
+    if spec.get("edit_entry"):
+        rules["edit_entry"] = ("Judge the first candidate only. Identify foreground and background evidence of the "
+                               "intended starting position or inherited action. Reject skipped approach or reset. "+spec["edit_entry"])
+    if temporal and spec.get("edit_exit"):
+        rules["edit_exit"] = ("Compare early, middle and last candidate. Cite visible progress and the completed result "
+                              "needed for the next shot. A push without an opening, a static view instead of a scripted "
+                              "approach, or a sudden final jump fails. Script takes precedence. "+spec["edit_exit"])
     angle = str(spec.get("special_angle") or "").strip()
     if spec.get("scale_cue"):
         rules["set_scale"] = (spec["scale_cue"]+" Compare the shoulder, elbow and tabletop against the visible seat, "
@@ -188,12 +197,14 @@ def ground_cues(text):
     return bool(gaze), bool(focus)
 
 
-def observation_schema(facial=False):
+def observation_schema(facial=False, camera=False):
     fields = {
                 "events":{"type":"string","minLength":1,"maxLength":500},
                 "last_gaze":{"type":"string","enum":["down","toward_camera","up","elsewhere","hidden","unclear"]},
                 "last_focus":{"type":"string","enum":["ground","person","object","other","unclear"]},
                 "end_detail":{"type":"string","minLength":1,"maxLength":180}}
+    if camera:
+        fields["approach"] = {"type":"string","enum":["progressive","static","late_jump","other","unclear"]}
     if facial:
         fields.update(face_evidence={"type":"string","minLength":1,"maxLength":200},
                       face_motion={"type":"string","enum":["natural","distorted","not_visible","unclear"]})
@@ -264,6 +275,10 @@ def verify_ending(spec, observed):
     """A headline pass cannot reverse a contradictory independent observation."""
     if not isinstance(observed,dict) or not str(observed.get("events") or "").strip():
         return "uncertain", "Missing independent account of the action."
+    if spec.get("camera_approach") and observed.get("approach")!="progressive":
+        classification = observed.get("approach")
+        return ("fail" if classification in ("static","late_jump","other") else "uncertain",
+                "The camera must approach progressively before the cut. Observed "+str(classification)+".")
     gaze, focus = ground_cues(spec.get("motion_prompt",""))
     errors = []
     uncertain = False

@@ -19,6 +19,13 @@ def forward_move(text):
     return bool(re.search(r"向[内內前]走|走[进進入]|往[里裡前]走|前[进進推]|推[进進]|(?:walk|move|dolly|push)\w* (?:forward|in|into)|steps? forward",text,re.I))
 
 
+def camera_approach(text):
+    return bool(re.search(r"镜头.{0,6}(?:推近|推入|推进|拉近|俯冲|降入)|攝影機.{0,6}(?:推近|推進)|"
+                          r"变焦拉近|緩慢推近|缓慢推近|慢慢推近|\bzoom(?:s|ing)? (?:in|into)\b|"
+                          r"\b(?:dolly|dollies|dollying) (?:in|forward)\b|\bcamera (?:slowly )?(?:pushes in|descends)\b",text,re.I)
+                and not re.search(r"no zoom|do not zoom|without zoom|禁止变焦|不要推近",text,re.I))
+
+
 def empty_motion(shot):
     """Describe optical motion positively. LTX can animate subjects in a negated caption."""
     text = shot["motion_prompt"]

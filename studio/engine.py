@@ -49,6 +49,7 @@ def bind(value: Any, context: dict) -> Any:
 
 
 class LiveEngine:
+    plans_edits = True
     expands_scene_plans = True
     plans_blocking = True
     supports_storyline = True
@@ -190,6 +191,7 @@ class LiveEngine:
         if not config.get("enabled"):
             raise ValueError("Enable the local vision model for cut review.")
         fields = {k:{"type":"string","maxLength":260} for k in ("exit","entry","connection","correction")}
+        fields["handoff"] = {"type":"string","enum":["visible","missing_exit","missing_entry","unclear"]}
         fields["decision"] = {"type":"string","enum":["pass","repair_exit","repair_entry","uncertain"]}
         schema = {"type":"object","additionalProperties":False,"required":list(fields),"properties":fields}
         return self._vision(job,{**config,"cut_review":schema},prompt,images,director=True)

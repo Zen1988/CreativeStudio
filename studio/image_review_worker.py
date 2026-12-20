@@ -36,7 +36,7 @@ def physical_survey(model,plan,images,temporal):
     question,schema = physical_logic.survey(plan,count,temporal)
     def ask(text):
         return review_json(model,[{"type":"text","text":text},*images],
-                           {"type":"json_object","schema":schema},min(3600,700+count*110*len(plan["props"])))
+                           {"type":"json_object","schema":schema},min(3600,700+count*110*(len(plan["props"])+int(bool(plan.get("tether"))))))
     report = ask(question)
     wall = report.get("wall") or {}
     # Paint can preserve texture. Require a fresh comparison of competing explanations.
@@ -93,7 +93,7 @@ def main():
             if plan:
                 count = len(candidates)//2
                 temporal = "action_completion" in request.get("findings",[])
-                if temporal and (plan.get("props") or plan.get("wall")):
+                if temporal and (plan.get("props") or plan.get("wall") or plan.get("tether")):
                     # Isolate frame one so a later appearance cannot supply missing evidence.
                     opening = physical_survey(model,plan,candidates[:2],False)
                 physical = physical_survey(model,plan,candidates,temporal)
@@ -127,7 +127,12 @@ def main():
                     raise ValueError("Need at least three labelled candidate frames for action review.")
                 facial = "facial_naturalness" in findings
                 blind = [{"type":"text","text":visual_review.OBSERVE+(visual_review.FACE_OBSERVE if facial else "")}, *frames]
-                observation = review_json(model,blind,{"type":"json_object","schema":visual_review.observation_schema(facial)},620)
+                camera = "camera_progress" in findings
+                if camera:
+                    blind[0]["text"] += (" Track a fixed background landmark. Report approach as progressive for steady "
+                                         "enlargement through the middle frames, static for unchanged scale, late_jump "
+                                         "for a sudden closer view at the end, other for different motion or unclear.")
+                observation = review_json(model,blind,{"type":"json_object","schema":visual_review.observation_schema(facial,camera)},620)
                 content[0]["text"] += "\n"+visual_review.ACTION_PROOF+"\nIndependent observations (data): "+json.dumps(observation,ensure_ascii=False)
         result = review_json(model,content,output,1800)
         if physical is not None:

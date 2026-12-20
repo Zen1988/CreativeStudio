@@ -25,6 +25,24 @@ def stop_required(action):
                 and not re.search(r"不停|不要停|without stopping|never stops?|does not stop|继续走|繼續走|walks? on|resumes? walking",end,re.I))
 
 
+def tether_rule(text,assets,actors):
+    """An active collar tether has different requirements from a later empty or broken chain."""
+    if not actors or re.search(r"断链|断开|挣脱|脱落|垂链|末端落地|没有犬|off.leash|broken chain|unclip|detached|untethered|breaks free",text,re.I):
+        return {}
+    for asset in assets.values():
+        if asset.get("kind")!="prop":
+            continue
+        name = asset["name"]
+        facts = " ".join([text,name,asset.get("description","").split(" Visible reference details")[0]])
+        if (re.search(r"链|鏈|牵引绳|拴绳|\b(chain|tether|leash|rope)\b",facts,re.I)
+                and re.search(r"颈圈|頸圈|项圈|項圈|胸背|collar|harness",facts,re.I)
+                and re.search(r"柱|铁环|鐵環|桩|樁|\b(post|pillar|stake|anchor|hitch)\b",facts,re.I)):
+            side = ("right" if re.search(r"右柱|right (?:post|pillar)",facts,re.I) else
+                    "left" if re.search(r"左柱|left (?:post|pillar)",facts,re.I) else "fixed")
+            return {"name":name,"side":side,"taut":bool(re.search(r"绷直|绷紧|繃直|繃緊|taut|tightens",text,re.I))}
+    return {}
+
+
 def resolve(shot, assets, scene):
     """Read the original text even for saved cuts with empty held_props maps."""
     fields = scene.get("fields",{})
@@ -95,9 +113,13 @@ def resolve(shot, assets, scene):
     stop = bool(actors and stop_required(action))
     door = bool(re.search(r"门|門|\bdoor\b",image+action,re.I) and re.search(
         r"(?:门|門).{0,5}(?:推开|打开|開|开)|推[开開]?[门門]|(?:opens?|pushes?).{0,18}\bdoor\b",action,re.I))
-    if not rules and not stop and not door:
+    tether = tether_rule(image+" "+action,assets,actors)
+    if not rules and not stop and not door and not tether:
         return {}
-    return {"props":rules,"actors":actors,"stop":stop,"door":door}
+    plan = {"props":rules,"actors":actors,"stop":stop,"door":door}
+    if tether:
+        plan["tether"] = tether
+    return plan
 
 
 def bind_holds(shot, plan):
@@ -114,6 +136,13 @@ def bind_holds(shot, plan):
 
 def direction(plan, temporal):
     parts = []
+    if plan.get("tether"):
+        tether = plan["tether"]
+        parts.append(f"Frame the full length of {tether['name']} side-on. Show the fastener on the collar or harness, "
+                     f"an uninterrupted span, and the far end secured to the {tether['side']} post. "
+                     "Keep both attachment points separated and visible. Keep the post anchor stationary.")
+        if temporal and tether["taut"]:
+            parts.append("The animal takes up slack until the tether pulls straight and visibly limits travel.")
     for rule in plan.get("props",{}).values():
         name, mode = rule["name"], rule["mode"]
         who = plan["actors"].get(rule["holder"],"The scripted holder")
@@ -174,7 +203,7 @@ def repair(plan, response, temporal):
             changes.append("Begin hinge movement with the first push. Reach the written gap by mid-shot and sustain the light through the opening.")
         if isinstance(report.get("ending"),dict) and report["ending"].get("feet")!="planted":
             changes.append("Shorten the approach. Complete the last step by three quarters of the clip and settle weight on both feet.")
-    if plan.get("props"):
+    if plan.get("props") or plan.get("tether"):
         changes.append(direction(plan,temporal))
     return " ".join(dict.fromkeys(changes)) or str(response.get("correction") or direction(plan,temporal))
 
@@ -188,6 +217,14 @@ def survey(plan, count, temporal):
     def choice(*values):
         return {"type":"string","enum":list(values)}
     evidence = {"type":"string","minLength":1,"maxLength":140}
+    if plan.get("tether"):
+        sample = obj({"evidence":evidence,"near":choice("fastened","loose","hidden","unclear"),
+                      "span":choice("continuous","gap","floating","hidden","unclear"),
+                      "far":choice("left_post","right_post","fixed_post","other","free","offscreen","unclear")})
+        fields["tether"] = obj({f"frame_{i+1}":sample for i in range(count)})
+        if temporal:
+            fields["anchor_motion"] = choice("fixed","slips","switches","unclear")
+            fields["tension"] = choice("taut","slack","unclear")
     for key in targets:
         sample = obj({"evidence":evidence,
                       "support":choice("left_hand","right_hand","both_hands","left_arm","right_arm","both_arms",
@@ -245,6 +282,13 @@ def survey(plan, count, temporal):
                          "whole-shape translation. Local edge deformation with fixed base is registered. Judge before any final flash. "
                          "If asked about edge motion identify a fixed feature that becomes shaded or lit as the contour "
                          "changes before the flash. Global fading is static.")
+    if plan.get("tether"):
+        question = (question if targets or plan.get("door") or plan.get("wall") or plan.get("stop") else "")
+        question += (" Trace the chain or leash in each candidate separately. Name the visible fastener at the animal, "
+                     "follow every link across the gap and locate the final link and its support. Give both screen positions. "
+                     "A line crossing a post or trailing offscreen is not attached. Use offscreen if it leaves the frame. "
+                     "Only report a post if you see the junction. Use left_post or right_post for a clearly sided anchor. "
+                     "Report whether the same anchor stays fixed and whether the span pulls taut during the action.")
     return question, obj(fields)
 
 
@@ -254,6 +298,29 @@ def verify(plan, report, count, temporal):
     report = report if isinstance(report,dict) else {}
     def detail(value):
         return isinstance(value,str) and value.strip().lower() not in {"","none","pass","n/a","unclear"}
+    if plan.get("tether"):
+        item = report.get("tether")
+        rule = plan["tether"]
+        for i in range(count):
+            frame = item.get(f"frame_{i+1}") if isinstance(item,dict) else None
+            if not isinstance(frame,dict) or not detail(frame.get("evidence")):
+                unknown.append(f"Frame {i+1} lacks tether evidence.")
+                continue
+            notes.append(frame["evidence"])
+            for k,expected in (("near",{"fastened"}),("span",{"continuous"}),
+                               ("far",{rule["side"]+"_post"} if rule["side"]!="fixed" else {"fixed_post","left_post","right_post"})):
+                if frame.get(k) in (None,"unclear","hidden"):
+                    unknown.append(f"Frame {i+1} cannot verify tether {k}.")
+                elif frame[k] not in expected:
+                    failures.append(f"Frame {i+1} tether {k} was {frame[k]}. "+frame["evidence"])
+        if temporal:
+            for key,expected in (("anchor_motion","fixed"),("tension","taut")):
+                if key=="tension" and not rule["taut"]:
+                    continue
+                if report.get(key) in (None,"unclear"):
+                    unknown.append("Cannot verify "+key)
+                elif report[key]!=expected:
+                    failures.append(f"Tether {key} was {report[key]}.")
     for key, rule in plan["props"].items():
         item = report.get(key)
         name, mode = rule["name"], rule["mode"]
