@@ -12,7 +12,7 @@ from . import contracts, media, music_map, storyline, shot_conditioning, bible, 
 from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
-from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold
+from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review
 
 
 def basis(project):
@@ -498,6 +498,55 @@ def record_edit(state, index, pair, result):
     record["repairs"] = attempts+1
 
 
+def scan_take(engine,job,project,index,take):
+    """Review the actual final render, including any optical transition, before a pass."""
+    shot = project["shots"][index]
+    video = take["video"]
+    if frame_review.passed(video):
+        return video["frame_review"]
+    assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
+    scene = bible.scene_for(project,index)
+    people = shot_conditioning.required_people(shot,assets)
+    policy = face_visibility.resolve(shot,assets,people,scene,project,index)
+    physical = edit_continuity.physical_plan(project,index,assets,scene)
+    spec = {"id":shot["id"],"opening":shot["image_prompt"][:600],
+            "movement":edit_continuity.local_instruction(shot["motion_prompt"])[:900],
+            "cast":[assets[k]["name"] for k in dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])],
+            "visibility":face_visibility.direction(policy,True),"physical":physical}
+    result = engine.review_all_frames(child(job,"frame-review-"+shot["id"]),video,spec)
+    video["frame_review"] = result
+    if not result.get("flagged") and not frame_review.passed(video):
+        raise ValueError("Incomplete frame review. Approval blocked.")
+    return result
+
+
+def withdraw_frame_failure(state,index,report):
+    """Preserve the old review and audio. Rebuild the affected take and its linked dependents."""
+    for n in range(index,len(state["shots"])):
+        shot = state["shots"][n]
+        if n>index and shot["relation"]=="new_scene":
+            break
+        key = shot["id"]
+        old = state["takes"].get(key,{})
+        if not old.get("video_pass"):
+            break
+        reviews = [r for r in state["reviews"] if r["id"]==key and r["stage"]=="video"]
+        for row in reversed(reviews):
+            if row["sha256"]==old["video"]["sha256"] and not row.get("withdrawn"):
+                row["withdrawn"] = report["evidence"] if n==index else "Upstream frame review requires a new linked take."
+                if n==index:
+                    row["frame_review"] = report
+                break
+        new = {k:old[k] for k in ("audio","notes","body_restage","composition_reference") if k in old}
+        new.update(fresh=True,source_revision="-"+str(uuid.uuid4()),
+                   take_offset=max((r["attempt"] for r in reviews),default=0))
+        if n==index:
+            new.update(repair=report["correction"],motion_fix=report["correction"])
+            if 1 not in report["flagged"] and old.get("image_pass"):
+                new.update(image=old["image"],image_pass=True,references=old.get("references",[]))
+        state["takes"][key] = new
+
+
 def work_order(state):
     """A deferred scene blocks its own continuations and cuts, never a new scene."""
     blocked = False
@@ -856,7 +905,15 @@ def run(studio, job):
             if exit_cue:
                 review_shot["scene_plan"] = copy.deepcopy(shot.get("scene_plan") or {})
                 edit_continuity.stage_exit(review_shot,edit_continuity.arrival_cues(state["shots"],index)[1],render=False)
-            outcome = check_take(engine, review_job, review_shot, project, take, family, previous)
+            scan = None
+            if family=="video" and getattr(engine,"scans_every_frame",False) is True:
+                scan = scan_take(engine,job,project,index,take)
+            if scan and scan["flagged"]:
+                outcome = frame_review.failure(scan)
+            else:
+                outcome = check_take(engine, review_job, review_shot, project, take, family, previous)
+                if scan:
+                    outcome["frame_review"] = scan
             state["reviews"].append({"id":target,"stage":family,"attempt":number+take.get("take_offset",0),
                                      "blocking":take.get("blocking"),
                                      "references":take.get("references",[]),
@@ -919,6 +976,27 @@ def run(studio, job):
             if attempt+1 >= limit:
                 exhausted(target,family,outcome["evidence"]+" Next step: "+state["reviews"][-1]["applied_correction"])
             advance()
+        # Existing checkpoints may contain approvals based on sparse samples. Audit them
+        # after in-flight and first-pass work, before repairs and final assembly.
+        if getattr(engine,"scans_every_frame",False) is True:
+            for index,shot in enumerate(state["shots"]):
+                target = shot["id"]
+                item = state["takes"].get(target,{})
+                if not item.get("video_pass") or frame_review.passed(item["video"]):
+                    continue
+                if item["video"].get("black_hold") and black_hold.requested(state,index):
+                    continue  # Full-frame pixel verification runs again before titles.
+                family = "video"
+                progress(target+" · auditing previously approved video")
+                scan = scan_take(engine,job,project,index,item)
+                if scan["flagged"]:
+                    withdraw_frame_failure(state,index,scan)
+                else:
+                    for row in reversed(state["reviews"]):
+                        if row["id"]==target and row["sha256"]==item["video"]["sha256"]:
+                            row["frame_review"] = scan
+                            break
+                advance()
         if hasattr(engine,"review_cut"):
             for index,pair in edit_continuity.pending(state):
                 screen_cut(index,pair)
@@ -1072,6 +1150,8 @@ def rebuild_guide(take, shot, outcome):
 
 
 def repair_direction(shot, outcome):
+    if outcome.get("checks",{}).get("frame_continuity")=="fail":
+        return outcome["correction"]
     if any(outcome.get("checks",{}).get(k) in ("fail","uncertain") for k in ("edit_entry","edit_exit")) and outcome.get("correction"):
         return outcome["correction"]
     if outcome.get("checks",{}).get("set_scale") in ("fail","uncertain"):

@@ -8,7 +8,7 @@ def grip(text):
         if side[1]:
             return side[1].lower()+"_"+side[2].lower()
         return {"左":"left","右":"right","双":"both","雙":"both"}[side[3]]+("_hand" if side[4]=="手" else "_arm")
-    if re.search(r"\b(?:carry|carries|carrying|holds?|held|holding|grips?|gripping|grasps?|in .*?hands?|between .*?fingers)\b|"
+    if re.search(r"(?:['’]s hand\b)|\b(?:carry|carries|carrying|holds?|held|holding|grips?|gripping|grasps?|in .*?hands?|between .*?fingers)\b|"
                  r"指[间間]|手[中里裡握持提执執]|握[住着著紧緊]|提[着著]|[执執]|夹在|夾在",text,re.I):
         return "hand"
 

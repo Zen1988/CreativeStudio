@@ -124,6 +124,23 @@ class DirectorTests(unittest.TestCase):
         self.assertIn("Settle at the threshold 2",self.engine.video_calls[1]["shot"]["edit_direction"])
         self.assertEqual(result["reviews"][1]["blocking"]["movement"],"Grip the key")
 
+    def test_one_bad_frame_overrules_a_passing_take_and_prompts_retry(self):
+        self.engine.scans_every_frame = True
+        inspected = []
+        def scan(job,video,spec):
+            inspected.append(spec["id"])
+            return dict(version=director.frame_review.VERSION,sha256=video["sha256"],frames=60,checked=60,
+                        flagged=[28] if len(inspected)==1 else [],evidence="Frame 28: key vanishes",
+                        correction="Keep the key connected to the hand.")
+        self.engine.review_all_frames = scan
+        film = self.run_job(seconds=18)
+        self.assertIn("film",film)
+        self.assertEqual(inspected[0],inspected[1])
+        self.assertIn("Keep the key connected",self.engine.video_calls[1]["shot"]["motion_prompt"])
+        videos = [r for r in film["reviews"] if r["stage"]=="video"]
+        self.assertEqual(videos[0]["decision"],"repair")
+        self.assertTrue(all(r["frame_review"]["checked"]==60 for r in videos))
+
     def test_full_draft_retry_and_customer_review(self):
         self.engine.review_decisions.extend(["fail","pass","action","pass"])
         film = self.run_job(seconds=18)

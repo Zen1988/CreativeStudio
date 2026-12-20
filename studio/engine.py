@@ -16,7 +16,7 @@ from studio.atomic_write import atomic_write_json, atomic_write_text
 
 from . import media
 from . import contracts
-from . import image_quality
+from . import image_quality, frame_review
 from .planning_context import read_reply
 from . import lora_binding, workflows
 from .comfy import Client, Pending, Uncertain, outputs_of
@@ -49,6 +49,7 @@ def bind(value: Any, context: dict) -> Any:
 
 
 class LiveEngine:
+    scans_every_frame = True
     plans_edits = True
     expands_scene_plans = True
     plans_blocking = True
@@ -147,7 +148,20 @@ class LiveEngine:
             process=subprocess.Popen([self.config['llm_python'],'-X','utf8','-B',str(Path(__file__).parent/'image_review_worker.py'),str(request),str(result)],stdout=log,stderr=log)
             atomic_write_json(str(marker),{'pid':process.pid})
             try:
-                process.wait(timeout=1800 if director else 600)
+                # A long take can need many windows. Bound stalled work per window.
+                scanned = -1
+                while True:
+                    try:
+                        process.wait(timeout=1800 if director else 600)
+                        break
+                    except subprocess.TimeoutExpired:
+                        saved = directory/"frame_windows.json"
+                        if not config.get("frame_scan") or not saved.exists():
+                            raise
+                        count = len(json.loads(saved.read_text(encoding="utf-8"))["windows"])
+                        if count<=scanned:
+                            raise
+                        scanned = count
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
@@ -161,6 +175,19 @@ class LiveEngine:
         if director:
             return json.loads(result.read_text(encoding='utf-8'))
         return image_quality.validate(json.loads(result.read_text(encoding='utf-8')))
+
+    def review_all_frames(self, job, video, spec):
+        config = self.config.get("image_quality",{})
+        if not config.get("enabled") or not all(Path(config.get(k,"")).is_file() for k in ("model","mmproj")):
+            raise ValueError("Enable a working local vision model for frame review.")
+        scan = frame_review.describe(self.ffprobe,video,spec)
+        prompt = frame_review.instruction(scan)
+        key = contracts.digest([scan,prompt,config.get("model"),config.get("mmproj")])
+        worker = {**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),key))}
+        progress = self.directory({**job,"id":job["progress_id"]})/"planning_progress.json"
+        options = {**config,"frame_scan":scan,"ffmpeg":self.ffmpeg,"scan_progress":str(progress)}
+        reply = self._vision(worker,options,prompt,[],director=True)
+        return frame_review.evaluate(scan,reply,prompt)
 
     def survey_cast(self, job, images, solo=False):
         config = self.config.get("image_quality", {})

@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from studio.atomic_write import atomic_write_json
 from studio.image_quality import validate
-from studio import visual_review, face_visibility, physical_logic, review_runtime
+from studio import visual_review, face_visibility, physical_logic, review_runtime, frame_review
 
 
 def review_json(model, content, output, max_tokens):
@@ -64,6 +64,19 @@ def main():
         content.append({'type':'text','text':label})
         content.append({'type':'image_url','image_url':{'url':'data:image/png;base64,'+base64.b64encode(Path(path).read_bytes()).decode()}})
     try:
+        if request.get("frame_scan"):
+            scan = request["frame_scan"]
+            def ask(images,schema):
+                return review_json(model,images,{"type":"json_object","schema":schema},1800)
+            def notify(done):
+                path = Path(request["scan_progress"])
+                current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                stage = f"{scan['spec']['id']} · reviewing frames {done}/{scan['count']}"
+                atomic_write_json(path,{**current,"stage":stage})
+                print(stage,flush=True)
+            report = frame_review.run(scan,request["ffmpeg"],Path(sys.argv[2]).parent,request["prompt"],ask,notify)
+            atomic_write_json(sys.argv[2],report)
+            return
         print('Inspecting reference images and candidate',flush=True)
         output = {'type':'json_object'}
         observation = None
