@@ -7,7 +7,7 @@ import subprocess
 from . import contracts, media, physical_logic, shot_conditioning
 
 
-_CUT_TO = re.compile(r"切到|切至|(?<=[，。；,; ])切(?=[^，。；]{1,20}(?:横线|竖线|轮廓|形状))|\bcut to\b",re.I)
+_CUT_TO = re.compile(r"(?:切到|切至)(?!\s*(?:全黑|黑场|黑屏|白光|白场))|(?<=[，。；,; ])切(?=[^，。；]{1,20}(?:横线|竖线|轮廓|形状))|\bcut to\b(?!\s+(?:black|white)\b)",re.I)
 _THRESHOLD = re.compile(r"巷口|路口|入口|门口|門口|村口|街口|桥头|橋頭|\b(?:entrance|threshold|gate|doorway|mouth of)\b",re.I)
 
 
@@ -99,8 +99,14 @@ def boundary_cues(state,index):
     return before.get("entry",""),after.get("lead",""),after.get("exit","")
 
 
-def stage_exit(shot,outgoing):
-    """The renderer receives only this side of an edit, including for graphic matches."""
+def local_instruction(text):
+    """Remove a destination from generated blocking or a model's suggested correction."""
+    text = re.split(r"(?:before|after|through|into|until|for|perform|then|and)\s+(?:(?:the|a)\s+)?(?:hard )?cut to\b",text,maxsplit=1,flags=re.I)[0]
+    return _CUT_TO.split(text,maxsplit=1)[0].rstrip(" ,，。.")
+
+
+def stage_exit(shot,outgoing,render=True):
+    """Keep the following setup out of both rendering and individual take review."""
     if outgoing or _CUT_TO.search(shot["motion_prompt"]):
         destination = _CUT_TO.split(shot["motion_prompt"],maxsplit=1)
         if len(destination)>1:
@@ -114,8 +120,8 @@ def stage_exit(shot,outgoing):
         plan = shot.get("scene_plan") or {}
         if plan.get("story"):
             plan["story"] = _CUT_TO.split(plan["story"],maxsplit=1)[0].rstrip(" ,，。.")
-        if outgoing.get("warm"):
-            shot["image_prompt"] += "\nResolve small distant window panes in the wide composition so they can catch light."
+        if outgoing.get("warm") and render:
+            shot["image_prompt"] += "\nResolve small dim window panes in the wide view. Cold light dominates initially. Keep the amber glow subtle at first."
         # A generated summary of the edit can accidentally animate a second setup.
         if plan.get("beat") and re.search(r"transition|cut to|转场|轉場",plan["beat"],re.I):
             plan["beat"] = "Hold attention on the scripted final detail in this view."

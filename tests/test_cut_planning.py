@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from studio import edit_continuity as edit, physical_logic as physics, visual_review, shot_conditioning
+from studio import director, edit_continuity as edit, physical_logic as physics, visual_review, shot_conditioning
 
 
 def shot(opening,action,cast=None):
@@ -13,6 +13,22 @@ def shot(opening,action,cast=None):
 
 
 class CutPlanningTests(unittest.TestCase):
+    def test_review_and_recovery_keep_destination_out_of_current_take(self):
+        a=shot("高位远景","锁机。暖窗，切到巷口。")
+        b=shot("灯在右","向内走两步。")
+        a["scene_plan"]["beat"]="Transition to the alley"
+        spec=copy.deepcopy(a)
+        edit.stage_exit(spec,edit.arrival(a,b),render=False)
+        self.assertNotIn("巷口",str(spec))
+        self.assertNotIn("alley",str(spec))
+        self.assertEqual(spec["image_prompt"],a["image_prompt"])
+        self.assertNotIn("alley",edit.local_instruction("Hold warm windows before the cut to the alley."))
+        self.assertEqual(edit.local_instruction("Cut to black."),"Cut to black")
+        item=dict(image={"path":"old"},image_pass=True,motion_checks={"edit_exit":"fail"})
+        director.prepare_recovery(item,{**a,"asset_ids":[]},{"shots":[a,b]},0)
+        self.assertNotIn("image",item)
+        self.assertIn("amber",item["motion_fix"])
+
     def test_locked_establishing_to_threshold(self):
         a = shot("24mm 高位远景。","锁机。最后只剩几扇暖窗，切到巷口。")
         b = shot("第一人称，眼高广角。灯在右。","向内走两步。")

@@ -778,6 +778,9 @@ def run(studio, job):
                 advance()
             if take.get("blocking"):
                 take["blocking"] = staging.constrain(take["blocking"],directed["physical_plan"])
+                if exit_cue:
+                    for field in ("movement","exit"):
+                        take["blocking"][field] = edit_continuity.local_instruction(take["blocking"][field]) or exit_cue
                 directed["image_prompt"] += "\n"+staging.direction(take["blocking"],False)
                 directed["edit_direction"] += " "+staging.direction(take["blocking"],True)
             projection = shot_conditioning.locked_projection(shot,approved)
@@ -836,6 +839,9 @@ def run(studio, job):
             # Judge the planned beat. Retry captions can contain directions that
             # contradict the action, including the requested end state.
             review_shot = {**shot,"edit_entry":entry,"edit_lead":lead,"edit_exit":exit_cue}
+            if exit_cue:
+                review_shot["scene_plan"] = copy.deepcopy(shot.get("scene_plan") or {})
+                edit_continuity.stage_exit(review_shot,edit_continuity.arrival_cues(state["shots"],index)[1],render=False)
             outcome = check_take(engine, review_job, review_shot, project, take, family, previous)
             state["reviews"].append({"id":target,"stage":family,"attempt":number+take.get("take_offset",0),
                                      "blocking":take.get("blocking"),
@@ -857,6 +863,8 @@ def run(studio, job):
                 take["body_restage"] = True
             if projection:
                 fix = (outcome.get("correction") or fix)+" "+shot_conditioning.direction_rules(shot,approved)
+            if exit_cue:
+                fix = edit_continuity.local_instruction(fix) or exit_cue
             if family=="video":
                 take.update(motion_fix=fix, motion_checks=outcome.get("checks",{}))
             else:
@@ -961,6 +969,14 @@ def prepare_recovery(item,shot,project,index):
         scene = {**scene,"use":"reference","image":item["composition_reference"]}
     if shot["relation"]=="continue":
         return
+    if project.get("shots") and item.get("motion_checks",{}).get("edit_exit")=="fail":
+        _,outgoing = edit_continuity.arrival_cues(project["shots"],index)
+        if outgoing and scene.get("use")!="start":
+            # Repeated failed exits can be baked into an otherwise approved guide.
+            for key in ("image_pass","image","references","blocking"):
+                item.pop(key,None)
+            item.update(fresh=True,repair="Keep the opening light subdued. Preserve legible distant landmarks at the requested scale.",
+                        motion_fix=outgoing["exit"])
     if shot_conditioning.surface_insert(shot) and item.get("motion_checks",{}).get("framing")=="fail":
         item["motion_fix"] = shot_conditioning.direction_rules(shot,assets)
         item.pop("image_pass",None)
