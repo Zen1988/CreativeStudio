@@ -38,6 +38,7 @@
   "profiles": {
     "speech_reference": "",
     "music": "",
+    "singing_voice": "",
     "vision_review": ""
   },
   "image_quality": {
@@ -52,5 +53,14 @@
     "demucs_model": "",
     "whisper_model": "",
     "voice_gender_model": ""
+  },
+  "singing_voice": {
+    "backend": "seed_vc",
+    "python": "",
+    "seed_vc_dir": "",
+    "rvc_python": "",
+    "rvc_script": "",
+    "rvc_enabled": false,
+    "f0_method": "rmvpe"
   }
 }

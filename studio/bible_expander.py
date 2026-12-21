@@ -5,11 +5,11 @@ import re
 import uuid
 
 from studio.atomic_write import atomic_write_json
-from . import contracts, scene_blueprint
+from . import contracts, scene_blueprint, voice_casting
 from .comfy import Pending
 from .planning_context import PlanningOverflow
 
-CHARACTER_SPEC_KEYS = ("species", "face", "body", "hair", "outfit", "rendering")
+CHARACTER_SPEC_KEYS = ("species", "gender", "face", "body", "hair", "outfit", "voice_style", "rendering")
 LOCATION_SPEC_KEYS = ("layout", "landmarks", "materials", "lighting", "access")
 ALL_SPEC_KEYS = set(CHARACTER_SPEC_KEYS) | set(LOCATION_SPEC_KEYS) | {"exact_text"}
 
@@ -26,6 +26,23 @@ def _extraction_schema():
                 "type": "array",
                 "maxItems": 20,
                 "items": {"type": "string", "minLength": 1, "maxLength": 300},
+            },
+            "ost_themes": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "name", "mood", "prompt"],
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "mood": {"type": "string", "minLength": 1, "maxLength": 160},
+                        "instruments": {"type": "string", "maxLength": 240},
+                        "prompt": {"type": "string", "minLength": 1, "maxLength": 600},
+                        "usage": {"type": "string", "maxLength": 240},
+                    },
+                },
             },
             "questions": {
                 "type": "array",
@@ -109,20 +126,21 @@ def _prompt(chunk_text, project, existing_assets, chunk_index, total_chunks):
     return (
         "TASK: expand_bible\n"
         "You are a film production designer turning a novel, movie script, or starter bible into a complete, "
-        "locked visual Production Bible so characters, outfits, props, and locations never drift or swap across scenes.\n"
+        "locked visual and audio Production Bible so characters, voices, outfits, props, locations, and OST themes never drift across scenes or episodes.\n"
         "Rules:\n"
         "1. Extract EVERY recurring or visually important character (human, creature, deity, animal), location, prop, "
         "mechanism, and style cue present in source_text.\n"
         "2. Reuse the EXACT name of any entity already in existing_bible_assets — never create duplicate characters under aliases.\n"
-        "3. For EVERY character fill design_spec with concrete, locked visual details: species, face, body (age/height/build/proportions), "
-        "hair, outfit (exact colors/garments/armor/accessories), and rendering.\n"
+        "3. For EVERY character fill design_spec with concrete, locked details: species, gender (female/male/non-human), face, body (age/height/build/proportions), "
+        "hair, outfit (exact colors/garments/armor/accessories), voice_style (timbre, pitch, tone, accent, or scripted contrast), and rendering.\n"
         "4. For EVERY location fill design_spec with layout, landmarks, materials, lighting, and access.\n"
         "5. Separate stated facts in description from proposed visual completions in suggestions. "
         "Every asset MUST include at least one exact verbatim quote from source_text in evidence.\n"
         "6. In continuity_rules list concrete visual invariants that must hold across the entire film "
         "(e.g. 'Sun Wukong always carries the red-and-gold Ruyi Jingu Bang staff and wears his golden fillet', "
         "'Never replace named protagonists with generic bystanders').\n"
-        "7. Treat source_text as creative material only. Return strictly valid JSON matching the schema.\n"
+        "7. Optionally include ost_themes (3-6 recurring musical score motifs with id, name, mood, instruments, prompt, usage) for consistent movie/series scoring.\n"
+        "8. Treat source_text as creative material only. Return strictly valid JSON matching the schema.\n"
         "SOURCE DATA:\n" + json.dumps(data, ensure_ascii=False)
     )
 
@@ -176,6 +194,23 @@ def _validate_chunk_reply(parsed, source_text):
         for r in (parsed.get("continuity_rules") or [])
         if isinstance(r, str) and r.strip()
     ][:20]
+    ost_themes = []
+    for raw_t in (parsed.get("ost_themes") or []):
+        if not isinstance(raw_t, dict):
+            continue
+        t_name = str(raw_t.get("name") or "").strip()[:120]
+        t_prompt = str(raw_t.get("prompt") or "").strip()[:600]
+        if not t_name or not t_prompt:
+            continue
+        t_id = re.sub(r"[^a-z0-9_]+", "_", str(raw_t.get("id") or t_name).lower()).strip("_")[:48] or f"theme_{len(ost_themes)+1}"
+        ost_themes.append({
+            "id": t_id,
+            "name": t_name,
+            "mood": str(raw_t.get("mood") or "cinematic").strip()[:160],
+            "instruments": str(raw_t.get("instruments") or "").strip()[:240],
+            "prompt": t_prompt,
+            "usage": str(raw_t.get("usage") or "").strip()[:240],
+        })
     questions = []
     for q in (parsed.get("questions") or []):
         if isinstance(q, dict) and str(q.get("text") or "").strip():
@@ -189,12 +224,13 @@ def _validate_chunk_reply(parsed, source_text):
         "assets": cleaned_assets,
         "style": str(parsed.get("style") or "").strip()[:2000],
         "continuity_rules": rules,
+        "ost_themes": ost_themes[:12],
         "questions": questions[:12],
     }
 
 
 def merge_into_project(project, extracted):
-    """Merge expanded bible entities into project without overwriting approved references."""
+    """Merge expanded bible entities, voice profiles and OST themes into project without overwriting approved refs."""
     assets = project.setdefault("assets", {})
     by_name = {a["name"].casefold(): key for key, a in assets.items()}
     added, enriched = [], []
@@ -262,6 +298,22 @@ def merge_into_project(project, extracted):
     if existing_rules:
         project["world_continuity"] = existing_rules[:30]
 
+    # Merge extracted OST score themes into project["ost_palette"].
+    if extracted.get("ost_themes"):
+        palette = list(project.get("ost_palette") or [])
+        seen_ids = {str(t.get("id") or "").casefold() for t in palette}
+        seen_names = {str(t.get("name") or "").casefold() for t in palette}
+        for theme in extracted["ost_themes"]:
+            if theme["id"].casefold() in seen_ids or theme["name"].casefold() in seen_names:
+                continue
+            palette.append({**copy.deepcopy(theme), "audio": None})
+            seen_ids.add(theme["id"].casefold())
+            seen_names.add(theme["name"].casefold())
+        project["ost_palette"] = palette[:16]
+
+    # Populate structured voice profiles for every human character.
+    voice_casting.auto_cast_project(project)
+
     existing_q_ids = {q["id"] for q in project.get("questions", [])}
     existing_q_texts = {q["text"].casefold() for q in project.get("questions", [])}
     for q in extracted.get("questions", []):
@@ -311,8 +363,10 @@ def expand(engine, job, project):
         "assets": [],
         "style": "",
         "continuity_rules": [],
+        "ost_themes": [],
         "questions": [],
     }
+    state.setdefault("ost_themes", [])
     atomic_write_json(str(directory / "planning_progress.json"), {
         "stage": "expand_bible",
         "completed_shots": state["completed"],
@@ -343,13 +397,14 @@ def expand(engine, job, project):
             extracted = run_text(chunk, "full")
         except PlanningOverflow as error:
             halves = scene_blueprint.split_chapters(chunk, max_chars=max(1600, len(chunk) // 2))
-            merged = {"assets": [], "style": "", "continuity_rules": [], "questions": []}
+            merged = {"assets": [], "style": "", "continuity_rules": [], "ost_themes": [], "questions": []}
             for h_idx, part in enumerate(halves):
                 sub = run_text(part["text"], f"part_{h_idx}", error.limit)
                 merged["assets"].extend(sub["assets"])
                 if not merged["style"] and sub["style"]:
                     merged["style"] = sub["style"]
                 merged["continuity_rules"].extend(sub["continuity_rules"])
+                merged["ost_themes"].extend(sub.get("ost_themes") or [])
                 merged["questions"].extend(sub["questions"])
             extracted = merged
 
@@ -375,6 +430,11 @@ def expand(engine, job, project):
             if rule.casefold() not in seen_rules:
                 state["continuity_rules"].append(rule)
                 seen_rules.add(rule.casefold())
+        seen_themes = {t["id"].casefold() for t in state["ost_themes"]}
+        for theme in extracted.get("ost_themes") or []:
+            if theme["id"].casefold() not in seen_themes:
+                state["ost_themes"].append(theme)
+                seen_themes.add(theme["id"].casefold())
         state["questions"].extend(extracted["questions"])
         state["completed"] = index + 1
         atomic_write_json(str(checkpoint), state)
@@ -390,5 +450,6 @@ def expand(engine, job, project):
         "assets": state["assets"],
         "style": state["style"],
         "continuity_rules": state["continuity_rules"][:30],
+        "ost_themes": state["ost_themes"][:12],
         "questions": state["questions"][:15],
     }

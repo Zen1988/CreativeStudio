@@ -1,0 +1,70 @@
+{
+  "comfy_url": "http://127.0.0.1:8188",
+  "comfy_desktop": "/Applications/ComfyUI.app",
+  "llm_python": "",
+  "llm_model": "",
+  "llm_context": 16384,
+  "llm_context_max": 32768,
+  "llm_output": 5000,
+  "llm_gpu_layers": -1,
+  "share_director_model": false,
+  "director_batch": true,
+  "voxcpm_python": "",
+  "voxcpm_model": "",
+  "ffmpeg": "ffmpeg",
+  "ffprobe": "ffprobe",
+  "label_font": "/System/Library/Fonts/PingFang.ttc",
+  "calligraphy_font": "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+  "heiti_font": "/System/Library/Fonts/STHeiti Medium.ttc",
+  "image": {
+    "unet_name": "flux-2-klein-4b-bf16.safetensors",
+    "clip_name": "qwen_3_4b.safetensors",
+    "vae_name": "flux2-vae.safetensors"
+  },
+  "video": {
+    "ltx_version": "2.5",
+    "model_mode": "diffusion_model",
+    "diffusion_model_name": "ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+    "vae_name": "ltx-2.5-video-vae-bf16.safetensors",
+    "audio_vae_name": "ltx-2.5-audio-vae-bf16.safetensors",
+    "clip_name1": "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+    "upscale_model_name": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+  },
+  "lora_training": {
+    "verified": false,
+    "python": "",
+    "toolkit": "",
+    "revision": "",
+    "comfy_lora_dir": "",
+    "default_family": "flux2_klein_4b",
+    "model_paths": {}
+  },
+  "profiles": {
+    "speech_reference": "",
+    "music": "",
+    "singing_voice": "",
+    "vision_review": ""
+  },
+  "image_quality": {
+    "enabled": true,
+    "model": "",
+    "mmproj": "",
+    "gpu_layers": -1,
+    "fallback": {"model": "", "mmproj": ""}
+  },
+  "music_analysis": {
+    "python": "",
+    "demucs_model": "",
+    "whisper_model": "",
+    "voice_gender_model": ""
+  },
+  "singing_voice": {
+    "backend": "seed_vc",
+    "python": "",
+    "seed_vc_dir": "",
+    "rvc_python": "",
+    "rvc_script": "",
+    "rvc_enabled": false,
+    "f0_method": "rmvpe"
+  }
+}

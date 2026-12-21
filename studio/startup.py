@@ -109,12 +109,10 @@ def main():
     config_path = Path(args.config).resolve()
     config = json.loads(config_path.read_text(encoding="utf-8-sig"))
     if args.start_comfy and not comfy_available(config.get("comfy_url", "http://127.0.0.1:8188")):
-        executable = Path(config.get("comfy_desktop", r"C:\Program Files\Comfy Desktop\Comfy Desktop.exe"))
-        if not executable.is_file():
+        from . import platform_utils
+        executable = platform_utils.default_comfy_desktop(config)
+        if not platform_utils.launch_comfy_desktop(executable):
             print("Start ComfyUI separately. Studio will wait for the API.")
-        else:
-            subprocess.Popen([str(executable)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     url = ensure_studio(Path(__file__).resolve().parents[1], config_path, args.data, args.port)
     print("Creative Studio:", url, flush=True)
     if args.open:

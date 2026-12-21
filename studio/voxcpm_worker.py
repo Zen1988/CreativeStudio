@@ -14,12 +14,17 @@ def main():
     model_path = Path(request["model"])
     if not model_path.is_dir():
         raise ValueError("A local VoxCPM2 model directory is required; automatic model downloads are disabled.")
-    if not torch.cuda.is_available():
-        raise ValueError("The configured local speech adapter requires CUDA; no CPU/voice fallback.")
+    mps_ok = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif mps_ok:
+        device = "mps"
+    else:
+        raise ValueError("The configured local speech adapter requires CUDA or Apple Silicon MPS; no CPU/voice fallback.")
     torch.manual_seed(int(request["seed"]))
     model = VoxCPM.from_pretrained(str(model_path), load_denoiser=False, optimize=False)
     if callable(getattr(model, "to", None)):
-        model = model.to("cuda")
+        model = model.to(device)
     options = {"text": request["text"], "reference_wav_path": request["reference_audio"],
                "cfg_value": 2.0, "inference_timesteps": 10, "min_len": 2, "max_len": 4096,
                "normalize": False, "denoise": False, "retry_badcase": False}

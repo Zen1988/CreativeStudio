@@ -236,7 +236,8 @@ def _classify_with_local_model(samples, sample_rate, model_path):
         raise ValueError("A pinned local voice_gender_model directory is required; automatic downloads are disabled.")
     extractor = AutoFeatureExtractor.from_pretrained(str(path), local_files_only=True)
     model = AutoModelForAudioClassification.from_pretrained(str(path), local_files_only=True)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    from . import platform_utils
+    device = platform_utils.torch_device(torch)
     model.eval().to(device)
 
     target_sr = int(getattr(extractor, "sampling_rate", 16000) or 16000)

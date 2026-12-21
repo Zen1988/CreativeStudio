@@ -66,8 +66,9 @@ def generate(engine, job, asset, project, managed):
     if text:
         directory = engine.directory(job)
         target = directory / "labelled.png"
+        from . import platform_utils
         config = getattr(engine, "config", {})
-        font = config.get("label_font", r"C:\Windows\Fonts\msyh.ttc")
+        font = platform_utils.resolve_font("sans", config)
         render_label(result["path"], target, text, box, font)
         result = {**result, "path": str(target), "exact_text": text, "label_box": box,
                   "text_method": "font_composite", "unlettered_path": result["path"]}

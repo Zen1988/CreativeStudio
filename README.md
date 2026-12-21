@@ -43,6 +43,27 @@ Start ComfyUI, then double-click **Start Creative Studio.cmd** or run the follow
 
 Open [Studio on localhost](http://127.0.0.1:8767/). The stock launcher can start Comfy Desktop if installed. For a different local API port change `comfy_url`. If another Studio already uses 8767, select a separate port and library. Keep only one production active on a shared GPU.
 
+### macOS (Apple Silicon M-series)
+
+ComfyUI and Creative Studio both run natively on Apple Silicon Macs (M1/M2/M3/M4) using **PyTorch Metal (MPS)** and Unified Memory.
+
+```bash
+brew install ffmpeg python@3.12
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+cp studio/config.macos.example.json studio/config.local.json
+```
+
+Start **ComfyUI** (either `/Applications/ComfyUI.app` Desktop or standalone `PYTORCH_ENABLE_MPS_FALLBACK=1 python main.py --force-fp16`), then double-click **Start Creative Studio.command** in Finder (or run `./studio/launch.sh`).
+
+Key macOS differences handled automatically by Creative Studio:
+
+- **PyTorch MPS acceleration**: HTDemucs, Whisper, Wav2Vec2 vocal-gender classification, VoxCPM2 speech cloning, Seed-VC / RVC singing voice conversion, and LoRA training automatically select `mps` with `PYTORCH_ENABLE_MPS_FALLBACK=1`.
+- **LLM & Vision Director (`llama.cpp` Metal)**: Set `llm_gpu_layers` and `image_quality.gpu_layers` to `-1` (already set in `studio/config.macos.example.json`) so GGUF planning and Gemma 4 vision review run on Apple Metal.
+- **Model weight precision**: NVIDIA-specific `int8-convrot` and `fp8` quantized diffusion weights may fail or fall back to CPU on MPS. Use **BF16 / FP16** or **GGUF** diffusion weights on Mac (`studio/config.macos.example.json` pre-fills BF16 names; update them to match the exact files in your ComfyUI `models/` folder).
+- **LoRA training**: On macOS Apple Silicon, `bitsandbytes` (`adamw8bit` / `qfloat8`) is CUDA-only, so Creative Studio automatically switches generated LoRA configs to `device: mps`, `optimizer: adamw`, `dtype: fp16`, `quantize: false`.
+- **Built-in voices & CJK fonts**: Select `macOS built-in voice (say)` in the character voice dropdown (clicking **List installed voices** lists your macOS `say` voices such as `Tingting`, `Samantha`, `Daniel`), and exact title/label rendering automatically resolves macOS system fonts (`PingFang`, `Kaiti`, `STHeiti`).
+
 ### Optional ComfyUI launcher
 
 Copy the contents of `studio/comfy_bridge` into `ComfyUI/custom_nodes/comfyui-creative-studio`. In that installed folder, create `bridge.json` containing `{"repo":"C:/Projects/CreativeStudio"}` with the actual standalone checkout path. Keep this file outside the `web` subfolder. The bridge runs Studio with ComfyUI's Python, which needs the Studio prerequisites.
@@ -160,6 +181,10 @@ Expand **Shooting plan** on a rejected clip to see **Keep for retake**. The dire
 When a shot is underspecified or contradictory before rendering—or fails two takes in a row—the Director diagnoses its own plan rather than blindly retrying the same prompt. For vague visual/framing/anatomy failures, it rewrites and enriches the shot's working prompts and `scene_plan` with concrete camera, lighting, pose and hand/prop details (preserving the original authored prompts). For overloaded multi-beat shots (3 seconds or longer) that repeatedly fail action, timing or hand/physical continuity, it splits the scene in place into connected extensions under the **same original scene number** (`Scene 1`, `Scene 1 Extension 1`, `Scene 1 Extension 2`, up to 3 extensions per scene, `cut` or `continue`) whose combined frame count equals the original scene at 24 fps—so later Bible scene numbers never shift and music/soundtrack timing stays exact. Open **Director plan refinements** in the screening panel to inspect every enrichment and extension split.
 
 For music and dialogue productions, Studio detects vocal gender (`female`, `male`, `duet` or `uncertain`) on the isolated vocal stem or rendered speech track—using either an optional pinned local audio classifier (`music_analysis.voice_gender_model`) or the built-in acoustic pitch/formant analyzer—and lets you confirm or override each lyric line in the Song Map. During planning, video conditioning and Director video review (`voice_gender_match`), a female singing/speaking voice requires a female character to sing/lip-sync (and male for male), keeping opposite-gender characters' lips closed for off-screen vocals, unless the script or Bible explicitly specifies an intentional voice contrast (such as a mustachioed male with a super soft voice).
+
+For full movies and multi-episode series from a novel (in `dialogue` or `silent` mode), **Expand Bible** extracts character voice profiles (`gender`, `voice_style`) and recurring **OST Score Themes** alongside cast, locations, and props. Locations now generate 5 multi-angle views (`establishing_wide`, `reverse_view`, `left_side`, `right_side`, `detail_angle`), and LoRA training + ComfyUI binding support **Characters, Locations, and Props** alike so faces and sets stay permanently locked across every camera angle. Auditioned voices are checked against the character's Bible gender (`voice_casting`), OST themes can be imported or generated locally and automatically duck underneath spoken dialogue via sidechain compression during film assembly (`ost_score`), and the **Series Vault** saves and imports locked Character/Location/Prop LoRAs, voice samples, continuity rules, and OST themes across every chapter or episode.
+
+For character-sung music videos and musical scenes, **Character Singing Voice Conversion (SVC)** (`singing_voice.py` + `svc_worker.py`) tunes the HTDemucs-isolated guide vocals to your main character's voice—using either zero-shot local **Seed-VC** (directly from the character's locked voice WAV), a permanent trained **RVC v2** model (`.pth` + optional `.index` persisted in the Bible and Series Vault), or a custom ComfyUI SVC profile—supports multi-character duet routing by detected `vocal_gender` (female lines → female lead, male lines → male lead) with automatic $F_0$ pitch-shift estimation, and remixes the converted vocals cleanly onto the HTDemucs instrumental stem while preserving the original track as a one-click backup.
 
 The separate whole-shot review uses selected frames and Bible references to check identity, timing, action completion and tension. Adjacent clips are screened together once both pass. Older approved videos without full coverage are audited after first-pass rendering and before assembly. A failed audit reopens the affected take and its linked dependents. Original clips remain available. Full-frame review takes longer, and vision models can still misinterpret small details or occlusions. Review the assembled film before release.
 

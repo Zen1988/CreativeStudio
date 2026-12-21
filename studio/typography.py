@@ -27,11 +27,12 @@ def generate(engine, job, asset, project, managed):
     text = spec.get("exact_text", "").strip()
     if not text:
         raise ValueError("Enter exact calligraphy/title text before generating.")
+    from . import platform_utils
     config = getattr(engine, "config", {})
     selected = spec.get("text_font", "kaishu")
-    fonts = {"kaishu": config.get("calligraphy_font", r"C:\Windows\Fonts\simkai.ttf"),
-             "heiti": config.get("heiti_font", r"C:\Windows\Fonts\simhei.ttf"),
-             "sans": config.get("label_font", r"C:\Windows\Fonts\msyh.ttc")}
+    fonts = {"kaishu": platform_utils.resolve_font("kaishu", config),
+             "heiti": platform_utils.resolve_font("heiti", config),
+             "sans": platform_utils.resolve_font("sans", config)}
     target = engine.directory(job) / "exact_title.png"
     render_title(text, target, fonts[selected], spec.get("text_layout", "horizontal"))
     return managed(project["id"], {"path": str(target), "exact_text": text,
@@ -40,15 +41,15 @@ def generate(engine, job, asset, project, managed):
 
 def composite_titles(engine, job, film, cues):
     """Use glyph masks after motion rendering, so lettering survives every frame."""
-    from . import media
+    from . import media, platform_utils
     from PIL import ImageFilter
     directory = engine.directory(job)
     source = media.probe(film["path"], engine.ffprobe)
     video = next(s for s in source["streams"] if s["codec_type"]=="video")
     width, height = video["width"],video["height"]
-    font = engine.config.get("calligraphy_font", r"C:\Windows\Fonts\simkai.ttf")
+    font = platform_utils.resolve_font("kaishu", getattr(engine, "config", {}))
     if not Path(font).is_file():
-        font = engine.config.get("label_font",r"C:\Windows\Fonts\msyh.ttc")
+        font = platform_utils.resolve_font("sans", getattr(engine, "config", {}))
     command = [engine.ffmpeg,"-y","-v","error","-i",film["path"]]
     filters = []
     stream = "0:v"

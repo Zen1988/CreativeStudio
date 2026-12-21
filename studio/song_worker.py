@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from studio.atomic_write import atomic_write_json
-from studio import music_map, voice_gender
+from studio import music_map, platform_utils, voice_gender
 
 
 def progress(path, stage, done=0, total=0):
@@ -50,9 +50,10 @@ def separate(request, directory, output_progress):
     from safetensors import safe_open
     from safetensors.torch import load_file
     vocal_file = directory/"vocals.wav"
+    inst_file = directory/"instrumental.wav"
     activity_file = directory/"vocal_activity.json"
-    if vocal_file.exists() and activity_file.exists():
-        return vocal_file,json.loads(activity_file.read_text(encoding="utf-8"))
+    if vocal_file.exists() and inst_file.exists() and activity_file.exists():
+        return vocal_file,inst_file,json.loads(activity_file.read_text(encoding="utf-8"))
     progress(output_progress,"Preparing stereo music")
     stereo = directory/"stereo.wav"
     if not stereo.exists():
@@ -70,7 +71,7 @@ def separate(request, directory, output_progress):
         kwargs["segment"] = fraction["numerator"]/fraction["denominator"]
     model = HTDemucs(**kwargs)
     model.load_state_dict(load_file(model_path,device="cpu"),strict=True)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = platform_utils.torch_device(torch)
     print("Vocal separation device:",device,flush=True)
     model.eval().to(device)
     audio = torch.from_numpy(wave)
@@ -85,18 +86,26 @@ def separate(request, directory, output_progress):
     with torch.inference_mode():
         estimates = apply_model(model,normalized[None],device=device,shifts=0,split=True,overlap=.25,
                                 num_workers=0,progress=False,callback=callback)[0]
-    vocals = (estimates[model.sources.index("vocals")]*std.to(estimates.device)+mean.to(estimates.device)).mean(0).cpu().numpy()
+    vocal_idx = model.sources.index("vocals")
+    vocals_stereo = (estimates[vocal_idx]*std.to(estimates.device)+mean.to(estimates.device)).cpu().numpy()
+    vocals = vocals_stereo.mean(0)
+    # Build clean instrumental accompaniment by summing all non-vocal stems (or mix minus vocals).
+    non_vocal_indices = [i for i in range(len(model.sources)) if i != vocal_idx]
+    if non_vocal_indices:
+        inst_stereo = sum((estimates[i]*std.to(estimates.device)+mean.to(estimates.device)).cpu().numpy() for i in non_vocal_indices)
+    else:
+        inst_stereo = wave - vocals_stereo
     mix = wave.mean(0)
     activity = vocal_activity(vocals,mix,rate)
     raw = directory/"vocals_44100.wav"
     sf.write(raw,np.clip(vocals,-1,1),rate,subtype="PCM_16")
+    sf.write(inst_file,np.clip(inst_stereo.T,-1,1),rate,subtype="PCM_16")
     subprocess.run([request["ffmpeg"],"-y","-v","error","-i",str(raw),"-ar","16000","-ac","1","-c:a","pcm_s16le",str(vocal_file)],check=True)
     atomic_write_json(str(activity_file),activity)
-    del model,estimates,audio,reference,normalized,vocals,wave
+    del model,estimates,audio,reference,normalized,vocals,vocals_stereo,inst_stereo,wave
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return vocal_file,activity
+    platform_utils.empty_torch_cache(torch)
+    return vocal_file,inst_file,activity
 
 
 def main():
@@ -107,11 +116,12 @@ def main():
     report = result_path.parent/"analysis_progress.json"
     os.environ["PATH"] = str(Path(request["ffmpeg"]).parent)+os.pathsep+os.environ.get("PATH", "")
     os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     import soundfile as sf
     import torch
     directory = Path(request["cache"])
     directory.mkdir(parents=True,exist_ok=True)
-    vocal_file,activity = separate(request,directory,report)
+    vocal_file,inst_file,activity = separate(request,directory,report)
     wave,rate = sf.read(vocal_file,dtype="float32")
     duration = len(wave)/rate
     parsed = music_map.parse_lyrics(request["lyrics"])
@@ -119,7 +129,7 @@ def main():
     print("Loading local Whisper large-v3 for supplied-lyric alignment",flush=True)
     progress(report,"Loading lyric alignment model")
     import stable_whisper
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = platform_utils.torch_device(torch)
     model = stable_whisper.load_model(request["whisper_model"],device=device)
     language = request.get("language", "auto")
     if language == "auto":
@@ -205,8 +215,7 @@ def main():
         aligned.extend(rows)
     del model
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    platform_utils.empty_torch_cache(torch)
     progress(report,"Analyzing vocal gender on isolated stem",duration,duration)
     voice_gender.annotate_lyric_genders(str(vocal_file),aligned,model_path=request.get("voice_gender_model") or None)
     sections = music_map.sections_from_lines(aligned,duration,activity)
@@ -216,8 +225,11 @@ def main():
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             versions[name] = "unknown"
+    vocals_hq = directory/"vocals_44100.wav"
     output = {"version": 1,"approved": False,"duration":duration,"language":language,"lines":aligned,
         "vocal_segments":activity,"sections":sections,"vocal_audio":{"path":str(vocal_file)},
+        "vocals_hq_audio":{"path":str(vocals_hq if vocals_hq.exists() else vocal_file)},
+        "instrumental_audio":{"path":str(inst_file)},
         "audio_sha256":request["audio_sha256"],"lyrics_sha256":hashlib.sha256(request["lyrics"].encode()).hexdigest(),
         "method":"HTDemucs vocal stem + Whisper supplied-lyric forced alignment", "package_versions":versions,
         "section_note":"Verse/chorus labels are candidates inferred from supplied tags, repeated lyric blocks and aligned vocal timing; review them.",

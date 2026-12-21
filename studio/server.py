@@ -125,8 +125,13 @@ def make_handler(studio: Studio, token: str):
                 if parsed.path == "/api/project":
                     return self.send_json(studio.status(query["id"][0]))
                 if parsed.path == "/api/voices":
-                    result = run(["powershell.exe", "-NoProfile", "-File", str(Path(__file__).parent / "speech.ps1"), "-Voice", "__list__"])
-                    return self.send_json({"voices": [line.strip() for line in result.splitlines() if line.strip()]})
+                    from . import platform_utils
+                    if platform_utils.is_macos():
+                        return self.send_json({"voices": platform_utils.list_macos_voices()})
+                    if platform_utils.is_windows():
+                        result = run(["powershell.exe", "-NoProfile", "-File", str(Path(__file__).parent / "speech.ps1"), "-Voice", "__list__"])
+                        return self.send_json({"voices": [line.strip() for line in result.splitlines() if line.strip()]})
+                    return self.send_json({"voices": []})
                 if parsed.path == "/api/director-models":
                     from .director import models
                     return self.send_json({key:list(items) for key,items in models(studio.engine).items()})

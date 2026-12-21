@@ -15,11 +15,18 @@ LIMIT = FPS * contracts.CAPABILITIES["max_duration"]
 def normalize(text):
     text = unicodedata.normalize("NFKC", text).casefold()
     # A Word scene may use simplified Chinese while the lyrics use traditional.
-    if os.name == "nt" and re.search("[一-鿿]", text):
-        import ctypes
-        out = ctypes.create_unicode_buffer(len(text)*2+1)
-        if ctypes.windll.kernel32.LCMapStringEx("zh-CN", 0x02000000, text, -1, out, len(out), None, None, 0):
-            text = out.value
+    if re.search("[一-鿿]", text):
+        if os.name == "nt":
+            import ctypes
+            out = ctypes.create_unicode_buffer(len(text)*2+1)
+            if ctypes.windll.kernel32.LCMapStringEx("zh-CN", 0x02000000, text, -1, out, len(out), None, None, 0):
+                text = out.value
+        else:
+            try:
+                from opencc import OpenCC
+                text = OpenCC("t2s").convert(text)
+            except ImportError:
+                pass
     return text
 
 

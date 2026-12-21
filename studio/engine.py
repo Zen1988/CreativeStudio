@@ -346,6 +346,8 @@ class LiveEngine:
             if not path or not Path(path).is_file():
                 raise ValueError("Configure a reference-speech API graph before selecting sample-based voice generation.")
             return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if voice.get("engine") == "macos_say":
+            return hashlib.sha256(("macos_say:" + platform.platform()).encode()).hexdigest()
         return hashlib.sha256(("windows_sapi:" + platform.platform()).encode()).hexdigest()
 
     def text(self, job: dict, instruction: str) -> dict:
@@ -424,7 +426,21 @@ class LiveEngine:
         if target.exists():
             media.wav_info(str(target))
             return str(target)
-        if voice.get("engine") == "windows_sapi":
+        if voice.get("engine") == "macos_say":
+            if not voice.get("voice_id"):
+                raise ValueError("Choose an exact installed macOS voice.")
+            if voice.get("reference"):
+                raise ValueError("macOS Say cannot clone a reference voice. Select VoxCPM2 or a reference-audio speech profile.")
+            marker = directory / f"speech_{line_index}.started.json"
+            if marker.exists():
+                raise Uncertain("A speech audition was started but no completed WAV is available. Check before retrying.")
+            atomic_write_json(str(marker), {"engine": "macos_say"})
+            temporary = target.with_name(f"speech_{line_index}.partial.wav")
+            from . import platform_utils
+            platform_utils.macos_say_to_wav(text, str(temporary), voice_id=voice["voice_id"], rate=voice.get("rate", 0), ffmpeg=self.ffmpeg)
+            media.wav_info(str(temporary))
+            temporary.replace(target)
+        elif voice.get("engine") == "windows_sapi":
             if not voice.get("voice_id"):
                 raise ValueError("Choose an exact installed Windows voice.")
             if voice.get("reference"):
@@ -501,6 +517,62 @@ class LiveEngine:
         if not normalized.exists():
             media.normalize_audio(source, str(normalized), self.ffmpeg)
         return {"path": str(normalized), "analysis": media.music_analysis(str(normalized))}
+
+    def convert_singing_voice(self, job: dict, specification: dict) -> dict:
+        directory = self.directory(job)
+        target = directory / "converted_vocal.wav"
+        if target.exists():
+            media.wav_info(str(target))
+            return {"path": str(target), "backend": specification.get("backend", "seed_vc"), "pitch_shift": int(specification.get("pitch_shift", 0))}
+        backend = str(specification.get("backend") or "seed_vc").lower()
+        if backend == "comfy_svc":
+            context = {
+                "source_audio": str(specification["source_audio"]),
+                "reference_audio": str(specification.get("reference_audio") or ""),
+                "model_path": str(specification.get("model_path") or ""),
+                "pitch_shift": int(specification.get("pitch_shift", 0)),
+            }
+            out = self.profile(job, "singing_voice", context, (".wav", ".flac", ".mp3"))
+            media.normalize_audio(str(out), str(target), self.ffmpeg)
+            return {"path": str(target), "backend": backend, "pitch_shift": int(specification.get("pitch_shift", 0))}
+        started = directory / "svc_started.json"
+        if started.exists():
+            raise Uncertain("A singing-voice conversion worker was started without a result. Inspect svc.log before retrying.")
+        if not self.client.idle():
+            raise Pending("Waiting for ComfyUI before singing-voice conversion.")
+        cfg = self.config.get("singing_voice") or {}
+        python = (cfg.get("rvc_python") if backend == "rvc" else cfg.get("python")) or cfg.get("python") or self.config.get("voxcpm_python") or self.config.get("llm_python")
+        if not python or not Path(python).is_file():
+            raise ValueError("Configure singing_voice.python (or rvc_python) for local singing-voice conversion.")
+        req = {
+            **specification,
+            "backend": backend,
+            "seed_vc_dir": str(cfg.get("seed_vc_dir") or ""),
+            "rvc_script": str(cfg.get("rvc_script") or ""),
+            "f0_method": str(specification.get("f0_method") or cfg.get("f0_method") or "rmvpe"),
+        }
+        req_path = directory / "svc_request.json"
+        temp = directory / "converted_vocal.partial.wav"
+        self.client.request("/free", {"unload_models": True, "free_memory": True})
+        atomic_write_json(str(req_path), req)
+        atomic_write_json(str(started), {"state": "launching"})
+        with (directory / "svc.log").open("wb") as log:
+            process = subprocess.Popen(
+                [str(python), "-X", "utf8", "-B", str(Path(__file__).parent / "svc_worker.py"), str(req_path), str(temp)],
+                stdout=log, stderr=log,
+            )
+            atomic_write_json(str(started), {"pid": process.pid})
+            try:
+                process.wait(timeout=1800)
+            except subprocess.TimeoutExpired as exc:
+                process.terminate()
+                process.wait(timeout=30)
+                raise ValueError("Singing-voice conversion timed out; the worker was stopped.") from exc
+        if process.returncode or not temp.exists():
+            raise ValueError("Singing-voice conversion failed: " + (directory / "svc.log").read_text(encoding="utf-8", errors="replace")[-1200:])
+        media.wav_info(str(temp))
+        temp.replace(target)
+        return {"path": str(target), "backend": backend, "pitch_shift": int(specification.get("pitch_shift", 0))}
 
     def align_music(self, job: dict, specification: dict) -> dict:
         directory = self.directory(job)

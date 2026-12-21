@@ -22,7 +22,7 @@ from . import shot_conditioning
 from . import image_quality
 from . import release_control
 from . import lora_training
-from . import bible_expander, scene_blueprint
+from . import bible_expander, scene_blueprint, voice_casting, ost_score, series_vault, singing_voice
 
 
 class Studio:
@@ -96,7 +96,10 @@ class Studio:
         mapping = project["music"].get("alignment") or {}
         project['release_audit']=release_control.audit(project)
         project['trainer_status']=lora_training.backend_status(getattr(self.engine,'config',{}).get('lora_training',{}))
+        project['singing_status']=singing_voice.backend_status(getattr(self.engine,'config',{}))
         project['image_model']=getattr(self.engine,'config',{}).get('image',{}).get('unet_name','')
+        project['series_vaults']=series_vault.list_vaults(self.store.root)
+        project['novel_readiness']=series_vault.novel_readiness(project)
         for shot in project['shots']:
             try:
                 release_control.require_keyframe(shot)
@@ -193,16 +196,88 @@ class Studio:
         if action == "cancel_job":
             self.store.cancel_queued(project_id, data.get("target", ""))
             return {"project": project}
-        if action in {"analyze", "expand_bible", "plan", "detail_plan", "replace_storyline", "prepare_music", "align_music", "voice_sample", "asset_image", "shot_audio", "shot_image", "shot_video", "review", "export"}:
+        if action in {"analyze", "expand_bible", "plan", "detail_plan", "replace_storyline", "prepare_music", "align_music", "voice_sample", "asset_image", "shot_audio", "shot_image", "shot_video", "review", "export", "generate_ost_theme", "convert_song_vocals"}:
             return {"job": self.queue(project, action, data.get("target", ""), data)}
 
         def mutate(p: dict) -> None:
+            if action == "set_singing_model":
+                asset = p["assets"].get(data.get("target"))
+                if not asset or asset.get("kind") != "character":
+                    raise ValueError("Select a character to attach a singing voice model.")
+                spec = singing_voice.build_singing_model(asset, data)
+                asset["singing_model"] = spec
+                if asset.get("approved"):
+                    asset["approved"]["singing_model"] = copy.deepcopy(spec)
+                p["waiting"] = f"Locked {spec['backend']} singing voice model for {asset['name']}."
+                return
+            if action == "restore_original_music":
+                orig = p.get("music", {}).get("original_prepared")
+                if not orig:
+                    raise ValueError("No original soundtrack backup is saved.")
+                p["music"]["prepared"] = copy.deepcopy(orig)
+                p["music"]["character_vocals_active"] = False
+                for shot in p.get("shots") or []:
+                    shot["audio"] = None
+                p["waiting"] = "Restored original song soundtrack."
+                return
+            if action == "save_series_vault":
+                res = series_vault.save_to_vault(self.store.root, p, series_id=data.get("series_id", ""), series_name=data.get("series_name", ""))
+                p["series_id"] = res["series_id"]
+                p["series_name"] = res["name"]
+                p["waiting"] = f"Saved {len(res['saved_assets'])} locked assets and {res['ost_themes']} OST themes to Series Vault '{res['name']}'."
+                return
+            if action == "import_series_vault":
+                sid = str(data.get("series_id") or data.get("target") or "").strip()
+                if not sid:
+                    raise ValueError("Choose a Series Vault to import.")
+                res = series_vault.import_from_vault(self.store.root, p, self.project_root(project_id), sid)
+                p["waiting"] = f"Imported {len(res['imported_assets'])} locked assets and {len(res['imported_themes'])} OST themes from Series Vault '{res['name']}'."
+                return
+            if action == "auto_cast_voices":
+                report = voice_casting.auto_cast_project(p)
+                p["waiting"] = f"Updated voice profiles for {len(report)} characters."
+                return
+            if action == "save_ost_theme":
+                palette = ost_score.normalize_palette(p.get("ost_palette") or [])
+                entry = ost_score.normalize_palette([{
+                    "id": data.get("theme_id") or data.get("target") or data.get("name"),
+                    "name": data.get("name") or data.get("target") or "Theme",
+                    "mood": data.get("mood") or "cinematic",
+                    "instruments": data.get("instruments") or "",
+                    "prompt": data.get("prompt") or f"Instrumental cinematic score: {data.get('name', 'Theme')}",
+                    "usage": data.get("usage") or "",
+                    "gain_db": float(data.get("gain_db", -14.0)),
+                }])[0]
+                existing = next((t for t in palette if t["id"] == entry["id"]), None)
+                if existing:
+                    entry["audio"] = existing.get("audio")
+                    palette[palette.index(existing)] = entry
+                else:
+                    palette.append(entry)
+                p["ost_palette"] = palette[:16]
+                p["waiting"] = f"Saved OST theme '{entry['name']}'."
+                return
+            if action == "import_ost_audio":
+                tid = str(data.get("target") or data.get("theme_id") or "").strip()
+                palette = ost_score.normalize_palette(p.get("ost_palette") or [])
+                theme = next((t for t in palette if t["id"] == tid), None)
+                if not theme:
+                    raise ValueError("OST theme not found.")
+                imported = media.import_file(self.project_root(project_id), str(data.get("path", "")), "audio")
+                theme["audio"] = imported
+                p["ost_palette"] = palette
+                p["waiting"] = f"Attached audio track to OST theme '{theme['name']}'."
+                return
+            if action == "delete_ost_theme":
+                tid = str(data.get("target") or data.get("theme_id") or "").strip()
+                p["ost_palette"] = [t for t in ost_score.normalize_palette(p.get("ost_palette") or []) if t["id"] != tid]
+                return
             if action in {'save_lora_dataset','import_training_image','publish_lora'}:
                 asset=p['assets'].get(data.get('target'))
-                if not asset or asset['kind']!='character' or not asset.get('approved'):
-                    raise ValueError('Publish the character design before preparing its training dataset.')
+                if not asset or asset['kind'] not in lora_training.TRAINABLE_KINDS or not asset.get('approved'):
+                    raise ValueError('Publish the character, location or prop design before preparing its training dataset.')
                 if any(j['kind'] in {'train_lora','evaluate_lora'} and j['payload'].get('target')==asset['id'] and j['status'] in {'queued','running','uncertain'} for j in self.store.jobs(project_id)):
-                    raise ValueError('Wait for this character training/evaluation job before editing its dataset or binding.')
+                    raise ValueError('Wait for this asset training/evaluation job before editing its dataset or binding.')
                 if action=='import_training_image':
                     item=media.import_file(self.project_root(project_id),str(data.get('path','')),'image')
                     if any(i['sha256']==item['sha256'] for i in asset.get('training_images',[])):
@@ -211,13 +286,13 @@ class Studio:
                 elif action=='save_lora_dataset':
                     spec=lora_training.settings(data,asset)
                     if any(other['id']!=asset['id'] and spec['trigger'] in {(other.get('lora_training') or {}).get('trigger'),(other.get('active_lora') or {}).get('trigger')} for other in p['assets'].values()):
-                        raise ValueError('Each character needs a different LoRA trigger; this trigger belongs to another character.')
+                        raise ValueError('Each asset needs a different LoRA trigger; this trigger belongs to another asset.')
                     asset['lora_training']=spec
                 else:
                     if not all(data.get(key) is True for key in ('reviewed_identity','reviewed_anatomy','reviewed_consistency')):
-                        raise ValueError('Review identity, face anatomy and all four evaluation scenes before publishing a LoRA.')
+                        raise ValueError('Review identity, anatomy/structure and all four evaluation scenes before publishing a LoRA.')
                     if any(s.get('accepted') and asset['id'] in s['asset_ids'] for s in p['shots']):
-                        raise ValueError('Accepted clips use this identity. Start a new storyline revision before changing its LoRA.')
+                        raise ValueError('Accepted clips use this asset. Start a new storyline revision before changing its LoRA.')
                     run=next((r for r in asset.get('lora_runs',[]) if r['job_id']==data.get('run_id')),None)
                     if not run or run['source_basis']!=lora_training.fingerprint(asset):
                         raise ValueError('The dataset changed; train and evaluate its current version first.')
@@ -399,7 +474,7 @@ class Studio:
                     asset["design_notes"] = str(data.get("design_notes", asset.get("design_notes", "")))
                     if "design_spec" in data:
                         spec = data["design_spec"]
-                        allowed = {"species", "face", "body", "hair", "outfit", "rendering", "layout", "landmarks", "materials", "lighting", "access", "exact_text", "label_box", "text_font", "text_layout"}
+                        allowed = {"species", "gender", "face", "body", "hair", "outfit", "voice_style", "rendering", "layout", "landmarks", "materials", "lighting", "access", "exact_text", "label_box", "text_font", "text_layout"}
                         if not isinstance(spec, dict) or set(spec) - allowed or any(not isinstance(v, str) or len(v) > 3000 for v in spec.values()):
                             raise ValueError("Use short text in the supported character or location design fields.")
                         asset["design_spec"] = copy.deepcopy(spec)
@@ -412,7 +487,7 @@ class Studio:
                             label_box(spec.get("label_box") or "0.25,0.18,0.5,0.16")
                     if "voice" in data:
                         voice = copy.deepcopy(data["voice"])
-                        if voice.get("engine") not in {"windows_sapi", "comfy_reference", "local_voxcpm", "none"}:
+                        if voice.get("engine") not in {"windows_sapi", "macos_say", "comfy_reference", "local_voxcpm", "none"}:
                             raise ValueError("Unsupported voice source.")
                         if voice.get("engine") in {"comfy_reference", "local_voxcpm"}:
                             path = voice.pop("reference_path", "")
@@ -430,6 +505,7 @@ class Studio:
                             asset.pop("voice_sample", None)
                 elif action == "apply_prop_label":
                     from .prop_design import render_label
+                    from . import platform_utils
                     candidate = asset.get("candidate") or next((i for i in asset["images"] if i.get("unlettered_path")), {})
                     spec = asset.get("design_spec") or {}
                     if asset["kind"] != "prop" or not candidate.get("unlettered_path") or not spec.get("exact_text", "").strip():
@@ -441,7 +517,7 @@ class Studio:
                         raise ValueError("The original blank prop image is not available in this project.")
                     output = root / ("label_" + uuid.uuid4().hex + ".png")
                     box = spec.get("label_box") or "0.25,0.18,0.5,0.16"
-                    font = getattr(self.engine, "config", {}).get("label_font", r"C:\Windows\Fonts\msyh.ttc")
+                    font = platform_utils.resolve_font("sans", getattr(self.engine, "config", {}))
                     render_label(source, output, spec["exact_text"], box, font)
                     asset["candidate"] = {**candidate, **self._managed(project_id, {"path": str(output)}, "image"),
                         "exact_text": spec["exact_text"], "label_box": box, "text_method": "font_composite",
@@ -668,6 +744,17 @@ class Studio:
             )
             if project.get("world_continuity"):
                 new_project["world_continuity"] = copy.deepcopy(project["world_continuity"])
+            if project.get("series_id"):
+                new_project["series_id"] = project["series_id"]
+                new_project["series_name"] = project.get("series_name", "")
+            if project.get("ost_palette"):
+                copied_ost = []
+                for raw_t in ost_score.normalize_palette(project["ost_palette"]):
+                    t = copy.deepcopy(raw_t)
+                    if (t.get("audio") or {}).get("path") and Path(t["audio"]["path"]).is_file():
+                        t["audio"] = {**t["audio"], **media.import_file(new_root, t["audio"]["path"], "audio")}
+                    copied_ost.append(t)
+                new_project["ost_palette"] = copied_ost
             if script:
                 new_project["script"] = script
             if handoff:
@@ -692,6 +779,10 @@ class Studio:
             return contracts.digest({k: v for k, v in project["music"].items() if k != "prepared"})
         if kind == "align_music":
             return contracts.digest(project["music"])
+        if kind == "convert_song_vocals":
+            return contracts.digest([project["music"].get("alignment"), {k: a.get("singing_model") for k, a in project["assets"].items() if a.get("kind") == "character"}])
+        if kind == "generate_ost_theme":
+            return contracts.digest([t for t in (project.get("ost_palette") or []) if t.get("id") == target])
         if kind == "analyze":
             return contracts.digest([project["story"], project["answers"], project["mode"], project["music"]])
         if kind == "expand_bible":
@@ -719,10 +810,10 @@ class Studio:
             raise ValueError("Resume this project before queueing new work.")
         if kind in {'train_lora','evaluate_lora'}:
             asset=project['assets'].get(target)
-            if not asset or asset['kind']!='character' or not asset.get('approved') or not asset.get('lora_training'):
-                raise ValueError('Save a reviewed training dataset for this published character first.')
+            if not asset or asset['kind'] not in lora_training.TRAINABLE_KINDS or not asset.get('approved') or not asset.get('lora_training'):
+                raise ValueError('Save a reviewed training dataset for this published asset first.')
             if any(j['kind'] in {'train_lora','evaluate_lora'} and j['payload'].get('target')==target and j['status'] in {'queued','running','uncertain'} for j in self.store.jobs(project['id'])):
-                raise ValueError('This character already has a queued/running training task.')
+                raise ValueError('This asset already has a queued/running training task.')
             if kind=='train_lora':
                 if not lora_training.backend_status(getattr(self.engine,'config',{}).get('lora_training',{}))['ready']:
                     raise ValueError('The local LoRA trainer is not ready. Complete trainer setup first.')
@@ -772,6 +863,13 @@ class Studio:
         elif kind == "prepare_music":
             if project["mode"] != "music" or project["shots"]:
                 raise ValueError("Music preparation belongs before music-video shot planning.")
+        elif kind == "convert_song_vocals":
+            alignment = project.get("music", {}).get("alignment") or {}
+            if project["mode"] != "music" or not (alignment.get("vocal_audio") or alignment.get("vocals_hq_audio")) or not alignment.get("instrumental_audio"):
+                raise ValueError("Run vocal separation and lyric alignment first so isolated vocals and instrumental stems exist.")
+        elif kind == "generate_ost_theme":
+            if not any(t.get("id") == target for t in (project.get("ost_palette") or [])):
+                raise ValueError("OST theme not found.")
         elif kind in {"asset_image", "voice_sample"}:
             if project["shots"] or project.get("storyline_approved"):
                 raise ValueError("Assets are frozen after planning.")
@@ -911,9 +1009,91 @@ class Studio:
         if kind == "voice_sample":
             asset = project["assets"][target]
             voice = asset.get("voice") or {}
-            text = job["payload"]["options"].get("text") or "This is my voice. I will remain the same character throughout this story."
+            profile = voice_casting.build_voice_profile(asset) or {}
+            text = job["payload"]["options"].get("text") or profile.get("audition_line") or "This is my voice. I will remain the same character throughout this story."
             result = self.engine.speech(job, [{"speaker_id": target, "text": text}], {target: voice})
+            managed = self._managed(project["id"], result, "audio")
+            voice_model = (getattr(self.engine, "config", None) or {}).get("music_analysis", {}).get("voice_gender_model") or None
+            managed["voice_check"] = voice_casting.verify_audition(asset, managed["path"], model_path=voice_model)
+            return managed
+        if kind == "generate_ost_theme":
+            palette = ost_score.normalize_palette(project.get("ost_palette") or [])
+            theme = next((t for t in palette if t["id"] == target), None)
+            if not theme:
+                raise ValueError("OST theme not found.")
+            result = self.engine.music(job, {"source": "generate", "generation_prompt": theme["prompt"], "lyrics": ""})
             return self._managed(project["id"], result, "audio")
+        if kind == "convert_song_vocals":
+            alignment = project.get("music", {}).get("alignment") or {}
+            vocals_path = (alignment.get("vocals_hq_audio") or alignment.get("vocal_audio") or {}).get("path")
+            inst_path = (alignment.get("instrumental_audio") or {}).get("path")
+            if not vocals_path or not Path(vocals_path).is_file() or not inst_path or not Path(inst_path).is_file():
+                raise ValueError("Run vocal separation and lyric alignment first so isolated vocals and instrumental stems exist.")
+            options = job["payload"]["options"]
+            cast_map = {
+                "all": options.get("all_character", ""),
+                "female": options.get("female_character", ""),
+                "male": options.get("male_character", ""),
+                "lines": options.get("line_characters") or {},
+            }
+            spans = singing_voice.plan_vocal_cast(alignment, cast_map)
+            if not spans:
+                raise ValueError("Assign at least one character to sing the song's female, male, or full vocal lines.")
+            total_dur = float(alignment.get("duration") or (project.get("music", {}).get("prepared") or {}).get("analysis", {}).get("duration") or 0.0)
+            job_dir = self.engine.directory(job)
+            ffmpeg = getattr(self.engine, "ffmpeg", "ffmpeg")
+            converted_spans, report_spans = [], []
+            for idx, span in enumerate(spans):
+                cid = span["character_id"]
+                asset = project["assets"].get(cid)
+                if not asset or asset.get("kind") != "character":
+                    raise ValueError(f"Unknown character '{cid}' in vocal cast.")
+                sm = copy.deepcopy(asset.get("singing_model") or (asset.get("approved") or {}).get("singing_model") or {})
+                backend = sm.get("backend") or singing_voice.backend_status(getattr(self.engine, "config", {})).get("backend", "seed_vc")
+                ref_wav = sm.get("reference_path") or singing_voice.character_voice_reference(asset)
+                if backend != "rvc" and (not ref_wav or not Path(ref_wav).is_file()):
+                    raise ValueError(f"{asset['name']} needs a locked voice reference WAV (or an RVC singing model) before converting vocals.")
+                slice_path = singing_voice.slice_wav(vocals_path, span["start"], span["end"], job_dir / f"guide_{idx:03d}.wav", ffmpeg=ffmpeg)
+                raw_pitch = options.get("pitch_shift", sm.get("pitch_shift", "auto"))
+                if raw_pitch == "auto" or raw_pitch == "" or raw_pitch is None:
+                    pitch_shift = singing_voice.recommended_semitones(
+                        slice_path,
+                        target_wav=ref_wav if ref_wav else None,
+                        source_gender=span.get("vocal_gender"),
+                        target_gender=voice_casting.build_voice_profile(asset).get("gender") if voice_casting.build_voice_profile(asset) else None,
+                    )
+                else:
+                    pitch_shift = max(-12, min(12, int(raw_pitch)))
+                sub_job = {**job, "id": str(uuid.uuid5(uuid.UUID(job["id"]), f"svc-{idx}-{cid}"))}
+                conv = self.engine.convert_singing_voice(sub_job, {
+                    "backend": backend,
+                    "source_audio": slice_path,
+                    "reference_audio": ref_wav,
+                    "model_path": sm.get("model_path", ""),
+                    "index_path": sm.get("index_path", ""),
+                    "pitch_shift": pitch_shift,
+                    "f0_method": sm.get("f0_method", "rmvpe"),
+                    "index_rate": sm.get("index_rate", 0.55),
+                    "protect": sm.get("protect", 0.33),
+                })
+                converted_spans.append({**span, "path": conv["path"]})
+                report_spans.append({
+                    "character_id": cid, "character_name": asset["name"],
+                    "start": span["start"], "end": span["end"],
+                    "backend": backend, "pitch_shift": pitch_shift,
+                    "lyric_count": len(span.get("lyric_ids") or []),
+                })
+            stitched = singing_voice.stitch_vocal_track(vocals_path, converted_spans, total_dur, job_dir / "character_vocals.wav", ffmpeg=ffmpeg)
+            remixed = singing_voice.remix_vocals_with_instrumental(
+                stitched, inst_path, job_dir / "character_master.wav",
+                ffmpeg=ffmpeg,
+                vocal_gain_db=float(options.get("vocal_gain_db", 0.0)),
+                inst_gain_db=float(options.get("inst_gain_db", 0.0)),
+                duration=total_dur if total_dur > 0 else None,
+            )
+            managed_mix = self._managed(project["id"], {"path": remixed, "analysis": media.music_analysis(remixed)}, "audio")
+            managed_vocals = self._managed(project["id"], {"path": stitched}, "audio")
+            return {"prepared": managed_mix, "converted_vocal": managed_vocals, "spans": report_spans}
         if kind == "asset_image":
             asset = project["assets"][target]
             if asset["kind"] == "character":
@@ -941,7 +1121,20 @@ class Studio:
             release_report=release_control.require_ready(project)
             music = media.verify(project["music"]["prepared"]) if project["mode"] == "music" else ""
             result = self.engine.export(job, [media.verify(s["accepted"]) for s in project["shots"]], music)
+            ost_cues = []
+            if project["mode"] in {"dialogue", "silent"} and project.get("ost_palette") and hasattr(self.engine, "ffmpeg"):
+                ost_cues = ost_score.map_shots_to_cues(project["shots"], project.get("storyline") or [], project["ost_palette"])
+                if ost_cues:
+                    total_dur = sum(float(s["duration"]) for s in project["shots"])
+                    job_dir = self.engine.directory(job)
+                    score_wav = job_dir / "ost_score_bed.wav"
+                    scored_mp4 = job_dir / "film_scored.mp4"
+                    ost_score.render_score_bed(ost_cues, total_dur, str(score_wav), ffmpeg=self.engine.ffmpeg)
+                    ost_score.mix_score_into_film(result["path"], str(score_wav), str(scored_mp4), ffmpeg=self.engine.ffmpeg, duck=project["mode"] == "dialogue")
+                    result = {**result, "path": str(scored_mp4)}
             result = self._managed(project["id"], result, "video")
+            if ost_cues:
+                result["ost_cues"] = ost_cues
             manifest = {"schema_version": 2, "project": project, "film": result,'release_quality':release_report}
             target_path = self.project_root(project["id"]) / "production_manifest.json"
             atomic_write_json(str(target_path), manifest)
@@ -990,15 +1183,24 @@ class Studio:
             atomic_write_json(str(self.engine.directory(job)/'conditioning_manifest.json'),manifest)
             image_job = {**job, 'image_size': [1536,864]} if len(shot['incoming']['cast']) > 1 else job
             visible=set(shot['incoming']['cast'])|set(shot['outgoing']['cast'])
-            bindings=[project['assets'][key]['active_lora'] for key in shot['asset_ids'] if project['assets'][key].get('active_lora') and key in visible]
+            active_locations={shot['incoming'].get('location_id'),shot['outgoing'].get('location_id')}
+            bindings=[]
+            for key in shot['asset_ids']:
+                asset_obj=project['assets'].get(key) or {}
+                binding=asset_obj.get('active_lora')
+                if not binding: continue
+                kind=asset_obj.get('kind')
+                if (kind=='character' and key in visible) or (kind=='location' and key in active_locations) or kind=='prop':
+                    bindings.append((kind,binding))
             if bindings:
                 overrides={'use_custom_loras':True,'lora_count':len(bindings)}
-                for index,binding in enumerate(bindings,1):
+                for idx,(kind,binding) in enumerate(bindings,1):
                     if binding['family']!=lora_training.model_family(self.engine.config['image']['unet_name']):
-                        raise ValueError('Character LoRA is incompatible with the selected image model family.')
+                        raise ValueError('Asset LoRA is incompatible with the selected image model family.')
                     media.verify(binding)
-                    overrides.update({f'lora_{index}':binding['name'],f'strength_{index}':binding['strength']})
-                    prompt+='\nIdentity trigger: '+binding['trigger']
+                    overrides.update({f'lora_{idx}':binding['name'],f'strength_{idx}':binding['strength']})
+                    label='Location trigger' if kind=='location' else 'Prop trigger' if kind=='prop' else 'Identity trigger'
+                    prompt+=f'\n{label}: '+binding['trigger']
                 image_job={**image_job,'image_overrides':overrides}
             if job.get("director"):
                 image_job={**image_job,"full_scene_caption":True}
@@ -1106,9 +1308,27 @@ class Studio:
                 p["waiting"] = "Replacement ready. Review this shot; unchanged story beats retain their approvals."
             elif kind == "prepare_music":
                 p["music"]["prepared"] = result
+            elif kind == "generate_ost_theme":
+                palette = ost_score.normalize_palette(p.get("ost_palette") or [])
+                for t in palette:
+                    if t["id"] == target:
+                        t["audio"] = result
+                        p["waiting"] = f"OST theme '{t['name']}' audio ready."
+                        break
+                p["ost_palette"] = palette
             elif kind == "align_music":
                 p["music"]["alignment"] = result
                 p["waiting"] = "Vocal and lyric timing map ready for review. Existing story beats are unchanged until you approve timing and replan."
+            elif kind == "convert_song_vocals":
+                if not p["music"].get("original_prepared") and p["music"].get("prepared"):
+                    p["music"]["original_prepared"] = copy.deepcopy(p["music"]["prepared"])
+                p["music"]["prepared"] = result["prepared"]
+                p["music"]["character_vocals"] = {"converted_vocal": result["converted_vocal"], "spans": result["spans"]}
+                p["music"]["character_vocals_active"] = True
+                for shot in p.get("shots") or []:
+                    shot["audio"] = None
+                names = ", ".join(dict.fromkeys(s["character_name"] for s in result.get("spans", [])))
+                p["waiting"] = f"Song vocals tuned to character voice ({names}) and remixed with the instrumental."
             elif kind == "voice_sample":
                 p["assets"][target]["voice_sample"] = result
                 p["assets"][target]["voice"]["approved"] = False
@@ -1182,7 +1402,7 @@ class Studio:
             if project["mode"] == "dialogue" and asset["kind"] == "character":
                 voice = asset.get("voice") or {}
                 if not voice.get("approved"):
-                    if voice.get("engine") not in {"windows_sapi", "comfy_reference", "local_voxcpm"}:
+                    if voice.get("engine") not in {"windows_sapi", "macos_say", "comfy_reference", "local_voxcpm"}:
                         return "", "", f"Choose a voice or import a voice sample for {asset['name']}."
                     if not asset.get("voice_sample"):
                         return "voice_sample", asset["id"], ""

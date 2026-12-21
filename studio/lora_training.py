@@ -17,7 +17,47 @@ from .comfy import Pending, Uncertain
 FAMILY='flux2_klein_4b'
 BASE='black-forest-labs/FLUX.2-klein-base-4B'
 FAMILIES={FAMILY:BASE,'flux3':'black-forest-labs/flux-3-image-klein-base'}
+TRAINABLE_KINDS=('character','location','prop')
 VIEWS=('neutral portrait, front view','neutral portrait, side view','full body, plain clothes, standing outdoors','medium shot walking in rain, serious expression')
+LOCATION_VIEWS=(
+    'wide establishing view, natural daylight, unpopulated',
+    'reverse angle looking back across the same space, unpopulated',
+    'medium architectural detail view showing landmarks and materials',
+    'atmospheric dusk lighting wide shot of the same location',
+)
+PROP_VIEWS=(
+    'clean front studio view on neutral surface',
+    'three-quarter angle view showing proportions and materials',
+    'macro detail view of textures and craftsmanship',
+    'resting naturally on a weathered table in soft side light',
+)
+
+
+def views_for(asset):
+    kind=(asset or {}).get('kind','character')
+    if kind=='location': return LOCATION_VIEWS
+    if kind=='prop': return PROP_VIEWS
+    return VIEWS
+
+
+def auto_draft_dataset(asset, family=FAMILY, steps=1000, rank=16, resolution=512):
+    """Build a ready-to-review starter LoRA dataset from an approved asset's single-view images."""
+    approved=asset.get('approved') or {}
+    raw_trigger='studio_'+re.sub(r'[^A-Za-z0-9_]+','_',str(asset.get('id') or 'asset')).strip('_')
+    if not re.match(r'^[A-Za-z]',raw_trigger): raw_trigger='studio_'+raw_trigger
+    trigger=raw_trigger[:80]
+    sources=[r for r in approved.get('images',[]) if r.get('role')!='design_sheet'] + list(asset.get('training_images') or [])
+    seen, images = set(), []
+    desc=str(approved.get('description') or asset.get('description') or asset.get('name') or '').strip()[:300]
+    for row in sources:
+        sha=row.get('sha256')
+        if not sha or sha in seen: continue
+        seen.add(sha)
+        role=str(row.get('role') or 'reference').replace('_',' ')
+        images.append({**row,'reviewed':False,'caption':f"{trigger}, {desc}, {role}"[:1900]})
+    min_req = 4 if asset.get('kind') in {'location', 'prop'} else 5
+    return {'family':family if family in FAMILIES else FAMILY,'trigger':trigger,'steps':steps,'rank':rank,
+            'resolution':resolution,'images':images,'ready_count':len(images),'minimum_required':min_req}
 
 
 class TrainingCancelled(Exception):pass
@@ -38,7 +78,7 @@ def settings(data,asset):
     for row in data.get('images',[]):
         path=row.get('path'); source=available.get(path)
         if not source or row.get('reviewed') is not True:
-            raise ValueError('Select individually reviewed single-person training references.')
+            raise ValueError('Select individually reviewed single-subject training references.')
         media.verify(source)
         digest=source['sha256']
         if digest in seen: raise ValueError('Duplicate training images are not allowed.')
@@ -48,11 +88,12 @@ def settings(data,asset):
         with Image.open(path) as image:
             if min(image.size)<256: raise ValueError('Training images must be at least 256 pixels on each side.')
         rows.append({**source,'caption':caption,'reviewed':True}); seen.add(digest)
-    if len(rows)<5 or len(rows)>100:
-        raise ValueError('Select 5–100 unique reviewed images. More varied approved images are preferable to near-duplicates.')
+    min_req = 4 if asset.get('kind') in {'location', 'prop'} else 5
+    if len(rows)<min_req or len(rows)>100:
+        raise ValueError(f'Select {min_req}–100 unique reviewed images. More varied approved images are preferable to near-duplicates.')
     if data.get('reviewed_dataset') is not True:
-        raise ValueError('Confirm the complete dataset has one correct identity and no deformed faces or multi-view sheets.')
-    return {'version':1,'family':family,'base_model':FAMILIES[family],'trigger':trigger,'steps':steps,'rank':rank,
+        raise ValueError('Confirm the complete dataset has one consistent subject/location and no deformed images or multi-view sheets.')
+    return {'version':1,'kind':asset.get('kind','character'),'family':family,'base_model':FAMILIES[family],'trigger':trigger,'steps':steps,'rank':rank,
             'resolution':resolution,'seed':42,'images':rows,'asset_version':asset['approved']['version'],
             'dataset_reviewed':True}
 
@@ -62,17 +103,23 @@ def fingerprint(asset):
 
 
 def config_for(spec,dataset,output,name):
+    from . import platform_utils
     step=spec['steps']
+    rt=platform_utils.lora_runtime_defaults()
+    sample_views=LOCATION_VIEWS if spec.get('kind')=='location' else PROP_VIEWS if spec.get('kind')=='prop' else VIEWS
+    model_cfg={'name_or_path':spec['base_model'],'arch':spec['family'],'low_vram':True}
+    if rt['quantize']:
+        model_cfg.update(quantize=True,quantize_te=True,qtype='qfloat8')
     return {'job':'extension','config':{'name':name,'process':[{'type':'sd_trainer','training_folder':str(output),
-        'device':'cuda:0','trigger_word':spec['trigger'],
+        'device':rt['device'],'trigger_word':spec['trigger'],
         'network':{'type':'lora','linear':spec['rank'],'linear_alpha':spec['rank']},
         'save':{'dtype':'float16','save_every':min(250,step),'max_step_saves_to_keep':2},
         'datasets':[{'folder_path':str(dataset),'caption_ext':'txt','caption_dropout_rate':0.05,'cache_latents_to_disk':True,'resolution':[spec['resolution']]}],
         'train':{'batch_size':1,'steps':step,'gradient_checkpointing':True,'train_unet':True,'train_text_encoder':False,
-                 'noise_scheduler':'flowmatch','timestep_type':'weighted','optimizer':'adamw8bit','lr':0.0001,'dtype':'bf16',
+                 'noise_scheduler':'flowmatch','timestep_type':'weighted','optimizer':rt['optimizer'],'lr':0.0001,'dtype':rt['dtype'],
                  'skip_first_sample':True,'disable_sampling':True},
-        'model':{'name_or_path':spec['base_model'],'arch':spec['family'],'quantize':True,'quantize_te':True,'qtype':'qfloat8','low_vram':True},
-        'sample':{'sampler':'flowmatch','sample_every':min(250,step),'width':512,'height':512,'prompts':[spec['trigger']+', '+v for v in VIEWS],'seed':42,'guidance_scale':4,'sample_steps':20}}]},
+        'model':model_cfg,
+        'sample':{'sampler':'flowmatch','sample_every':min(250,step),'width':512,'height':512,'prompts':[spec['trigger']+', '+v for v in sample_views],'seed':42,'guidance_scale':4,'sample_steps':20}}]},
         'meta':{'name':name,'version':'1.0','studio_dataset':contracts.digest(spec)}}
 
 
@@ -140,7 +187,8 @@ def train(engine,job,asset):
         shutil.copy2(original,dataset/name)
         (dataset/f'{index:03d}.txt').write_text(row['caption'],encoding='utf-8')
     atomic_write_json(str(directory/'dataset_manifest.json'),spec)
-    cfg=config_for(spec,dataset,directory/'output','character_'+job['id'].replace('-',''))
+    prefix=asset.get('kind','character')
+    cfg=config_for(spec,dataset,directory/'output',prefix+'_'+job['id'].replace('-',''))
     paths=require_models(backend,spec['family'])
     model=cfg['config']['process'][0]['model']
     model['name_or_path']=paths['base']
@@ -176,16 +224,27 @@ def evaluate(engine,job,asset,run):
         engine.client.request('/creative_studio/refresh_models',{'categories':['loras']})
     directory=engine.directory(job); checkpoint=directory/'evaluation.json'
     images=json.loads(checkpoint.read_text()) if checkpoint.exists() else []
-    for index,view in enumerate(VIEWS[len(images):],start=len(images)):
+    eval_views=views_for(asset)
+    kind=asset.get('kind','character')
+    size=[1024,576] if kind=='location' else [768,768]
+    for index,view in enumerate(eval_views[len(images):],start=len(images)):
         child={**job,'id':str(uuid.uuid5(uuid.UUID(job['id']),str(index))),
-               'image_overrides':{'use_custom_loras':True,'lora_count':1,'lora_1':relative.as_posix(),'strength_1':0.8},'image_size':[768,768],'full_scene_caption':True}
-        prompt=(f"A photographic single-subject evaluation image of {run['trigger']}: {asset['approved']['description']}. "
-                f"The requested framing and action are: {view}. The trained individual is the only main subject in the frame. "
-                "Natural facial anatomy and the same recognizable identity are visible, with relaxed closed lips and a serious expression. "
-                "Soft natural illumination reveals facial structure without harsh shadows. The background is uncluttered and visually separate from the subject. "
-                "The profile view shows only a single side of one head, not multiple views; the full-body view includes the complete body and feet. "
-                "For the rainy walking view, the background is a quiet outdoor lane with wet pavement and diffuse daylight. "
-                "Clothing belongs to this individual, with clear fabric texture and natural proportions. No text, collage, duplicated people or additional faces are present.")
+               'image_overrides':{'use_custom_loras':True,'lora_count':1,'lora_1':relative.as_posix(),'strength_1':0.8},'image_size':size,'full_scene_caption':True}
+        if kind=='location':
+            prompt=(f"A photographic architectural evaluation image of {run['trigger']}: {asset['approved']['description']}. "
+                    f"Camera angle and lighting: {view}. Preserve exact architecture, landmarks, doors, windows, layout, materials and colors. "
+                    "Keep the location unpopulated. No people, text, labels, collage or split panels.")
+        elif kind=='prop':
+            prompt=(f"A photographic prop evaluation image of {run['trigger']}: {asset['approved']['description']}. "
+                    f"Framing: {view}. Preserve exact shape, proportions, markings, colors and material finish. No text labels, hands, collage or duplicates.")
+        else:
+            prompt=(f"A photographic single-subject evaluation image of {run['trigger']}: {asset['approved']['description']}. "
+                    f"The requested framing and action are: {view}. The trained individual is the only main subject in the frame. "
+                    "Natural facial anatomy and the same recognizable identity are visible, with relaxed closed lips and a serious expression. "
+                    "Soft natural illumination reveals facial structure without harsh shadows. The background is uncluttered and visually separate from the subject. "
+                    "The profile view shows only a single side of one head, not multiple views; the full-body view includes the complete body and feet. "
+                    "For the rainy walking view, the background is a quiet outdoor lane with wet pavement and diffuse daylight. "
+                    "Clothing belongs to this individual, with clear fabric texture and natural proportions. No text, collage, duplicated people or additional faces are present.")
         image=engine.image(child,prompt,[],seed=1000+index)
         images.append({**media.import_file(engine.directory(job).parents[1],image['path'],'image'),'test':view,'seed':1000+index,'lora_bindings':image.get('lora_bindings',[])})
         atomic_write_json(str(checkpoint),images)
@@ -203,7 +262,7 @@ def model_family(name):
 def publish(config,asset,run):
     evaluation=run.get('evaluation') or {}
     if run['steps']<200: raise ValueError('Short smoke-test training runs cannot be published. Train at least 200 steps and evaluate the result.')
-    if len(evaluation.get('images',[]))!=len(VIEWS) or evaluation.get('weights_sha256')!=run['weights']['sha256']:
+    if len(evaluation.get('images',[]))!=len(views_for(asset)) or evaluation.get('weights_sha256')!=run['weights']['sha256']:
         raise ValueError('Complete and review all four held-out evaluation images before publishing.')
     if evaluation.get('adapter_graph_verified') is not True:
         raise ValueError('LoRA loading was not verified in the evaluation graphs. Rerun evaluation; image generation alone is not an adapter test.')
@@ -217,4 +276,4 @@ def publish(config,asset,run):
     relative=Path('CreativeStudio')/'published'/asset['id']/(run['job_id']+'.safetensors')
     dest=root/relative; dest.parent.mkdir(parents=True,exist_ok=True)
     shutil.copy2(weights['path'],dest)
-    return {**weights,'path':str(dest),'name':relative.as_posix(),'trigger':run['trigger'],'job_id':run['job_id'],'model':evaluation['model'],'strength':0.8}
+    return {**weights,'kind':asset.get('kind','character'),'path':str(dest),'name':relative.as_posix(),'trigger':run['trigger'],'job_id':run['job_id'],'model':evaluation['model'],'strength':0.8}

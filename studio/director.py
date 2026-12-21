@@ -13,7 +13,7 @@ from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review
-from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender
+from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender, ost_score
 
 
 def basis(project):
@@ -1276,6 +1276,15 @@ def run(studio, job):
         elapsed += shot["duration"]
     music = media.verify(project["music"]["prepared"]) if project["mode"]=="music" else ""
     output = engine.export(job, clips, music)
+    ost_cues = []
+    if project["mode"] in {"dialogue", "silent"} and project.get("ost_palette") and hasattr(engine, "ffmpeg"):
+        ost_cues = ost_score.map_shots_to_cues(state["shots"], state.get("rows") or [], project["ost_palette"])
+        if ost_cues:
+            score_wav = directory / "ost_score_bed.wav"
+            scored_mp4 = directory / "film_scored.mp4"
+            ost_score.render_score_bed(ost_cues, elapsed, str(score_wav), ffmpeg=engine.ffmpeg)
+            ost_score.mix_score_into_film(output["path"], str(score_wav), str(scored_mp4), ffmpeg=engine.ffmpeg, duck=project["mode"] == "dialogue")
+            output = {**output, "path": str(scored_mp4)}
     if state.get("titles"):
         output = typography.composite_titles(engine,job,output,state["titles"])
     if hasattr(engine,"ffprobe"):
@@ -1285,7 +1294,7 @@ def run(studio, job):
             if abs(float(track.get("duration",0))-elapsed)>0.15:
                 raise ValueError("Assembled "+kind+" track does not match the director timeline.")
     film = studio._managed(project["id"], output, "video")
-    return {**summary("Full cut ready for your final picture and sound review."), "timeline":timeline, "film":film}
+    return {**summary("Full cut ready for your final picture and sound review."), "timeline":timeline, "film":film, "ost_cues":ost_cues}
 
 
 def apply_recheck(state,row,candidate,result,shot):
