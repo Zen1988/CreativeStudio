@@ -5,7 +5,7 @@ import math
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from . import contracts
+from . import contracts, voice_gender
 
 TIME = re.compile(r"^\[?(?:(\d+):)?(\d{1,2}):(\d{2}(?:\.\d+)?)\]?(.*)$")
 
@@ -208,6 +208,8 @@ def validate(mapping, duration):
         start,end = float(line["start"]),float(line["end"])
         if not (math.isfinite(start) and math.isfinite(end) and 0<=start<end<=duration+.05 and start>=previous):
             raise ValueError(f"Review timing for {line['id']}: line times must increase and fit within the music.")
+        if "vocal_gender" in line and line["vocal_gender"] is not None:
+            line["vocal_gender"] = voice_gender.normalize_gender(line["vocal_gender"])
         previous = start
     if not seen:
         raise ValueError("The alignment has no timed lyric lines.")
@@ -254,15 +256,19 @@ def timed_slots(project):
 
 
 def annotate_slots(cuts,mapping):
-    """Attach overlapping lyrics and vocal sections without changing the supplied cuts."""
+    """Attach overlapping lyrics, vocal state and detected vocal gender without changing the supplied cuts."""
     slots = []
     for index,(start,end) in enumerate(zip(cuts,cuts[1:])):
         left,right = start/24,end/24
         lyrics = [line for line in mapping["lines"] if min(right,line["end"])-max(left,line["start"])>.1]
         sections = [row for row in mapping.get("sections",[]) if min(right,row["end"])-max(left,row["start"])>.1]
         overlap = sum(max(0,min(right,row["end"])-max(left,row["start"])) for row in mapping.get("vocal_segments",[]))
-        slots.append({"id": f"shot_{index+1:03d}", "start": left, "duration": (end-start)/24,
+        slot = {"id": f"shot_{index+1:03d}", "start": left, "duration": (end-start)/24,
             "lyric_ids": [row["id"] for row in lyrics], "lyric_text": " / ".join(row["text"] for row in lyrics),
             "song_sections": list(dict.fromkeys(row["label"] for row in sections)),
-            "vocal_state": "vocals" if lyrics or overlap>.25 else "instrumental_candidate"})
+            "vocal_state": "vocals" if lyrics or overlap>.25 else "instrumental_candidate"}
+        vocal_gender = voice_gender.summarize_slot_gender(lyrics)
+        if vocal_gender != "unknown":
+            slot["vocal_gender"] = vocal_gender
+        slots.append(slot)
     return slots

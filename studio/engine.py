@@ -57,6 +57,8 @@ class LiveEngine:
     maps_production = True
     supports_storyline = True
     auto_recovery = True
+    refines_failed_plans = True
+    checks_voice_gender = True
     requires_single_view_references = True
     def __init__(self, root: Path, config: dict) -> None:
         self.root, self.config = root, {**config, "llm_python":config.get("llm_python") or sys.executable}
@@ -525,6 +527,7 @@ class LiveEngine:
         request = {"source": path,"audio_sha256":source["sha256"],"lyrics":specification["lyrics"],
             "language":job["payload"]["options"].get("language", "auto"),"ffmpeg":self.ffmpeg,
             "demucs_model":str(weights),"whisper_model":str(whisper),
+            "voice_gender_model":str(settings.get("voice_gender_model") or ""),
             "cache":str(self.root/"projects"/job["project_id"]/"audio_analysis"/cache_key)}
         self.client.request("/free", {"unload_models":True,"free_memory":True})
         atomic_write_json(str(directory/"song_request.json"),request)

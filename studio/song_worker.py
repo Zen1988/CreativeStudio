@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from studio.atomic_write import atomic_write_json
-from studio import music_map
+from studio import music_map, voice_gender
 
 
 def progress(path, stage, done=0, total=0):
@@ -207,6 +207,8 @@ def main():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    progress(report,"Analyzing vocal gender on isolated stem",duration,duration)
+    voice_gender.annotate_lyric_genders(str(vocal_file),aligned,model_path=request.get("voice_gender_model") or None)
     sections = music_map.sections_from_lines(aligned,duration,activity)
     versions = {}
     for name in ("stable-ts","openai-whisper","demucs"):

@@ -13,7 +13,7 @@ from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review
-from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap
+from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender
 
 
 def basis(project):
@@ -657,14 +657,19 @@ def screening(directory, job):
     session.update(saved=True, passed=sum(bool(t.get("video_pass")) for t in takes.values()),
                    total=len(state["shots"] or state["rows"]))
     session["production_bible"] = state.get("production_bible",{})
+    session["plan_adaptations"] = state.get("plan_adaptations",[])
     session["batch"] = [{"id":key,"phase":("Planning","Render","Review")[dispatch.phase(takes.get(key,{}))],
                          "repair":bool(takes.get(key,{}).get("recovery") or takes.get(key,{}).get("priority"))}
                         for key in state.get("batch",[])]
     session["plans"] = {}
     for index,shot in enumerate(state["shots"]):
         row = state["rows"][index] if index<len(state["rows"]) else {}
+        s_num, s_ext = plan_doctor.scene_identity(shot, row, index)
+        s_label = shot.get("scene_label") or row.get("scene_label") or plan_doctor.scene_label(s_num, s_ext)
         session["plans"][shot["id"]] = {**(shot.get("scene_plan") or row.get("scene_plan") or {}),
-            "duration":shot["duration"],"lyrics":row.get("lyric_text",""),"summary":row.get("summary","")}
+            "duration":shot["duration"],"lyrics":row.get("lyric_text",""),"summary":row.get("summary",""),
+            "scene_number":s_num,"extension_index":s_ext,"scene_label":s_label,
+            "scene_parts":shot.get("scene_parts") or row.get("scene_parts") or (row.get("scene_bible") or {}).get("parts") or 1}
     for r in state["reviews"]:
         digest = r.get("sha256","")
         if r["stage"] != "video" or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
@@ -753,7 +758,8 @@ def run(studio, job):
         return {"basis":job["payload"]["basis"], "job":job["id"], "message":message,
                 "brief":state["brief"], "direction":state.get("direction"), "completed":completed,
                 "total":total, "models":state["models"], "reviews":state["reviews"], "edits":state.get("edits",{}),
-                "observations":state.get("observations",{}),"production_bible":state.get("production_bible",{})}
+                "observations":state.get("observations",{}),"production_bible":state.get("production_bible",{}),
+                "plan_adaptations":state.get("plan_adaptations",[])}
 
     family, target = "planner", ""
     try:
@@ -807,6 +813,9 @@ def run(studio, job):
             shots = studio.initialize_shots(result["shots"])
             state["shots"] += shots[len(state["shots"]):]
             advance()
+        if getattr(engine,"refines_failed_plans",False) is True and state["shots"] and not state["takes"]:
+            if plan_doctor.audit_before_render(engine, child(job,"plan-audit"), project, state, progress):
+                advance()
         studio.validate_voice_and_mode(project)
         if project["mode"] == "music":
             length = sum(s["duration"] for s in project["shots"])
@@ -911,6 +920,10 @@ def run(studio, job):
                 row_plan = (state["rows"][index].get("scene_plan") if index < len(state["rows"]) else None)
                 if scene_blueprint.has_scene_plan(row_plan):
                     directed["scene_plan"] = copy.deepcopy(row_plan)
+            if index < len(state["rows"]):
+                for vkey in ("vocal_gender", "voice_exception"):
+                    if not directed.get(vkey) and state["rows"][index].get(vkey):
+                        directed[vkey] = copy.deepcopy(state["rows"][index][vkey])
             if take.get("composition_reference"):
                 directed["composition_reference"] = take["composition_reference"]
             directed["body_restage"] = take.get("body_restage",False)
@@ -926,7 +939,8 @@ def run(studio, job):
             # Repeating the scene description here can reveal its ending early.
             arranged = bool(state["rows"] and state["rows"][index].get("directed_action"))
             if scene and not arranged and guide.get("parts",1)>1:
-                directed["motion_prompt"] += f"\nScene {scene['name']}, part {guide['part']} of {guide['parts']}. Perform only this part of the action."
+                ext_note = f"Extension {guide['part']-1}, " if guide.get("part",1)>1 else ""
+                directed["motion_prompt"] += f"\nScene {scene['name']} ({ext_note}part {guide['part']} of {guide['parts']}). Perform only this part of the action."
             elif scene and not arranged:
                 directed["image_prompt"] += "\nScene bible: "+bible.scene_direction(scene)
                 directed["motion_prompt"] += "\nScene bible: "+bible.scene_direction(scene)
@@ -1160,6 +1174,16 @@ def run(studio, job):
                     target, family = prior, "video"
                     exhausted(target,family,take["repair"])
                 advance()
+            if getattr(engine,"refines_failed_plans",False) is True:
+                diagnosis = plan_doctor.diagnose_failures(state,index,approved,family)
+                if diagnosis and diagnosis["action"]=="split":
+                    progress(f"{target} · splitting overloaded shot into 2 simpler scenes")
+                    plan_doctor.split_shot(engine,child(job,f"adapt-split-{target}-{len(state['reviews'])}"),project,state,index,diagnosis)
+                    advance()
+                elif diagnosis and diagnosis["action"]=="enrich":
+                    progress(f"{target} · enriching weak prompt with concrete visual detail")
+                    plan_doctor.enrich_shot(engine,child(job,f"adapt-enrich-{target}-{len(state['reviews'])}"),project,state,index,diagnosis)
+                    state["reviews"][-1]["applied_correction"] = "Enriched shot prompt. "+state["reviews"][-1]["applied_correction"]
             if attempt+1 >= limit:
                 exhausted(target,family,outcome["evidence"]+" Next step: "+state["reviews"][-1]["applied_correction"])
             advance()
@@ -1193,11 +1217,22 @@ def run(studio, job):
         if hasattr(engine,"review_cut"):
             for index,pair in edit_continuity.pending(state):
                 screen_cut(index,pair)
-        for index,shot in enumerate(project["shots"]):
+        for index,shot in enumerate(list(project["shots"])):
             target = shot["id"]
             item = state["takes"].get(target,{})
-            if item.pop("deferred",None):
+            deferred = item.pop("deferred",None)
+            if deferred:
                 prepare_recovery(item,shot,project,index)
+                if getattr(engine,"refines_failed_plans",False) is True:
+                    assets_for_shot = {k:project["assets"][k]["approved"] for k in shot["asset_ids"] if project["assets"].get(k,{}).get("approved")}
+                    diagnosis = plan_doctor.diagnose_failures(state,index,assets_for_shot,deferred.get("family","video"))
+                    if diagnosis and diagnosis["action"]=="split":
+                        progress(f"{target} · splitting deferred shot into 2 simpler scenes for recovery")
+                        plan_doctor.split_shot(engine,child(job,f"recover-split-{target}-{len(state['reviews'])}"),project,state,index,diagnosis)
+                        advance()
+                    elif diagnosis and diagnosis["action"]=="enrich":
+                        progress(f"{target} · enriching deferred shot prompt before recovery")
+                        plan_doctor.enrich_shot(engine,child(job,f"recover-enrich-{target}-{len(state['reviews'])}"),project,state,index,diagnosis)
                 progress(target+" · starting automatic repair")
                 advance()
         for target,item in state["takes"].items():
@@ -1232,7 +1267,11 @@ def run(studio, job):
             if report["nonblack"]:
                 raise ValueError(f"{shot['id']} has a nonblack frame at {report['first_bad']} before titles.")
         beat = state["rows"][i] if state["rows"] else {}
-        timeline.append({"id":shot["id"], "start":elapsed, "duration":shot["duration"],
+        s_num, s_ext = plan_doctor.scene_identity(shot, beat, i)
+        s_label = shot.get("scene_label") or beat.get("scene_label") or plan_doctor.scene_label(s_num, s_ext)
+        timeline.append({"id":shot["id"], "scene_number":s_num, "extension_index":s_ext, "scene_label":s_label,
+                         "scene_parts":shot.get("scene_parts") or beat.get("scene_parts") or (beat.get("scene_bible") or {}).get("parts") or 1,
+                         "start":elapsed, "duration":shot["duration"],
                          "summary":beat.get("summary",shot["motion_prompt"])})
         elapsed += shot["duration"]
     music = media.verify(project["music"]["prepared"]) if project["mode"]=="music" else ""
@@ -1579,6 +1618,22 @@ def check_take(engine, job, shot, project, take, family, previous):
     angle = visual_review.special_angle({**shot, "scene_plan": plan_for_review})
     if angle:
         spec["special_angle"] = angle
+    row_for_review = project.get("storyline")[index] if index < len(project.get("storyline") or []) else None
+    voice_model = (getattr(engine, "config", None) or {}).get("music_analysis", {}).get("voice_gender_model") or None
+    audio_path = (take.get("audio") or {}).get("path") if isinstance(take.get("audio"), dict) else None
+    if temporal:
+        detected_audio_gender = None
+        if (not shot.get("vocal_gender") and not (row_for_review or {}).get("vocal_gender")
+                and getattr(engine, "checks_voice_gender", False) is True and audio_path):
+            try:
+                detected = voice_gender.classify_wav(audio_path, model_path=voice_model)
+                if detected.get("gender") in voice_gender.BINARY_GENDERS and float(detected.get("confidence") or 0) >= 0.72:
+                    detected_audio_gender = detected["gender"]
+            except (OSError, ValueError):
+                detected_audio_gender = None
+        vcontract = voice_gender.shot_voice_contract(shot, assets, row=row_for_review, audio_gender=detected_audio_gender)
+        if vcontract:
+            spec["voice_contract"] = vcontract
     spec["shot_rules"] = shot_conditioning.direction_rules(shot,assets)
     if not temporal:
         spec["subsequent_motion"] = spec.pop("motion_prompt")
@@ -1590,6 +1645,20 @@ def check_take(engine, job, shot, project, take, family, previous):
     if any(r.get("role")=="identity_photo" for r in references):
         spec["match_photo"] = True
     result = inspect(engine,job,images,spec,temporal)
+    if temporal and getattr(engine, "checks_voice_gender", False) is True and audio_path:
+        try:
+            mismatch = voice_gender.verify_audio_gender(shot, assets, audio_path, row=row_for_review, model_path=voice_model)
+        except (OSError, ValueError):
+            mismatch = None
+        if mismatch:
+            result.setdefault("checks", {})["voice_gender_match"] = "fail"
+            result["decision"] = "fail"
+            result["findings"] = {**result.get("findings", {}), "voice_gender_match": mismatch["reason"]}
+            result["evidence"] = (result.get("evidence", "") + " " + mismatch["reason"]).strip()
+            result["correction"] = (
+                (result.get("correction", "") + " ").strip()
+                + f"Match the {mismatch['expected_gender']} character's voice (or add an explicit scripted voice exception if intentional)."
+            ).strip()
     if absence and "identity_drift" in scan.get("confirm",{}) and result["checks"].get("cast")=="pass":
         # Both the blind inventory and the main review verified an empty set.
         result["checks"]["confirm_identity_drift"] = "pass"

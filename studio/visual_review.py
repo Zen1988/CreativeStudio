@@ -204,6 +204,34 @@ def instructions(spec, temporal):
             "extra/missing limbs. For animals verify natural paw/leg/tail count and joint orientation. Cite visible "
             "hands/limbs (or state clearly that hands are occluded/out of frame while visible limbs are intact — pass "
             "when all visible anatomy is error-free).")
+    if temporal and spec.get("voice_contract"):
+        vc = spec["voice_contract"]
+        if vc.get("mode") == "scripted_exception":
+            rules["voice_gender_match"] = (
+                f"Scripted voice exception ({vc.get('voice_exception')}): an intentional vocal-to-appearance contrast "
+                "is directed here. Verify the scripted character performs naturally as directed and do NOT fail the "
+                "intentional voice/gender contrast."
+            )
+        elif vc.get("mode") == "match_singer":
+            eligible = ", ".join(vc.get("eligible_singers") or [])
+            non_singers = ", ".join(vc.get("non_singing_cast") or [])
+            opp_part = (
+                f" Reject if any opposite-gender character ({non_singers}) visibly sings, opens mouth to sing, or lip-syncs."
+                if non_singers else ""
+            )
+            rules["voice_gender_match"] = (
+                f"The singing/speaking audio in this shot is {vc['vocal_gender']}. Verify that ONLY the matching "
+                f"{vc['vocal_gender']} character(s) ({eligible}) visibly sing or lip-sync (or nobody sings during off-screen audio)."
+                + opp_part + " Cite visible mouth/singing evidence and frame numbers."
+            )
+        elif vc.get("mode") == "offscreen_vocal":
+            non_singers = ", ".join(vc.get("non_singing_cast") or [])
+            rules["voice_gender_match"] = (
+                f"The singing/speaking audio in this shot is {vc['vocal_gender']}, while only opposite-gender character(s) "
+                f"({non_singers}) are on screen and NO contrasting-voice exception is scripted. Verify that {non_singers} "
+                "keep their lips closed (acting/listening to off-screen vocal) and strictly REJECT if they visibly sing, "
+                "open mouth to sing, or lip-sync to the opposite-gender voice. Cite visible mouth state and frame numbers."
+            )
     if temporal:
         rules["action_completion"] = (
             "Compare the original scripted action in order to the blind observations and actual candidate frames. "

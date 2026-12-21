@@ -241,6 +241,12 @@ class Studio:
                         if row["start"] != float(edit["start"]) or row["end"] != float(edit["end"]):
                             row.update(start=float(edit["start"]),end=float(edit["end"]),source="human_timing_edit",word_times_stale=True)
                             row["review_flags"] = [flag for flag in row.get("review_flags",[]) if flag not in {"collapsed_lyric_timing","zero_duration","no_acoustic_word_anchor"}]
+                        if "vocal_gender" in edit and edit["vocal_gender"] is not None:
+                            updated_gender = str(edit["vocal_gender"]).strip().lower()
+                            if updated_gender and updated_gender != str(row.get("vocal_gender") or "").strip().lower():
+                                row["vocal_gender"] = updated_gender
+                                row["vocal_gender_source"] = "human_vocal_edit"
+                                row["review_flags"] = [flag for flag in row.get("review_flags",[]) if flag != "verify_vocal_gender"]
                 if "sections" in data:
                     edits = {row["id"]: row for row in data["sections"]}
                     if set(edits) != {row["id"] for row in mapping["sections"]}:

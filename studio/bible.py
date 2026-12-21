@@ -424,6 +424,12 @@ def scene_for(project, index):
     return scene
 
 
+def scene_label(number, extension_index=0):
+    """Format a canonical scene label: 'Scene 1', 'Scene 1 Extension 1', 'Scene 1 Extension 2'."""
+    ext = max(0, int(extension_index or 0))
+    return f"Scene {number}" if ext == 0 else f"Scene {number} Extension {ext}"
+
+
 def assign_scenes(project, slots):
     scenes = project.get("bible",{}).get("scenes",{})
     ids = {a["name"]:k for k,a in project["assets"].items()}
@@ -434,9 +440,12 @@ def assign_scenes(project, slots):
             continue
         part = slot.pop("part",1)
         parts = slot.pop("parts",1)
+        ext = max(0, int(part) - 1)
+        label = scene_label(number, ext)
         fields = scene["fields"]
         plan = scene.get("scene_plan") or scene_blueprint.from_bible_fields(fields)
         guide = {"name":scene["name"],"number":number,"part":part,"parts":parts,
+                 "extension_index":ext,"label":label,
                  "direction":fields,"scene_plan":plan,"has_picture":bool(scene.get("image")) and part==1}
         if "location" in fields:
             guide["location_id"] = ids[fields["location"]]
@@ -444,6 +453,10 @@ def assign_scenes(project, slots):
             guide["cast"] = [ids[n.strip()] for n in re.split("[,，]",fields["cast"]) if n.strip()]
         guide["props"] = [ids[n.strip()] for n in re.split("[,，]",fields.get("props","")) if n.strip()]
         slot["scene_bible"] = guide
+        slot["scene_number"] = str(number)
+        slot["extension_index"] = ext
+        slot["scene_parts"] = int(parts)
+        slot["scene_label"] = label
     assigned = {s["scene_bible"]["number"] for s in slots if "scene_bible" in s}
     for number in scenes:
         if number not in assigned:

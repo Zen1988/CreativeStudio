@@ -50,6 +50,7 @@
   "music_analysis": {
     "python": "",
     "demucs_model": "",
-    "whisper_model": ""
+    "whisper_model": "",
+    "voice_gender_model": ""
   }
 }

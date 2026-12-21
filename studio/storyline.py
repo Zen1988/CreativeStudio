@@ -282,7 +282,8 @@ def _prompt(project, slots, extra=None):
             "Select at most four visual assets including the location and visible cast. Use empty cast for unpeopled shots. "
             "Use new_scene for the first shot or a changed place/cast; cut or continue only in the same place with the same cast. "
             "Visible cast includes animals and shadow characters, not just humans. Do not reference a missing/offscreen character as though visible. "
-            "For music: follow the actual lyric_text, lyric_ids, song_sections and vocal_state attached to each timed slot. "
+            "For music: follow the actual lyric_text, lyric_ids, song_sections, vocal_state and vocal_gender attached to each timed slot. "
+            "Vocal-gender rule: when vocal_gender is female, any visibly singing or lip-syncing character MUST be female; when male, MUST be male — UNLESS the script explicitly specifies an intentional voice contrast (such as a mustachioed male with a super soft voice). If an opposite-gender character appears on screen during a vocal without a scripted exception, stage them listening/reacting with closed lips (off-screen vocal). "
             "Match each lyric's narrative event at its actual sung time; do not move a later verse event into an earlier verse. "
             "Use instrumental slots for establishing imagery, transitions or deliberate story development without inventing sung words. "
             "The previous storyline is a plot guide: preserve useful story beats but retime/reframe them to the song. "
@@ -458,6 +459,9 @@ def _carry_scene_plans(shots, rows):
             if any(plan.get(k) for k in ("camera", "look", "atmosphere", "continuity")):
                 shot["image_prompt"] = scene_blueprint.merge_prompt(shot["image_prompt"], plan, temporal=False)
                 shot["motion_prompt"] = scene_blueprint.merge_prompt(shot["motion_prompt"], plan, temporal=True)
+        for key in ("vocal_gender", "voice_exception", "scene_number", "extension_index", "scene_parts", "scene_label"):
+            if key in row and row.get(key) is not None and row.get(key) != "":
+                shot[key] = copy.deepcopy(row[key])
     return shots
 
 
@@ -522,6 +526,7 @@ def _detailed(engine, job, project, size):
         "mechanisms stores operating states of selected props/mechanisms, such as a telephone ringing. "
         "Use optional entity_states for statuses such as a character being missing or offscreen; do not put characters in mechanisms. "
         "Use outfits/positions only for visible cast and held_props only for selected props. Omit empty entity_states. "
+        "When a shot carries vocal_gender (female or male), only a matching-gender character may visibly sing/lip-sync unless a contrasting-voice exception is explicitly scripted; keep opposite-gender characters' lips closed. "
         "In music/silent mode dialogue must be []. Use the same approved body, outfit, species, props and landmarks.")
     start = len(shots)
     key = f"details_{start}" + (f"_size_{size}" if size < 4 else "")

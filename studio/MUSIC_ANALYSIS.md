@@ -12,13 +12,19 @@ are not imported. Override paths in `music_analysis` in Studio configuration:
 {"music_analysis": {
   "python": "C:/path/to/ComfyUI/.venv/Scripts/python.exe",
   "demucs_model": "C:/path/to/04573f0d.safetensors",
-  "whisper_model": "C:/path/to/large-v3.pt"
+  "whisper_model": "C:/path/to/large-v3.pt",
+  "voice_gender_model": ""
 }}
 ```
 
 The isolated worker runs on the serialized Studio GPU queue and releases model
 memory when it exits. Vocal stems and raw alignments are cached under the project
 `audio_analysis` directory; logs and real phase progress are in each job folder.
+Each aligned lyric line is also tagged with `vocal_gender` (`female`, `male`,
+`duet`, or `uncertain`) using either a pinned local HuggingFace audio classifier
+(`voice_gender_model`, offline only) or the built-in acoustic pitch/formant
+analyzer on the isolated vocal stem. Ambiguous lines are flagged for review so
+you can confirm or override the singer gender before planning.
 Supplied timestamps split the song into anchored windows. Unreliable alignments
 are checked against acoustic word transcription; reliable existing timing is
 preserved across repeated refrains to avoid jumps into a later chorus.

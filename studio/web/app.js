@@ -1,7 +1,7 @@
 const token = document.querySelector('meta[name=studio-token]').content;
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const musicFlag = flag => ({low_word_probability:'Weak match to sung words',limited_vocal_activity_overlap:'Little detected vocal activity in this interval',collapsed_lyric_timing:'Too much text in a very short interval',no_acoustic_word_anchor:'Could not locate matching sung words',zero_duration:'Missing line duration',verify_line_edges:'Check the start and end of this line'}[flag]||flag);
+const musicFlag = flag => ({low_word_probability:'Weak match to sung words',limited_vocal_activity_overlap:'Little detected vocal activity in this interval',collapsed_lyric_timing:'Too much text in a very short interval',no_acoustic_word_anchor:'Could not locate matching sung words',zero_duration:'Missing line duration',verify_line_edges:'Check the start and end of this line',verify_vocal_gender:'Check whether this vocal line is female, male, or duet'}[flag]||flag);
 let current = null, revision = 0, lastDrawn = 0;
 let submittedJob = null;
 let renderedProject = null;
@@ -79,12 +79,30 @@ async function projects(){
   $('#projects').value=current;
   if(current)$('#newProject').open=false;
 }
-const shotLabel=id=>String(id||'').replace(/^shot_0*(\d+)$/i,'Shot $1');
+const shotLabel=id=>{
+  const s=String(id||'');
+  const ext=s.match(/^shot_0*(\d+)_ext(\d+)$/i);
+  if(ext)return `Scene ${ext[1]} Extension ${ext[2]}`;
+  return s.replace(/^shot_0*(\d+)$/i,'Shot $1');
+};
+const sceneHeading=(row,fallbackIndex=0)=>{
+  if(row?.scene_label)return row.scene_label;
+  if(row?.scene_bible?.label)return row.scene_bible.label;
+  if(row?.scene_bible?.number){
+    const ext=Math.max(0,Number(row.scene_bible.extension_index??((row.scene_bible.part||1)-1)));
+    return ext?`Scene ${row.scene_bible.number} Extension ${ext}`:`Scene ${row.scene_bible.number}`;
+  }
+  if(row?.scene_number){
+    const ext=Math.max(0,Number(row.extension_index||0));
+    return ext?`Scene ${row.scene_number} Extension ${ext}`:`Scene ${row.scene_number}`;
+  }
+  return `Scene ${fallbackIndex+1}`;
+};
 const verdict=r=>({pass:'Passed',repair:'Needs repair',pending:'Awaiting review',uncertain:'Needs review'}[r.decision]||'Needs review');
 function takePlan(session,clip){
   const plan=session.plans?.[clip.id]||{}, b=clip.blocking||{};
   const route=session.production_bible?.routes?.[clip.id];
-  const rows=[['Story',plan.story||plan.summary],['Lyric cue',plan.lyrics],['Beat',plan.beat],['Mood on screen',b.mood],
+  const rows=[['Scene',plan.scene_label],['Story',plan.story||plan.summary],['Lyric cue',plan.lyrics],['Beat',plan.beat],['Mood on screen',b.mood],
     ['Camera & angle',b.framing||plan.camera],['Camera movement',b.camera_move],['Screen direction',b.axis],
     ['Look & lighting',b.light||plan.look],['Atmosphere',b.air||plan.atmosphere],
     ['Opening',b.opening||b.entry],['Performance',b.movement],['Exit',b.exit||plan.continuity]].filter(([,v])=>v);
@@ -115,10 +133,29 @@ function showBibleAddendum(book){
   });
   $('#bibleNotes').innerHTML='<p class="muted">Director inferences for this cut only. Published Bible entries stay unchanged.</p>'+cards.join('');
 }
+function showPlanAdaptations(items){
+  const panel=$('#planAdaptations'), body=$('#planAdaptationsBody');
+  if(!panel||!body)return;
+  const list=Array.isArray(items)?items:[];
+  panel.hidden=!list.length;
+  if(!list.length)return;
+  const version=JSON.stringify(list);
+  if(panel.lastVersion===version)return;
+  panel.lastVersion=version;
+  body.innerHTML=list.map(item=>{
+    const src=item.source_label||shotLabel(item.shot_id);
+    const targets=(item.new_labels?.length?item.new_labels:item.new_ids.map(shotLabel)).join(' + ');
+    const action=item.kind==='split'
+      ?`Split ${src} → ${targets}${item.durations?` (${item.durations.map(d=>d+'s').join(' + ')})`:''}`
+      :`Enriched prompt for ${src}`;
+    return `<p><b>${esc(action)}</b>${item.failed_checks?.length?` · <small>${esc(item.failed_checks.join(', '))}</small>`:''}<br>${esc(item.diagnosis||item.reason)}</p>`;
+  }).join('');
+}
 function showScreening(p){
   const session=p.screening, panel=$('#screening');
   if(!session||!panel)return;
   showBibleAddendum(session.production_bible);
+  showPlanAdaptations(session.plan_adaptations);
   const interrupted=['failed','uncertain'].includes(session.status);
   const stage=session.status==='completed'?(p.director?.issue?.replacement?'Replacement ready for review':p.director?.issue?'Director needs your input':'Cut finished'):
     session.progress?.stage||'Preparing the cut';
@@ -215,7 +252,7 @@ function musicSequence(rows){
     <p>${esc(last.g.direction.motion)}</p>
     <details><summary>View scenes, lyrics and timing</summary>
     <div class="sequenceList">${groups.map(({g,start,end,sections,lyrics,actions})=>`<article>
-      <div><b>${esc(g.number)} · ${esc(g.name)}</b><br><small>${time(start)}–${time(end)} · ${actions.length} clip${actions.length>1?'s':''}</small></div>
+      <div><b>Scene ${esc(g.number)} · ${esc(g.name)}</b><br><small>${time(start)}–${time(end)} · ${actions.length>1?`Scene ${esc(g.number)} + ${actions.length-1} extension${actions.length>2?'s':''}`:'1 clip'}</small></div>
       <div>${esc(g.direction.motion)}<br><small>${esc([...sections].join(' · '))}</small></div>
       <div>${esc([...lyrics.values()].join(' / ')||'Instrumental')}</div></article>`).join('')}</div></details>
     <p>Direct and render full film uses this sequence. Individual clip approval is optional in director mode.</p></div>`;
@@ -242,6 +279,7 @@ function directorPanel(p){
     html=`<section class="director"><div class="row"><h2>Film director</h2></div>
       <div id="screening"><div id="screeningStatus" role="status"></div>
       <details id="bibleAddendum" hidden><summary>Production Bible addendum · locations, characters and routes</summary><div id="bibleNotes"></div></details>
+      <details id="planAdaptations" hidden><summary>Director plan refinements · enriched prompts &amp; split scenes</summary><div id="planAdaptationsBody"></div></details>
       <div class="screeningGrid"><div id="screeningPlayer"></div>
       <div id="screeningTools" hidden><small>NOW VIEWING</small><h3 id="screeningTitle"></h3>
       <label>Watch a take<select id="screeningSelect"></select></label>
@@ -251,6 +289,7 @@ function directorPanel(p){
     if(active&&session.status!=='failed')return html+'</section>';
   }
   if(cut){
+    if(cut.plan_adaptations?.length)html+=`<details><summary>Director plan refinements · ${cut.plan_adaptations.length}</summary>${cut.plan_adaptations.map(item=>{const src=item.source_label||shotLabel(item.shot_id);const targets=(item.new_labels?.length?item.new_labels:item.new_ids.map(shotLabel)).join(' + ');return `<p><b>${esc(item.kind==='split'?`Split ${src} → ${targets}`:`Enriched ${src}`)}</b><br>${esc(item.diagnosis||item.reason)}</p>`;}).join('')}</details>`;
     if(Object.keys(cut.observations||{}).length)html+=`<details><summary>What the director saw in the references</summary>${Object.entries(cut.observations).map(([id,text])=>`<p><b>${esc(p.assets[id]?.name||id)}</b> · ${esc(text)}</p>`).join('')}</details>`;
     if(!cut.current)html+='<p>Earlier cut · production inputs have changed.</p>';
     if(cut.direction)html+=`<details><summary>Film direction</summary>${Object.entries(cut.direction).map(([k,v])=>`<h4>${esc(k.replaceAll('_',' '))}</h4><p>${esc(v)}</p>`).join('')}</details>`;
@@ -270,7 +309,7 @@ function directorPanel(p){
         <a download="film.mp4" href="${esc(mediaUrl(cut.film.path))}">Download MP4</a>`;
       if(cut.current){
         if(!cut.sign_off)html+=`<label><input type="checkbox" id="filmReviewed">I reviewed the full film for picture, continuity and sound.</label>${button('sign_off','Approve this cut',cut.job,'class="primary"')}`;
-        html+=`<details><summary>Request a retake</summary><label>Shot<select id="retake">${cut.timeline.map(row=>`<option value="${esc(row.id)}" data-start="${row.start}">${esc(row.id)} · ${row.start.toFixed(1)} s · ${esc(row.summary)}</option>`).join('')}</select></label>
+        html+=`<details><summary>Request a retake</summary><label>Shot<select id="retake">${cut.timeline.map(row=>`<option value="${esc(row.id)}" data-start="${row.start}">${esc(row.scene_label||shotLabel(row.id))} (${esc(row.id)}) · ${row.start.toFixed(1)} s · ${esc(row.summary)}</option>`).join('')}</select></label>
           <label>What should change?<textarea id="takeNotes" rows="2"></textarea></label>
           ${button('direct','Redo shot and dependent continuations','','data-resume="yes"')}</details>`;
       }
@@ -304,7 +343,10 @@ function draw(p){
     if(p.music.lyrics_applicable)out+=`<label>Lyrics language (auto, zh, en, ja, ko…)<input id="musicLanguage" value="${esc(map?.language||'auto')}"></label>${button('align_music',map?'Reanalyze vocals and supplied lyrics':'Analyze vocals, sections & align lyrics')}<p class="muted">Uses local vocal separation and forced alignment of your supplied text. Preserve provided timing cues. Review vocal boundaries, line timestamps and proposed verse/chorus labels before planning.</p>`;
     if(map){
       out+=`<h4>Song map · ${map.approved?'Approved':'Needs review'}</h4><p>${map.lines.length} lyric lines · ${map.vocal_segments.length} vocal regions · ${map.sections.length} section candidates · ${esc(map.language)}</p><details><summary>Listen to isolated vocals</summary>${audio(map.vocal_audio)}</details><details open><summary>Lyric line timing · play the song from any line</summary>`;
-      for(const line of map.lines)out+=`<div class="card" data-lyricid="${esc(line.id)}"><p>${esc(line.text)}</p><div class="row"><label>Start (s)<input data-start type="number" step="0.01" min="0" value="${line.start}"></label><label>End (s)<input data-end type="number" step="0.01" min="0" value="${line.end}"></label><button type="button" data-seek="${line.start}">Play from line</button></div>${line.review_flags?.length?`<p class="muted">Review: ${esc(line.review_flags.map(musicFlag).join(', '))}</p>`:''}${line.anchor!=null?`<small>Supplied timing cue: ${line.anchor}s</small>`:''}</div>`;
+      for(const line of map.lines){
+        const vg=line.vocal_gender||'unknown';
+        out+=`<div class="card" data-lyricid="${esc(line.id)}"><p>${esc(line.text)}</p><div class="row"><label>Start (s)<input data-start type="number" step="0.01" min="0" value="${line.start}"></label><label>End (s)<input data-end type="number" step="0.01" min="0" value="${line.end}"></label><label>Voice<select data-vocal-gender>${['unknown','female','male','duet','uncertain','instrumental'].map(v=>`<option value="${v}" ${vg===v?'selected':''}>${v}</option>`).join('')}</select></label><button type="button" data-seek="${line.start}">Play from line</button></div>${line.vocal_f0_hz?`<small class="muted">Detected vocal pitch: ${esc(line.vocal_f0_hz)} Hz (${esc(line.vocal_gender_source||'auto')})</small>`:''}${line.review_flags?.length?`<p class="muted">Review: ${esc(line.review_flags.map(musicFlag).join(', '))}</p>`:''}${line.anchor!=null?`<small>Supplied timing cue: ${line.anchor}s</small>`:''}</div>`;
+      }
       out+='</details><details open><summary>Song sections · inferred labels need review</summary>';
       for(const section of map.sections)out+=`<div class="card" data-sectionid="${esc(section.id)}"><label>Section name<input data-label value="${esc(section.label)}"></label><div class="row"><label>Start (s)<input data-start type="number" step="0.01" min="0" value="${section.start}"></label><label>End (s)<input data-end type="number" step="0.01" min="0" value="${section.end}"></label><button type="button" data-seek="${section.start}">Play section</button></div><small>${esc(section.source)}</small></div>`;
       out+=`</details><label><input id="reviewSongWarnings" type="checkbox" ${map.uncertainty_reviewed?'checked':''}>I listened to and reviewed the flagged lyric intervals</label>${button('save_music_alignment','Save timing / section edits')}${button('approve_music_alignment',map.approved?'Approve updated song map':'Approve reviewed song map')}`;
@@ -449,14 +491,14 @@ function draw(p){
       const thumb=detailShot?.keyframe||detailShot?.candidate_image||(row.scene_bible?.part===1?bibleScene?.image:null);
       out+=`<article class="scene-card" data-storyshot="${esc(row.id)}"><div class="scene-card-grid ${thumb?'':'no-thumb'}">
         ${thumb?`<div class="scene-thumb">${image(thumb)}<small>${esc(row.id)}</small></div>`:''}
-        <div><div class="row"><h3>Scene ${sceneIndex+1} · ${esc(row.id)}</h3>
+        <div><div class="row"><h3>${esc(sceneHeading(row, sceneIndex))} · ${esc(row.id)}</h3>
           <span class="pill">${formatClock(row.start)}–${formatClock(row.start+row.duration)} · ${row.duration.toFixed(1)}s</span>
           <span class="pill">${esc(row.relation)}</span>
           ${plan.beat?`<span class="pill beat-pill">${esc(plan.beat)}</span>`:''}
           <span class="pill">${row.approved?'Approved':'Needs review'}</span></div>
         <p class="muted">${esc(p.assets[row.location_id]?.name||row.location_id)} · ${row.cast.map(key=>esc(p.assets[key]?.name||key)).join(', ')||'No visible cast'}</p>
         ${row.script_excerpt?`<p class="muted"><b>Script beat:</b> ${esc(row.script_excerpt)}</p>`:''}
-        ${row.lyric_text?`<p><b>Sung lyrics:</b> ${esc(row.lyric_text)}</p>`:''}${row.song_sections?.length?`<p>${esc(row.song_sections.join(' / '))} · ${esc(row.vocal_state)}</p>`:''}
+        ${row.lyric_text?`<p><b>Sung lyrics:</b> ${esc(row.lyric_text)}</p>`:''}${row.song_sections?.length?`<p>${esc(row.song_sections.join(' / '))} · ${esc(row.vocal_state)}${row.vocal_gender&&row.vocal_gender!=='unknown'?` · ${esc(row.vocal_gender)} voice`:''}</p>`:''}
         <div class="scene-plan-fields">
           <label class="span-2">Story (numbered beats)<textarea data-plan="story" rows="2">${esc(plan.story||row.summary)}</textarea></label>
           <label>Beat (emotional intent)<input data-plan="beat" value="${esc(plan.beat||'')}"></label>
@@ -745,7 +787,7 @@ document.addEventListener('click',async event=>{
   if(action==='save_lora_dataset')extra={family:container.querySelector('[data-train=family]').value,trigger:container.querySelector('[data-train=trigger]').value.trim(),steps:Number(container.querySelector('[data-train=steps]').value),rank:Number(container.querySelector('[data-train=rank]').value),resolution:Number(container.querySelector('[data-train=resolution]').value),reviewed_dataset:!!container.querySelector('[data-training-reviewed]').checked,images:[...container.querySelectorAll('[data-training-image]')].filter(row=>row.querySelector('[data-training-selected]').checked).map(row=>({path:row.dataset.trainingImage,reviewed:true,caption:row.querySelector('[data-training-caption]').value.trim()}))};
   if(['evaluate_lora','publish_lora'].includes(action)){const run=b.closest('[data-lora-run]');extra={run_id:run.dataset.loraRun};if(action==='publish_lora')extra={...extra,reviewed_identity:run.querySelector('[data-lora-review=identity]').checked,reviewed_anatomy:run.querySelector('[data-lora-review=anatomy]').checked,reviewed_consistency:run.querySelector('[data-lora-review=consistency]').checked};}
   if(action==='align_music')extra.language=$('#musicLanguage')?.value.trim()||'auto';
-  if(['save_music_alignment','approve_music_alignment'].includes(action))extra={reviewed_flags:!!$('#reviewSongWarnings')?.checked,lines:[...document.querySelectorAll('[data-lyricid]')].map(row=>({id:row.dataset.lyricid,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value)})),sections:[...document.querySelectorAll('[data-sectionid]')].map(row=>({id:row.dataset.sectionid,label:row.querySelector('[data-label]').value,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value)}))};
+  if(['save_music_alignment','approve_music_alignment'].includes(action))extra={reviewed_flags:!!$('#reviewSongWarnings')?.checked,lines:[...document.querySelectorAll('[data-lyricid]')].map(row=>({id:row.dataset.lyricid,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value),vocal_gender:row.querySelector('[data-vocal-gender]')?.value||'unknown'})),sections:[...document.querySelectorAll('[data-sectionid]')].map(row=>({id:row.dataset.sectionid,label:row.querySelector('[data-label]').value,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value)}))};
   if(action==='add_asset')extra={name:field('name'),kind:field('kind'),identity_id:field('identity_id'),form:field('form'),description:field('description')};
   if(action==='edit_storyline_shot')extra={summary:field('summary'),location_id:field('location_id'),relation:field('relation'),cast:[...container.querySelector('[data-field=cast]').selectedOptions].map(o=>o.value),asset_ids:[...container.querySelector('[data-field=asset_ids]').selectedOptions].map(o=>o.value),scene_plan:readScenePlan(container)};
   if(action==='replace_storyline')extra.notes=field('notes');

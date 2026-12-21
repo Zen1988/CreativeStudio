@@ -1,7 +1,7 @@
 """Separate reusable identity from the appearance requested by one shot."""
 import json
 import re
-from . import face_visibility, physical_logic, scene_blueprint, scene_expansion
+from . import face_visibility, physical_logic, scene_blueprint, scene_expansion, voice_gender
 
 
 def empty_cast(shot):
@@ -253,6 +253,10 @@ def constraints(shot, assets, temporal=False):
         rules.append('EXPRESSION FOR THIS SHOT: neutral or serious, relaxed closed lips, level mouth corners, natural unposed face. No smile, grin, laughter or exposed teeth. A smile described elsewhere in the story belongs only to that later shot; never inherit expressions from reference images.')
     else:
         rules.append('EXPRESSION FOR THIS SHOT: apply the scripted expression only to the subject explicitly named in this shot. A smiling reflection does not make the real person smile.')
+    if temporal:
+        vocal_lock = voice_gender.conditioning_rule(shot, assets)
+        if vocal_lock:
+            rules.append(vocal_lock)
     if not projected(shot,assets) and re.search(r'first.person|\bPOV\b|第一人稱|第一人称', text, re.I):
         rules.append('CAMERA: first-person viewpoint through the observer\'s eyes. The observer is behind the camera, not a person walking toward it. No visible observer face or full body.')
     shadow = [a for a in assets.values() if a.get('form') == 'shadow']
