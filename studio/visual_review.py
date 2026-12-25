@@ -115,7 +115,7 @@ def instructions(spec, temporal):
             "lighting":"Distinguish a real flash or exposure jump from scripted light or motion. Cite what changes.",
             "freeze":"Check actual progression over the shot. A short hold or locked camera is legitimate. Fail a stalled required action.",
             "unclear":"Verify required details across the shot. A scripted absence, stillness or occlusion is legitimate. Missing required evidence is uncertain.",
-            "hand_continuity":"Compare wrists immediately before and at each marked contact. Trace the same actor and object. Distinct resting contacts or intentionally hidden idle hands are fine. Fail an unmotivated switch. Unresolved required contact is uncertain."}
+            "hand_continuity":"Compare wrists immediately before and at each marked contact. Trace the same actor and object. Identify who remains in view. Never attribute another person's hands to an actor who has left the frame. Distinct resting contacts or intentionally hidden idle hands are fine. Fail an unmotivated switch. Unresolved required contact is uncertain."}
         for key,n in compare["issues"].items():
             frames = compare["contacts"] if key in ("hand_continuity","physical_contact") else [n]
             positions = [compare["source"].index(f)+1 for f in frames]

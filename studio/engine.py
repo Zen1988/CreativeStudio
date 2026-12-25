@@ -227,6 +227,11 @@ class LiveEngine:
         prompt,fields=face_tracking.motion_survey(name,targets,followup)
         return self._face_survey(job,key,name,portrait,frames,prompt,fields)
 
+    def locate_face_warp(self,job,key,name,portrait,frames,targets):
+        from . import face_tracking
+        prompt,fields=face_tracking.landmark_survey(name,targets)
+        return self._face_survey(job,key,name,portrait,frames,prompt,fields)
+
     def survey_face_track(self,job,key,name,portrait,frames):
         from . import face_tracking
         prompt,fields=face_tracking.survey(name,[n for n,_ in frames])

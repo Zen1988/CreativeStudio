@@ -63,8 +63,9 @@ class FaceTrackingTests(unittest.TestCase):
         visual_review.check_face_motion(result)
         self.assertEqual(result["checks"]["facial_naturalness"],"uncertain")
 
-    def resolve(self,**changes):
+    def resolve(self,localization=None,**changes):
         engine=Mock()
+        engine.locate_face_warp.return_value=localization or {}
         for n in range(12,17):
             self.reply["windows"][1]["frames"][str(n)]["face_a"]="distorted"
         result=dict(before="clear",after="same",local_deformation="absent",
@@ -87,8 +88,9 @@ class FaceTrackingTests(unittest.TestCase):
     def test_one_warp_overrides_blur_even_if_the_eyes_recover(self):
         frames={str(n):"occlusion" for n in range(12,17)}
         frames["14"]="warped"
+        localized=dict(first_warp="14",landmark="eye",observation="The eye slides relative to the nose.")
         for report in [self.resolve(frames=frames),self.resolve(after="changed"),
-                       self.resolve(local_deformation="present")]:
+                       self.resolve(local_deformation="present",localization=localized)]:
             self.assertEqual(frame_review.failure(report)["decision"],"repair")
             self.assertEqual(report["motion_review"][0]["verdict"],"distortion")
 
@@ -108,7 +110,7 @@ class FaceTrackingTests(unittest.TestCase):
         self.assertFalse(saved_review.reviewed(dict(review_version=6,frame_review=report)))
 
     def test_motion_dispute_waits_for_inflight_render(self):
-        row=dict(id="a",frame_review={"motion_uncertain":True})
+        row=dict(id="a",frame_review={"motion_uncertain":True,"motion_review":[{}]})
         state={"takes":{"b":{"image_pass":True}}}
         with patch.object(saved_review,"current_rejects",return_value=[(0,row)]):
             self.assertFalse(saved_review.review_queue(state,["b"]))
@@ -122,6 +124,18 @@ class FaceTrackingTests(unittest.TestCase):
         resolved=self.resolve(after="exit")
         self.assertEqual(resolved["flagged"],[13])
         self.assertEqual(resolved["issues"],{"disconnected":13})
+
+    def test_unlocalized_summary_contradicts_all_five_occlusion_labels(self):
+        result=dict(frames={str(n):"occlusion" for n in range(12,17)},after="exit",
+                    local_deformation="present")
+        proof=dict(first_warp="none",landmark="none",observation="The hand covers the cheek while turning.")
+        resolved=self.resolve(**result,localization=proof)
+        self.assertEqual(resolved["flagged"],[])
+        self.assertEqual(resolved["motion_review"][0]["localization"],proof)
+        self.assertFalse(saved_review.reviewed(dict(review_version=7,frame_review=resolved)))
+        for conflict in [{},dict(proof,first_warp="17"),dict(proof,landmark="eye"),dict(proof,first_warp="unclear")]:
+            report=self.resolve(**result,localization=conflict)
+            self.assertEqual(frame_review.failure(report)["decision"],"uncertain")
 
     def test_unbounded_or_sustained_distortion_keeps_original_veto(self):
         for fault in [[1],[112],list(range(4,19))]:

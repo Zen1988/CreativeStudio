@@ -58,17 +58,50 @@ def motion_survey(name,targets,followup=False):
     return prompt,frame_review.obj({"motion_evidence":detail,"landmark_evidence":detail,**labels})
 
 
-def classify_motion(result,targets):
+def landmark_survey(name,targets):
+    prompt=(f"Locate any facial deformation on {name} in source frames {targets}. Compare to adjacent "
+            "frames and the portrait. Specify the first source frame and landmark showing a local warp. "
+            "Warp means a facial feature slides, splits, melts or stretches relative to the head. "
+            "A covering hand, movement of the whole head and motion streaks are not warped landmarks. "
+            "Use none for both fields if the only change is motion or a passing obstruction. "
+            "Use unclear for insufficient evidence. State the observed change briefly.")
+    def choice(*options):
+        return {"type":"string","enum":list(options)}
+    return prompt,frame_review.obj({
+        "first_warp":choice("none",*(str(n) for n in targets),"unclear"),
+        "landmark":choice("none","eye","nose","mouth","cheek","jaw","other","unclear"),
+        "observation":{"type":"string","minLength":1,"maxLength":240}})
+
+
+def conflicting_motion(result,targets):
+    frames=result.get("frames") or {}
+    return (bool(targets) and result.get("local_deformation")=="present"
+            and result.get("before")=="clear" and result.get("after") in ("same","exit")
+            and isinstance(frames,dict) and set(frames)=={str(n) for n in targets}
+            and all(v in ("occlusion","directional_blur") for v in frames.values()))
+
+
+def classify_motion(result,targets,localization=None):
     frames=result.get("frames") or {}
     if not isinstance(frames,dict):
         return "uncertain"
-    if (result.get("before")=="warped" or result.get("after")=="changed"
-            or result.get("local_deformation")=="present" or "warped" in frames.values()):
+    if (result.get("before")=="warped" or result.get("after")=="changed" or "warped" in frames.values()):
         return "distortion"
+    conflict=conflicting_motion(result,targets)
+    if conflict:
+        proof=localization or {}
+        feature=proof.get("landmark")
+        where=proof.get("first_warp")
+        if len(str(proof.get("observation") or "").strip())<12:
+            return "uncertain"
+        if where in frames and feature in ("eye","nose","mouth","cheek","jaw","other"):
+            return "distortion"
+        if (where,feature)!=("none","none"):
+            return "uncertain"
     if (set(frames)!={str(n) for n in targets}
             or not all(x in ("directional_blur","occlusion") for x in frames.values())
             or result.get("before")!="clear" or result.get("after") not in ("same","exit")
-            or result.get("local_deformation")!="absent"):
+            or (not conflict and result.get("local_deformation")!="absent")):
         return "uncertain"
     for field in ("motion_evidence","landmark_evidence"):
         text=str(result.get(field) or "").strip().lower()
@@ -101,6 +134,9 @@ def resolve_motion(engine,job,video,scan,reply,prompt,report):
             observation["initial"]=result
             result=engine.survey_face_motion(*args,followup=True)
             verdict=classify_motion(result,targets)
+        if conflicting_motion(result,targets):
+            observation["localization"]=engine.locate_face_warp(*args)
+            verdict=classify_motion(result,targets,observation["localization"])
         observation.update(verdict=verdict,result=result)
         observations.append(observation)
         if verdict=="motion":
@@ -118,6 +154,10 @@ def resolve_motion(engine,job,video,scan,reply,prompt,report):
             updated["evidence"]=(f"{tracks[obs['actor']]['name']} · frames {obs['targets']} · "
                                  f"{obs['verdict']}. {detail.get('motion_evidence','')} "
                                  f"{detail.get('landmark_evidence','')}")
+            if obs.get("localization"):
+                proof=obs["localization"]
+                updated["evidence"]=(f"Landmark check ({proof.get('first_warp')}, {proof.get('landmark')}). "
+                                     f"{proof.get('observation','')} "+updated["evidence"])
         unresolved={(obs["actor"],n) for obs in observations if obs["verdict"]=="uncertain" for n in obs["targets"]}
         if all((key,n) in unresolved for key,t in updated["face_tracks"].items() for n in t["distorted"]):
             updated["motion_uncertain"]=True
