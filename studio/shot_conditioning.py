@@ -223,13 +223,15 @@ def handoff(shot):
     return physical_logic.transfer(text)
 
 
-def direction_rules(shot,assets):
+def direction_rules(shot,assets,temporal=True):
     rules = []
     if surface_insert(shot):
         rules.append("Frame the requested surface detail. The scene picture defines composition. The wider location supplies materials and light only. Keep off-frame landmarks outside the view.")
     if locked_projection(shot,assets):
         rules.append("Tripod locked. Pin the base of the shadow to the same cracks in plaster. Preserve wall texture under it. Only the scripted contour edges stretch within the wall plane. Keep the mass still and finish the requested lighting cue.")
-    if handoff(shot):
+    if handoff(shot) and not temporal:
+        rules.append("Show only the opening instant of the exchange. Keep one object and the scripted starting grip.")
+    elif handoff(shot):
         rules.append("Complete the handoff before the departure. Track one object through contact and release. It stays with the recipient. Preserve each visible face, accessories and wardrobe before and after occlusion. Only the scripted subjects leave.")
     return " ".join(rules)
 
@@ -291,7 +293,7 @@ def constraints(shot, assets, temporal=False):
     text = shot['image_prompt']+' '+shot['motion_prompt']
     positive = re.sub(r'\b(?:no|not|without|avoid)\s+(?:a\s+)?(?:smil\w*|grin\w*|laugh\w*)', '', text, flags=re.I)
     smile = bool(re.search(r'\b(?:smil\w*|grin\w*|laugh\w*)\b|微笑|邪笑|獰笑|狞笑|笑意', positive, re.I))
-    special = direction_rules(shot,assets)
+    special = direction_rules(shot,assets,temporal)
     rules = [special] if special else []
     scale = scene_expansion.scale_cue(shot,assets)
     if scale:
@@ -407,7 +409,11 @@ def image_inputs(shot, assets, style, reserve=0):
             else:
                 roles = ()
             item = next((image for role in roles for image in asset['images'] if image.get('role')==role),asset['images'][0])
-            label = f"{asset['name']}: {asset['description']}; {asset.get('design_notes','')}"
+            description=asset["description"]
+            if shot.get("director_opening"):
+                # Generated observations often copy the portrait's gaze and framing.
+                description=description.split(" Visible reference details (written direction takes priority):")[0]
+            label = f"{asset['name']}: {description}; {asset.get('design_notes','')}"
             if asset["kind"]=="location" and shot.get("arrival_entry"):
                 label += " Reference for architecture and materials only. Recompose from farther outside to reveal the entrance and the open approach."
             if asset['kind']=='character':
@@ -431,11 +437,13 @@ def image_inputs(shot, assets, style, reserve=0):
                     secondary.insert(0,(asset,extra,len(references)+1))
                 elif not shot.get("simplify_cast"):
                     secondary.append((asset,extra,len(references)+1))
-                if not concealed and item.get('role')=='identity_photo' and not nonhuman(asset):
+                if shot.get("director_opening") and not concealed and not nonhuman(asset):
+                    label += " Match this person's likeness only. Follow the opening pose and eyeline."
+                elif not concealed and item.get('role')=='identity_photo' and not nonhuman(asset):
                     label += " Original identity photograph. Match visible facial bone structure, eye shape, nose bridge, skin tone, proportions, hairline and distinctive features; never substitute a stranger or foreign face. Use the specified wardrobe and setting for this scene."
                 if nonhuman(asset):
                     label += " Preserve this animal's exact species, breed, coat/fur/feather base color (never shift coat color under scene lighting), markings, body proportions, natural limb count and accessories."
-                elif not concealed:
+                elif not concealed and not shot.get("director_opening"):
                     label += ' ONE individual only. Preserve this exact person\'s own face, heritage features, hair and clothing from this reference. Do not swap in another person\'s face or transfer their clothing or features to another person.'
         references.append(item)
         labels.append(f'Reference {len(references)}: {label}')

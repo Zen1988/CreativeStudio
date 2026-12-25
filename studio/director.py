@@ -1061,6 +1061,7 @@ def run(studio, job):
                         advance()
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
+            directed["director_opening"]=family=="image"
             directed["opening_cue"],directed["sequence_cue"] = opening_review.cues(shot,take.get("restage"))
             retake_plan=repair_memory.treatment(state,shot,family)
             if retake_plan:
@@ -1952,7 +1953,7 @@ def check_take(engine, job, shot, project, take, family, previous):
         vcontract = voice_gender.shot_voice_contract(shot, assets, row=row_for_review, audio_gender=detected_audio_gender)
         if vcontract:
             spec["voice_contract"] = vcontract
-    spec["shot_rules"] = shot_conditioning.direction_rules(shot,assets)
+    spec["shot_rules"] = shot_conditioning.direction_rules(shot,assets,temporal)
     if not temporal:
         spec["subsequent_motion"] = spec.pop("motion_prompt")
         spec["review_stage"] = "Opening frame only. Do not require the final action yet."

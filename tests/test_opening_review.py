@@ -92,6 +92,17 @@ class OpeningTests(unittest.TestCase):
         self.assets["b"].update(description="Holds a 110 cm umbrella",design_spec={})
         self.assertFalse(shot_conditioning.relative_height(self.shot,self.assets))
 
+    def test_image_does_not_get_departure_or_portrait_gaze(self):
+        for actor in self.assets.values():
+            actor.update(kind="character",description="Adult. Visible reference details (written direction takes priority): looks away")
+        shot=dict(self.shot,director_opening=True)
+        prompt,refs=shot_conditioning.image_inputs(shot,self.assets,"natural")
+        self.assertNotIn("looks away",prompt)
+        self.assertNotIn("Complete the handoff",prompt)
+        self.assertIn("opening instant",prompt)
+        self.assertEqual(len(refs),2)
+        self.assertIn("Complete the handoff",shot_conditioning.constraints(shot,self.assets,True))
+
     def test_intentional_shared_grip_and_overlap(self):
         self.shot["image_prompt"]+=" Both already hold it."
         self.assertFalse(opening_review.precontact(self.shot))
