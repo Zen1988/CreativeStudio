@@ -3,6 +3,7 @@ import copy
 import json
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from pathlib import Path
 from PIL import Image
@@ -122,6 +123,37 @@ class RefiningDirectorEngine(FilmEngine):
 
 
 class PlanDoctorTests(unittest.TestCase):
+    def test_plan_repairs_ground_door_contact_in_script_and_reference(self):
+        shot = dict(image_prompt="右手、黑袖、铜环", motion_prompt="右掌向内压，门只开一掌宽。")
+        cues = " ".join(plan_doctor._contact_rules(shot, "A circular bronze ring knocker"))
+        self.assertIn("mounted on the wood", cues)
+        self.assertIn("away from the person", cues)
+        self.assertEqual(plan_doctor._contact_rules(dict(image_prompt="gold ring",motion_prompt="hand opens"),""),[])
+        part = dict(image_prompt="Hand with a black sleeve and a copper ring grips the wooden door.",
+                    motion_prompt="Hand presses inward.", scene_plan=dict(camera="POV close-up, fixed angle"))
+        second = copy.deepcopy(part)
+        self.assertEqual(plan_doctor._ground_split(shot, "bronze ring knocker", part, second, "cut"), "continue")
+        self.assertNotIn("sleeve and a copper ring", second["image_prompt"])
+        self.assertIn("knocker", second["image_prompt"])
+        self.assertEqual(plan_doctor._ground_split(dict(shot,motion_prompt="cut to close-up"), "", part, second, "cut"), "cut")
+
+    def test_nested_prompts_keep_limits_out_of_native_sampler(self):
+        engine = Mock()
+        field = {"type":"string", "minLength":20, "maxLength":1600}
+        part = {"type":"object", "required":["motion_prompt"], "properties":{"motion_prompt":field}}
+        schema = {"type":"object", "properties":{"part_a":part, "part_b":part}}
+        result = {k:{"motion_prompt":"a"*1600} for k in schema["properties"]}
+        engine.text.return_value = {"text":json.dumps(result)}
+        self.assertEqual(plan_doctor._planning_reply(engine, {}, "SOURCE DATA:\n{}", schema), result)
+        native = engine.text.call_args.args[0]["json_schema"]
+        self.assertNotIn("maxLength", json.dumps(native))
+        self.assertEqual(native["properties"]["part_a"]["required"], ["motion_prompt"])
+        self.assertEqual(field["maxLength"], 1600)
+        result["part_b"]["motion_prompt"] += "a"
+        engine.text.return_value = {"text":json.dumps(result)}
+        with self.assertRaisesRegex(ValueError, "part_b.motion_prompt"):
+            plan_doctor._planning_reply(engine, {}, "SOURCE DATA:\n{}", schema)
+
     def test_diagnose_shot_flags_vague_overloaded_and_contradictory_prompts(self):
         vague = {"id": "s1", "duration": 4.0, "image_prompt": "Lin in room", "motion_prompt": "She moves"}
         res = plan_doctor.diagnose_shot(vague)
@@ -303,7 +335,12 @@ class PlanDoctorTests(unittest.TestCase):
             job = {"id": "00000000-0000-0000-0000-000000000001", "project_id": pid}
 
             # 1st split: Scene 1 -> Scene 1 + Scene 1 Extension 1
+            state["observations"] = {"scene_1":"A fixed brass handle"}
+            state["production_bible"] = {"sets":{"tower":{}}, "discoveries":{},
+                "routes":{"shot_001":{"location":"tower"}, "shot_002":{"location":"tower"}}}
             rec1 = plan_doctor.split_shot(engine, job, project, state, 0, diag)
+            self.assertEqual(engine.split_calls[0]["scene_reference"], "A fixed brass handle")
+            self.assertEqual(list(state["production_bible"]["routes"]), ["shot_002"])
             self.assertEqual(rec1["new_ids"], ["shot_001", "shot_001_ext1"])
             self.assertEqual(rec1["new_labels"], ["Scene 1", "Scene 1 Extension 1"])
             self.assertEqual([s["scene_label"] for s in state["shots"]], ["Scene 1", "Scene 1 Extension 1", "Scene 2"])

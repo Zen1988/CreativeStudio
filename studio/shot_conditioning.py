@@ -204,6 +204,40 @@ def solo(shot, assets):
     return len(visible_characters(shot,assets))==1
 
 
+def performer_cue(asset):
+    actor = asset["performer"]
+    if actor.get("resemblance"):
+        return (f"{asset['name']} echoes the reference's build, hair silhouette and movement only. "
+                "Keep this role's own identity, wardrobe, crop and lighting. "+actor.get("direction","")).strip()
+    return (f"{asset['name']} is performed by {actor['name']}. One person. Match the performer's build, "
+            "hair silhouette and proportions under the role's wardrobe and scripted lighting. "
+            "Keep the role's face visibility and crop. "+actor.get("direction","")).strip()
+
+
+def reference_name(picture, assets):
+    for asset in assets.values():
+        actor = asset.get("performer")
+        if actor and picture in actor["images"]:
+            if actor.get("resemblance"):
+                return actor["name"]+" (silhouette reference only for "+asset["name"]+")"
+            return actor["name"]+" performing "+asset["name"]+" (identity and proportions only)"
+    return next(a["name"] for a in assets.values() if picture in a["images"])
+
+
+def performer_view(shot, key, asset):
+    actor = asset.get("performer")
+    mode = shot.get("face_policy",{}).get(key,{}).get("mode")
+    if not actor or mode in ("insert","mouth"):
+        return None
+    roles = ["full_body_profile","full_body_three_quarter","full_body_back","full_body_front"]
+    if rear_view(shot):
+        roles.insert(0,"full_body_back")
+    elif not actor.get("resemblance") and mode not in face_visibility.CONCEALED and mode != "reveal":
+        roles = ["identity_photo","face_closeup"] + roles
+    fallback = None if actor.get("resemblance") else actor["images"][0]
+    return next((i for role in roles for i in actor["images"] if i.get("role")==role),fallback)
+
+
 def constraints(shot, assets, temporal=False):
     policy = shot.get("face_policy",{})
     text = shot['image_prompt']+' '+shot['motion_prompt']
@@ -223,8 +257,13 @@ def constraints(shot, assets, temporal=False):
     elif re.search(r'真人静止|only the reflection smiles',text,re.I):
         rules.append("Keep the real person motionless. Only the reflected face changes expression.")
     people = required_people(shot,assets)
+    for key in people:
+        if performer_view(shot,key,assets[key]):
+            rules.append(performer_cue(assets[key]))
     if len(people)==1 and policy.get(people[0],{}).get("mode") in {"mouth","insert"}:
         rules.append("Stay tight on the specified detail. Maintain natural local anatomy, exact five-finger hand structure and natural proportions.")
+    elif people and all(policy.get(k,{}).get("mode") in ("hidden","out") for k in people):
+        rules.append("Keep the approved build, hair outline, proportions and wardrobe throughout the movement.")
     elif people:
         if temporal and shot.get("shooting_plan"):
             rules.append("Keep the approved age, stature, body proportions, clothing, natural eyes and five-finger hands throughout.")
@@ -278,7 +317,7 @@ def image_inputs(shot, assets, style, reserve=0):
     text = shot['image_prompt']+' '+shot['motion_prompt']
     pov = bool(re.search(r'first.person|\bPOV\b|第一人稱|第一人称', text, re.I))
     visible = set(shot['incoming']['cast']) | set(shot['outgoing']['cast'])
-    references, labels, secondary = [], [], []
+    references, labels, secondary, performers = [], [], [], []
     for key, asset in assets.items():
         rule = shot.get("face_policy",{}).get(key)
         concealed = rule and face_visibility.stage(rule,False) in face_visibility.CONCEALED
@@ -290,12 +329,15 @@ def image_inputs(shot, assets, style, reserve=0):
         if not asset.get('images') or (asset['kind']=='character' and not projected and (key not in visible or observer)):
             continue
         if asset.get('form') == 'shadow':
-            if shot.get("composition_reference") and shot.get("physical_plan",{}).get("wall"):
+            if shot.get("composition_reference") and not shot.get("surface_parent") and shot.get("physical_plan",{}).get("wall"):
                 continue  # The supplied wall study already includes the contour in place.
             item = next((i for i in asset['images'] if i.get('role')=='silhouette_profile'), asset['images'][0])
             label = f"{asset['name']}: OUTLINE REFERENCE ONLY. Project just the specified contour onto the wall, retaining the surface grain and perspective."
         else:
             if asset['kind']=='character':
+                source = performer_view(shot,key,asset)
+                if source:
+                    performers.append((source,asset,len(references)+1))
                 close = bool(re.search(r'close.up|portrait|特寫|特写',text,re.I))
                 roles = ('identity_photo','face_closeup','full_body_front','full_body_three_quarter') if close else ('identity_photo','full_body_front','full_body_three_quarter','face_closeup')
                 if concealed:
@@ -343,6 +385,18 @@ def image_inputs(shot, assets, style, reserve=0):
         labels.append(f'Reference {len(references)}: {label}')
     # Reserve the scene guide and every primary asset before filling spare slots.
     from .contracts import CAPABILITIES
+    for source, role, primary in performers:
+        if source in references:
+            continue
+        label = (f"Body and hair reference for {role['name']} only. Use the clothes and lighting of reference "
+                 f"{primary}. Render only the scripted role in its own costume and pose.")
+        if len(references) < CAPABILITIES["image_references"]-reserve:
+            references.append(source)
+            labels.append(f"Reference {len(references)}: {label}")
+        else:
+            references[primary-1] = source
+            labels[primary-1] = (f"Reference {primary}: {role['name']} body and hair only. "
+                                 "Use the role's wardrobe. "+str((role.get("design_spec") or {}).get("outfit","")))
     for asset, roles, primary in secondary:
         if len(references) >= CAPABILITIES["image_references"]-reserve:
             break

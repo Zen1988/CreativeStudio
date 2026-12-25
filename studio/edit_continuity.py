@@ -43,7 +43,103 @@ def arrival_cues(shots,index):
     return incoming,outgoing
 
 
-def plan_boundary(engine,job,left,right,observed=None):
+def chapter_break(left,right):
+    if right.get("relation")!="new_scene":
+        return False
+    if right.get("chapter_start"):
+        return True
+    return bool(re.search(r"\b(?:hours?|days?|years?|months?) later\b|\b(?:the )?next (?:day|morning)\b|"
+                          r"翌日|次日|数日后|多年后|多年後|第二天|时间跳跃|時間跳躍",
+                          right.get("image_prompt","")+" "+right.get("motion_prompt",""),re.I))
+
+
+def mark_chapters(state):
+    """A new musical phrase alone must not break a continuous gesture."""
+    rows=state.get("rows") or []
+    for i,right in enumerate(state["shots"][1:],1):
+        if right.get("relation")!="new_scene" or i>=len(rows):
+            continue
+        left=state["shots"][i-1]
+        a,b=(set(r.get("song_sections") or []) for r in rows[i-1:i+1])
+        place=left.get("outgoing",{}).get("location_id")
+        new_place=right.get("incoming",{}).get("location_id")
+        changed=place and new_place and place!=new_place
+        heading=str((rows[i].get("scene_bible") or {}).get("name",""))
+        dated=re.search(r"^(?:[零〇一二三四五六七八九十廿\d]{1,4}[日号號]|day\s+\d+|chapter\s+\d+|第.{1,4}章)",heading,re.I)
+        if (dated and (changed or (a and b and not a.intersection(b))) and not right.get("chapter_start")):
+            right["chapter_start"]=True
+            state.get("edit_plans",{}).pop(left["id"],None)
+
+
+def shared_surface(left,right):
+    """A new scene label is not a reset when the action transforms the same surface."""
+    if (chapter_break(left,right) or right.get("relation")!="new_scene" or not left.get("outgoing",{}).get("location_id")
+            or left["outgoing"]["location_id"]!=right.get("incoming",{}).get("location_id")):
+        return False
+    a = left.get("image_prompt","")+" "+left.get("motion_prompt","")
+    b = right.get("image_prompt","")+" "+right.get("motion_prompt","")
+    if re.search(r"hard cut|jump cut|reverse angle|later that|硬切|跳切|反打|次日|多年后",a+" "+b,re.I):
+        return False
+    wall = r"墙|牆|灰泥|壁|\b(?:wall|plaster|stucco)\b"
+    return bool(re.search(wall,a,re.I) and re.search(wall,b,re.I)
+                and (re.search(r"裂|墙纹|牆紋|crack|seam",a,re.I) or
+                     re.search(r"同一[面堵]|保持墙纹|same surface|same wall",right.get("image_prompt",""),re.I)
+                     or right.get("match_surface"))
+                and (shot_conditioning.surface_insert(right) or right.get("match_surface")))
+
+
+def needs_source(state,i):
+    if not i:
+        return False
+    left,right=state["shots"][i-1:i+1]
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    return (shared_surface(left,right) or
+            (join.get("next")==right["id"] and join["mode"]=="same_view" and kind(left,right)!="hard cut"))
+
+
+def lookahead(state,i):
+    """Include the payoff and its clock without copying future content into a shot."""
+    shots=state["shots"]
+    time=sum(s["duration"] for s in shots[:i])
+    end=time+sum(s["duration"] for s in shots[i:i+3])
+    payoffs=[dict(offset=round(t["start"]-time,3),look=t["look"]) for t in state.get("titles",[])
+             if time<=t["start"]<end]
+    next_beat={}
+    if i+2<len(shots) and kind(shots[i+1],shots[i+2])!="hard cut":
+        c=shots[i+2]
+        next_beat={"opening":c["image_prompt"][:240],"action":take_flow.action(c)[:240]}
+    rows=state.get("rows") or []
+    outline=[{"beat":(r.get("scene_bible") or {}).get("name","")[:70],"music":r.get("song_sections",[])[:2]}
+             for r in rows[max(i-1,0):i+3]]
+    join=state.get("production_bible",{}).get("joins",{}).get(shots[i]["id"],{})
+    return {"film_edit":{k:join[k] for k in ("mode","why","bridge") if k in join},
+            "next_beat":next_beat,"post_titles":payoffs,"same_surface":shared_surface(*shots[i:i+2]),
+            "nearby_beats":outline,"dramatic_question":(state.get("direction") or {}).get("dramatic_question","")[:200]}
+
+
+def bind_surface(engine,state,index,folder):
+    """Use the actual wall plate. A white flash or projection is not a new location."""
+    left,right=state["shots"][index-1:index+1]
+    prior=state["takes"].get(left["id"],{})
+    if not prior.get("video_pass"):
+        raise ValueError("The shared surface needs the preceding approved clip.")
+    take=state["takes"][right["id"]]
+    parent=prior["video"]["sha256"]
+    if take.get("surface_parent")==parent and take.get("composition_reference"):
+        return False
+    wall=prior.get("composition_reference") if (shared_surface(left,right) and prior.get("surface_parent")
+                                               and shot_conditioning.projected(left,{})) else None
+    if not wall:
+        wall=overlap.pair(engine,prior["video"],folder,True)[-1]
+    media.verify(wall)
+    for key in ("image","image_pass","references","blocking","shooting_plan","preserve"):
+        take.pop(key,None)
+    take.update(surface_parent=parent,composition_reference=wall,fresh=True,
+                source_revision=take.get("source_revision","")+"-surface-"+parent[:12])
+    return True
+
+
+def plan_boundary(engine,job,left,right,observed=None,context=None):
     """One shared decision, made before staging either end of the edit."""
     cut = kind(left,right)
     bridge = arrival(left,right)
@@ -57,7 +153,7 @@ def plan_boundary(engine,job,left,right,observed=None):
                 "exit":bridge["exit"],"entry":bridge["entry"]}
     def describe(s):
         data = {"opening":s["image_prompt"][:500],"camera":(s.get("scene_plan") or {}).get("camera","")[:240],"seconds":s["duration"]}
-        if s is left or cut=="continuation":
+        if s is left or cut=="continuation" or (context and cut=="same space"):
             data["action"] = s["motion_prompt"][:800]
         return data
     fields = {k:{"type":"string","minLength":1,"maxLength":190} for k in ("lead","exit","entry")}
@@ -74,13 +170,22 @@ def plan_boundary(engine,job,left,right,observed=None):
         "contact and sufficient visible effect before the reaction or reveal. Preserve deliberate omissions, hidden faces, "
         "props, hand sides, exact opening widths and screen direction. Continuations carry velocity without replay. "
         "Respect intentional changes of place/time, match on a visible beat rather than inventing travel. "
-        "Never invent a zoom, dissolve or an extra shot. Keep each field below 25 words.\n"
+        "Think of A, B and next_beat as one dramatic progression. Work backwards from the payoff. "
+        "For contrast, preserve the abrupt juxtaposition. Show the complete outgoing action, then the "
+        "independent opening. No invented movement or elapsed time between them. "
+        "Choose the visible link and its screen position, what begins changing before the join, and how B completes it. "
+        "For same_surface keep the same texture, cracks, scale and angle. Develop the new light or shape in B rather "
+        "than revealing it fully on frame one. Keep title space legible. Post titles are added later. "
+        "Never leak a future beat or lettering into an earlier shot. Respect authored locks and chapter breaks. "
+        "When framing is open, motivate a short pullback or reframing before the boundary if needed to reveal space. "
+        "Keep each field below 25 words.\n"
         "For adjacent angles within a scene, choose a motivated cut on motion, eyeline or an object crossing. "
         "Carry an ongoing gesture into B in its next phase. Avoid a full stop and a new establishing pose unless scripted. "
         "A continuation is one take. Preserve lens, height, axis and speed across the render boundary. "
         "If a neighboring take is already approved, match its actual boundary while keeping this side's own subjects. "
         "For a graphic match, align the shape, angle and screen position across the cut, never overlay the two images.\n"
-        +json.dumps({"cut":cut,"A":describe(left),"B":describe(right),"filmed":observed or {}},ensure_ascii=False))
+        +json.dumps({"cut":cut,"A":describe(left),"B":describe(right),"filmed":observed or {},
+                     "context":context or {}},ensure_ascii=False))
     reply = engine.text({**job,"json_schema":schema,"llm_output":500,"section":"Planning edit · "},prompt)
     extra = contracts.parse_reply(reply["text"])
     if not isinstance(extra,dict) or any(not isinstance(extra.get(k),str) or not extra[k].strip() for k in fields):
@@ -278,6 +383,8 @@ def kind(left, right):
     text = left["motion_prompt"]
     if right["relation"]=="continue":
         return "continuation"
+    if chapter_break(left,right) or right.get("edit_reset"):
+        return "hard cut"
     if re.search(r"hard cut|smash cut|jump cut|硬切|跳切",text,re.I):
         return "hard cut"
     if re.search(r"match[- ]cut|match.{0,24}next shot|carry.{0,30}next shot|接[上下].{0,8}[镜鏡]|借.{0,12}切|顺视线|順視線|切.{1,20}(?:横线|竖线|轮廓|形状)",text,re.I):
@@ -295,6 +402,8 @@ def physical_plan(project,index,assets,scene):
         if not plan:
             plan = {"props":{},"actors":{},"stop":False}
         plan["wall"] = True
+        if index and shared_surface(shots[index-1],shot) and not shot_conditioning.projected(shots[index-1],{}):
+            plan["forming"] = True
         plan["fixed"] = shot_conditioning.locked_projection(shot,assets)
         plan["deform"] = bool(re.search(r"拉长|拉長|收拢|收攏|变形|變形|伸展|扭动|扭動|\b(?:stretch|grow|shrink|deform|distort|lengthen)\w*",
                                         shot["motion_prompt"],re.I))
@@ -395,7 +504,7 @@ def review(engine,job,state,i):
         duration = float(video["duration"])
         times = [max(0,duration-.5),None,None] if side=="A" else [None,None,min(.45,duration/2)]
         edge = iter(overlap.pair(engine,video,directory,side=="A"))
-        if flow and side=="B":
+        if (flow or shared_surface(left,right)) and side=="B":
             times.extend([duration/2,duration-.08])
         source = media.verify(video)
         for n,t in enumerate(times):
@@ -438,6 +547,16 @@ def review(engine,job,state,i):
                    "A must finish: "+boundary_cues(state,i)[2]+"\nB must begin: "+boundary_cues(state,i+1)[0])
     prompt += ("\nReport handoff as visible, missing_exit, missing_entry or unclear. For a deliberate hard cut "
                "visible means the intended contrast is present. Use missing_exit for an unfinished action.")
+    if shared_surface(left,right):
+        prompt += (" Match the actual surface across both sides including later B samples. Identify the same irregular "
+                   "landmark and its position. Reject replacement masonry, a reset of scale or an instantly completed "
+                   "transformation. A scripted flash may briefly obscure the surface. Verify the texture returns.")
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    if join.get("next")==right["id"]:
+        prompt += "\nDramatic purpose: "+join["why"]+" Intended connection: "+join["bridge"]
+    if chapter_break(left,right) or right.get("edit_reset"):
+        prompt += (" Intentional time or chapter break. Judge the new beat on its own terms. No travel, "
+                   "shared gesture, matching cast, or gradual transition is required across this time jump.")
     result = engine.review_cut(job,prompt,images)
     fields = ("exit","entry","connection")
     if not isinstance(result,dict) or any(not isinstance(result.get(k),str) or

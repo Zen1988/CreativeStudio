@@ -119,19 +119,24 @@ function showBibleAddendum(book){
   const panel=$('#bibleAddendum');
   if(!panel)return;
   const routes=Object.entries(book?.routes||{}).sort(([a],[b])=>a.localeCompare(b));
-  panel.hidden=!routes.length;
-  if(!routes.length)return;
+  const links=Object.values(book?.performers||{});
+  const joins=Object.entries(book?.joins||{});
+  panel.hidden=!routes.length&&!links.length&&!joins.length;
+  if(panel.hidden)return;
   const version=JSON.stringify(book);
   if(panel.lastVersion===version)return;
   panel.lastVersion=version;
-  const cards=Object.entries(book.sets).map(([key,set])=>{
+  const roles=links.map(r=>'<p><b>'+esc(r.name)+'</b> · '+esc(r.performer)+'<br>'+esc(r.direction)+'</p>').join('');
+  const cards=Object.entries(book.sets||{}).map(([key,set])=>{
     const entries=Object.values(book.discoveries||{}).filter(d=>d.location===key);
     const extra=entries.map(d=>'<p><b>'+esc(d.name)+'</b> · '+esc(d.kind)+' · '+esc(shotLabel(d.source))+'<br>'+esc(d.detail)+'</p>').join('');
     const marks=routes.filter(([,r])=>r.location===key).map(([id,r])=>
       '<p><b>'+esc(shotLabel(id))+'</b><br>'+esc(r.origin)+' → '+esc(r.path)+' → '+esc(r.destination)+'</p>').join('');
     return '<details><summary>'+esc(set.name)+'</summary><p>'+esc(set.layout)+'</p>'+extra+marks+'</details>';
   });
-  $('#bibleNotes').innerHTML='<p class="muted">Director inferences for this cut only. Published Bible entries stay unchanged.</p>'+cards.join('');
+  const edit=joins.length?'<details><summary>Film edit · '+joins.length+' transitions</summary>'+joins.map(([id,j])=>
+    '<p><b>'+esc(shotLabel(id))+' → '+esc(shotLabel(j.next))+'</b> · '+esc(j.mode.replaceAll('_',' '))+'<br>'+esc(j.why)+'<br>'+esc(j.bridge)+'</p>').join('')+'</details>':'';
+  $('#bibleNotes').innerHTML='<p class="muted">Direction for this cut only. Published Bible entries stay unchanged.</p>'+roles+edit+cards.join('');
 }
 function showPlanAdaptations(items){
   const panel=$('#planAdaptations'), body=$('#planAdaptationsBody');

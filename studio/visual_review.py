@@ -54,6 +54,11 @@ def human_references(shot, assets, people, references):
     for key in people:
         asset = assets[key]
         pictures = asset["images"]
+        source = shot_conditioning.performer_view(shot,key,asset)
+        if source:
+            for ref in (source, pictures[0] if pictures else None):
+                if ref and ref not in result:
+                    result.append(ref)
         found_face = False
         for roles in (("identity_photo", "face_closeup"),
                       ("full_body_back", "full_body_three_quarter", "full_body_front") if shot_conditioning.rear_view(shot)
@@ -84,6 +89,13 @@ def hidden_face(shot):
 
 def instructions(spec, temporal):
     rules = {}
+    if spec.get("performers"):
+        rules["performer_match"] = (
+            "Compare the role to the linked body reference by visible proportions, hair shape and "
+            "silhouette through motion. Check wardrobe against the role reference separately. "
+            "For resemblance only, compare visual echoes, never require the other person's face or exact identity. "
+            "Respect the exact visibility policy and crop. Do not require hidden features, source clothing or accessories. "
+            "Fail a clear substitution. Cite the visible matching or conflicting traits.")
     if temporal and spec.get("single_take"):
         flow = spec["single_take"]
         rules["momentum"] = (

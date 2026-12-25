@@ -231,7 +231,7 @@ def parse(data):
     seconds = int(film.get("seconds",60))
     if not 6<=seconds<=960:
         raise ValueError("Seconds must be between 6 and 960.")
-    assets, scenes, titles = {}, {}, []
+    assets, scenes, titles, performers = {}, {}, [], {}
     script_parts, explicit_chapters, continuity = [], [], None
     for b in blocks[1:]:
         kind, name, fields, pictures = b["kind"],b["name"],b["fields"],b["images"]
@@ -265,6 +265,11 @@ def parse(data):
             raise ValueError("Use a unique name for each asset, including "+name)
         spec = {k:v for k,v in fields.items() if k in ("face","hair","body","outfit","species","rendering","layout","lighting","landmarks","materials","access","exact_text")}
         if kind=="character":
+            performers[key] = fields.get("performer") or fields.get("same_person_as")
+            if fields.get("resembles"):
+                if performers[key]:
+                    raise ValueError(f"Choose either Performer or Resembles for {name}.")
+                spec["resembles"] = fields["resembles"].strip()
             # Keep optional Word fields editable in the existing Body field.
             details = [k+": "+fields[k] for k in ("age","height","stature","build","proportions") if fields.get(k)]
             if details:
@@ -283,6 +288,18 @@ def parse(data):
             "description":fields.get("description") or name,"design_notes":notes,"design_spec":spec,
             "images":pictures,"view_roles":views,"suggestions":"","evidence":["Imported bible · "+name],
             "voice":None,"version":0,"versions":[],"approved":None}
+    # Resolve after reading every section so a role can precede its performer.
+    for key, performer in performers.items():
+        role = assets[key]
+        resemblance = role["design_spec"].get("resembles")
+        if performer or resemblance:
+            name = (performer or resemblance).strip().casefold()
+            source = next((k for k,a in assets.items() if k != key and a["kind"]=="character"
+                           and a["name"].casefold()==name), None)
+            if not source:
+                raise ValueError(f"Unknown performer for {role['name']}. Supply another character's exact name.")
+            if performer:
+                role["identity_id"] = source
     raw_script = "\n\n".join(script_parts).strip()
     story = film.get("story","").strip()
     if len(story) > 12000 and not raw_script and not explicit_chapters:

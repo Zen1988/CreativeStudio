@@ -9,6 +9,46 @@ def names(project):
     return {k:(a.get("approved") or a).get("name",k) for k,a in project["assets"].items()}
 
 
+def bind_performers(state, project):
+    """Resolve explicit role links in the working copy, leaving published designs alone."""
+    book = state.get("production_bible") or {}
+    for key, entry in project["assets"].items():
+        role = entry.get("approved")
+        if not role or role.get("kind") != "character" or role.get("form") == "shadow":
+            continue
+        link = book.get("performers", {}).get(key, {})
+        source = link.get("source") or role.get("identity_id")
+        resembles = link.get("mode") == "resemblance"
+        named = (role.get("design_spec") or {}).get("resembles")
+        if not source and named:
+            source = next((k for k, name in names(project).items() if name.casefold()==named.casefold()), None)
+            resembles = True
+        if not source:
+            # Accept explicit statements, never resemblance or a shared gesture.
+            text = role.get("description", "").strip()
+            matches = []
+            for k, other in project["assets"].items():
+                if k == key or (other.get("approved") or {}).get("kind") != "character":
+                    continue
+                name = re.escape(other["approved"]["name"])
+                if re.search(rf"(?:^|[。.!?]\s*)(?:(?:same person as |played by ){name}(?=[.,!;]|$)|"
+                             rf"由{name}(?:饰演|飾演)|[与與]{name}(?:是|为|為)同一人)",text,re.I):
+                    matches.append(k)
+            if len(matches)==1:
+                source = matches[0]
+        if not source or source == key:
+            continue
+        actor = project["assets"].get(source, {}).get("approved")
+        if not actor or actor.get("kind") != "character" or not actor.get("images"):
+            continue
+        # Keep two independent references. Costume and pose in the source
+        # photograph are not part of the performance contract.
+        role["performer"] = {"id":source, "name":actor["name"], "images":actor["images"], "resemblance":resembles,
+                             "direction":link.get("direction", "")}
+        if link.get("direction"):
+            role["description"] = link["direction"]+" "+role["description"]
+
+
 def location(shot):
     return shot["incoming"].get("location_id") or ""
 

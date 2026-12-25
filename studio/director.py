@@ -8,11 +8,11 @@ from pathlib import Path
 from PIL import Image, ImageStat
 
 from studio.atomic_write import atomic_write_json
-from . import contracts, media, music_map, storyline, shot_conditioning, bible, typography, visual_review, face_visibility
+from . import contracts, media, music_map, storyline, shot_conditioning, bible, typography, visual_review, face_visibility, film_edit
 from .comfy import Pending
 from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
-from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review
+from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review, repair_memory
 from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender, ost_score
 
 
@@ -636,7 +636,7 @@ def work_order(state):
         return
     blocked = False
     for index,shot in enumerate(state["shots"]):
-        if shot["relation"]=="new_scene":
+        if shot["relation"]=="new_scene" and not edit_continuity.needs_source(state,index):
             blocked = False
         take = state["takes"].get(shot["id"],{})
         if take.get("deferred") or take.get("hold") or take.get("after_step"):
@@ -762,6 +762,14 @@ def run(studio, job):
                 "plan_adaptations":state.get("plan_adaptations",[])}
 
     family, target = "planner", ""
+    def prepare_selected(item, shot, project, index):
+        # dispatch.group previews several candidates on copies. Only selected
+        # copies survive, and only the actual worker may invoke the planner.
+        deferred = state["takes"][shot["id"]]["deferred"]
+        prepare_recovery(item, shot, project, index, state)
+        if getattr(engine, "refines_failed_plans", False) is True:
+            item["pending_recovery"] = deferred.get("family", "video")
+
     try:
         # A music Bible fixes the timeline and action, not every production choice.
         # Complete it before reading pictures or rendering. Never replan live takes.
@@ -775,8 +783,9 @@ def run(studio, job):
                 advance()
             if state["shots"] and scene_expansion.step(engine,child(job,"scene-details"),project,state,progress):
                 advance()
+        project["assets"] = copy.deepcopy(project["assets"])
+        production_bible.bind_performers(state, project)
         if project.get("bible"):
-            project["assets"] = copy.deepcopy(project["assets"])
             project["bible"] = copy.deepcopy(project["bible"])
             observations = state.setdefault("observations",{})
             for key,asset in project["assets"].items():
@@ -857,16 +866,43 @@ def run(studio, job):
                                           project,candidate,"video",None,scan)
                 apply_recheck(state,row,candidate,result,shot)
                 advance()
+        if getattr(engine,"plans_edits",False) is True:
+            edit_continuity.mark_chapters(state)
+        if (getattr(engine,"plans_film_edit",False) is True and not state.get("batch")
+                and not any(t.get("after_step") for t in state["takes"].values())
+                and film_edit.step(engine,child(job,"film-map"),state,project,progress)):
+            advance()
         grouped = getattr(engine,"maps_production",False) is True and engine.config.get("director_batch",True)
         if grouped and not any(t.get("after_step") for t in state["takes"].values()):
             old_batch = state.get("batch",[])
-            if dispatch.group(state,project,prepare_recovery)!=old_batch:
+            if dispatch.group(state,project,prepare_selected)!=old_batch:
                 advance()
         for index, shot in work_order(state):
             target = shot["id"]
             take = state["takes"].setdefault(target, {})
             if take.get("video_pass"):
                 continue
+            if (index and getattr(engine,"plans_edits",False) is True and not take.get("video")
+                    and edit_continuity.needs_source(state,index)
+                    and (edit_continuity.shared_surface(state["shots"][index-1],shot)
+                         or (not bible.scene_for(project,index).get("image") and not take.get("protected_source")
+                             and (not take.get("composition_reference") or take.get("surface_parent"))))
+                    and edit_continuity.bind_surface(engine,state,index,directory/"edges")):
+                progress(target+" · matching the preceding surface and camera")
+                advance()
+            if take.get("pending_recovery"):
+                family = "planner"
+                assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]
+                          if project["assets"].get(k,{}).get("approved")}
+                diagnosis = plan_doctor.diagnose_failures(state,index,assets,take["pending_recovery"])
+                if diagnosis:
+                    action = diagnosis["action"]
+                    progress(f"{target} · revising failed {take['pending_recovery']} setup before recovery")
+                    node = child(job,f"recover-{action}-{target}-{len(state['reviews'])}")
+                    adapt = plan_doctor.split_shot if action=="split" else plan_doctor.enrich_shot
+                    adapt(engine,node,project,state,index,diagnosis)
+                take.pop("pending_recovery")
+                advance()
             previous = state["takes"][project["shots"][index-1]["id"]]["video"] if index and shot["relation"]!="new_scene" else None
             if not take.get("audio"):
                 family = "audio"
@@ -901,14 +937,16 @@ def run(studio, job):
                     if a["id"] not in plans or (stale and grouped):
                         progress(f"Planning cut · {a['id']} → {b['id']}")
                         observed = {}
-                        for side,neighbor,frame in (("A exit",a,-1),("B opening",b,0)):
+                        sides = () if edit_continuity.kind(a,b)=="hard cut" else (("A exit",a,-1),("B opening",b,0))
+                        for side,neighbor,frame in sides:
                             saved = state["takes"].get(neighbor["id"],{})
                             if saved.get("video_pass") and saved["video"].get("review_frames"):
                                 pictures = overlap.pair(engine,saved["video"],directory/"edges",frame==-1)
                                 probe = child(job,"edit-pair-"+side+"-"+saved["video"]["sha256"])
                                 observed[side] = engine.describe_reference(probe,side,"two consecutive frames in order. Locate screen positions, landmarks, contact and direction of motion",pictures)
-                        key = "plan-cut-"+contracts.digest([a["id"],a["motion_prompt"],b["id"],b["motion_prompt"],observed])
-                        plans[a["id"]] = edit_continuity.plan_boundary(engine,child(job,key),a,b,observed)
+                        context = edit_continuity.lookahead(state,i)
+                        key = "plan-cut-v2-"+contracts.digest([a["id"],a["motion_prompt"],b["id"],b["motion_prompt"],observed,context])
+                        plans[a["id"]] = edit_continuity.plan_boundary(engine,child(job,key),a,b,observed,context)
                         plans[a["id"]]["sources"] = sources
                         advance()
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
@@ -926,6 +964,9 @@ def run(studio, job):
                         directed[vkey] = copy.deepcopy(state["rows"][index][vkey])
             if take.get("composition_reference"):
                 directed["composition_reference"] = take["composition_reference"]
+                if take.get("surface_parent"):
+                    directed["surface_parent"] = take["surface_parent"]
+                    directed["wall_plate"] = bool(index and edit_continuity.shared_surface(state["shots"][index-1],shot))
             directed["body_restage"] = take.get("body_restage",False)
             directed["simplify_cast"] = take.get("simplify_cast",False)
             directed.update(keyframe=take.get("image"), audio=take["audio"])
@@ -1027,6 +1068,8 @@ def run(studio, job):
                     directed["image_prompt"] += "\n"+mark
             if projection and family=="video":
                 directed["lock_projection"] = True
+                if directed.get("surface_parent") and directed["physical_plan"].get("forming"):
+                    directed["projection_plate"] = directed["composition_reference"]
             elif number>1 and not take.get("preserve") and not projection and (family=="image" or not shot_conditioning.empty_cast(shot)):
                 strategy = retry_strategy(family,number,take.get("motion_checks",{}))
                 if family=="image":
@@ -1106,6 +1149,8 @@ def run(studio, job):
             state["reviews"].append({"id":target,"stage":family,"attempt":number+take.get("take_offset",0),
                                      "blocking":take.get("shooting_plan") or take.get("blocking"),
                                      "caption":take[family].get("render_prompt",""),
+                                     "render_correction":directed.get("repair_notes",""),
+                                     "guide_sha256":(take.get("image") or {}).get("sha256"),
                                      "references":take.get("references",[]),
                                      "sha256":take[family]["sha256"], **outcome})
             if outcome["decision"] == "pass":
@@ -1220,19 +1265,10 @@ def run(studio, job):
         for index,shot in enumerate(list(project["shots"])):
             target = shot["id"]
             item = state["takes"].get(target,{})
-            deferred = item.pop("deferred",None)
+            deferred = item.get("deferred")
             if deferred:
-                prepare_recovery(item,shot,project,index)
-                if getattr(engine,"refines_failed_plans",False) is True:
-                    assets_for_shot = {k:project["assets"][k]["approved"] for k in shot["asset_ids"] if project["assets"].get(k,{}).get("approved")}
-                    diagnosis = plan_doctor.diagnose_failures(state,index,assets_for_shot,deferred.get("family","video"))
-                    if diagnosis and diagnosis["action"]=="split":
-                        progress(f"{target} · splitting deferred shot into 2 simpler scenes for recovery")
-                        plan_doctor.split_shot(engine,child(job,f"recover-split-{target}-{len(state['reviews'])}"),project,state,index,diagnosis)
-                        advance()
-                    elif diagnosis and diagnosis["action"]=="enrich":
-                        progress(f"{target} · enriching deferred shot prompt before recovery")
-                        plan_doctor.enrich_shot(engine,child(job,f"recover-enrich-{target}-{len(state['reviews'])}"),project,state,index,diagnosis)
+                prepare_selected(item,shot,project,index)
+                item.pop("deferred")
                 progress(target+" · starting automatic repair")
                 advance()
         for target,item in state["takes"].items():
@@ -1254,6 +1290,8 @@ def run(studio, job):
         candidate = item.get("rejected") or item.get(family) or {}
         if evidence.startswith(("Visual review","Vision model","Enable a working local vision")):
             family = "reviewer"
+        elif evidence.startswith(("Local planning", "Shared Gemma process exited before completing plan")):
+            family = "planner"
         reason = f"{target or 'Film plan'} · {family} needs a decision. {evidence}"
         return {**summary(reason), "issue":{"id":target, "family":family, "reason":evidence,
                                            "preview":candidate.get("path","")}}
@@ -1286,7 +1324,7 @@ def run(studio, job):
             ost_score.mix_score_into_film(output["path"], str(score_wav), str(scored_mp4), ffmpeg=engine.ffmpeg, duck=project["mode"] == "dialogue")
             output = {**output, "path": str(scored_mp4)}
     if state.get("titles"):
-        output = typography.composite_titles(engine,job,output,state["titles"])
+        output = typography.composite_titles(engine,job,output,typography.shadow_titles(state))
     if hasattr(engine,"ffprobe"):
         streams = media.probe(output["path"], engine.ffprobe)["streams"]
         for kind in ("audio","video"):
@@ -1328,7 +1366,7 @@ def apply_recheck(state,row,candidate,result,shot):
             item["deferred"] = {"family":"image","reason":result["evidence"]}
 
 
-def prepare_recovery(item,shot,project,index):
+def prepare_recovery(item,shot,project,index,state=None):
     """Refresh stale guide choices from earlier versions before the next review."""
     item.update(recovery=True, attempts={})
     assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
@@ -1353,6 +1391,10 @@ def prepare_recovery(item,shot,project,index):
     if str(item.get("repair","")).lower()=="none":
         item.pop("repair",None)
     if scene.get("use")=="start" and scene.get("image") and not item.get("image") and not item.get("body_restage"):
+        digest = scene["image"].get("sha256")
+        if state and digest and any(r.get("sha256")==digest for r in repair_memory.failures(state,shot["id"],"image")):
+            item["fresh"] = True
+            return
         # Re-check the supplied opening under the current rules. A reference
         # never substitutes for a successful review.
         item["image"] = scene["image"]
@@ -1362,6 +1404,10 @@ def prepare_recovery(item,shot,project,index):
 
 def reference_labels(image, assets):
     names = {r.get("sha256"):a["name"] for a in assets.values() for r in a.get("images",[]) if r.get("sha256")}
+    for a in assets.values():
+        actor = a.get("performer")
+        if actor:
+            names.update({r["sha256"]:actor["name"]+" → "+a["name"] for r in actor["images"] if r.get("sha256")})
     return [{"name":names.get(r.get("sha256"),"Scene"),"role":r.get("role"),"path":r["path"]}
             for r in image.get("conditioning",{}).get("references",[])]
 
@@ -1384,7 +1430,7 @@ def matching_references(image, shot, assets, style, scene=None):
 def guide_failure(outcome):
     checks = outcome.get("checks",{})
     return visual_review.build_problem(checks) or any(
-        checks.get(k)=="fail" for k in ("cast","identity","wardrobe","anatomy","face_match","animal_match","hand_and_limb_integrity","screen_layout")
+        checks.get(k)=="fail" for k in ("cast","identity","wardrobe","anatomy","face_match","performer_match","animal_match","hand_and_limb_integrity","screen_layout")
     )
 
 
@@ -1422,6 +1468,9 @@ def rebuild_guide(take, shot, outcome):
 
 
 def repair_direction(shot, outcome):
+    if outcome.get("checks",{}).get("performer_match") in ("fail","uncertain"):
+        return ("Restage the visible silhouette against the linked body reference. Separate the hair outline "
+                "and shoulders from the background, keeping the role's own clothing and exact face visibility.")
     if outcome.get("checks",{}).get("camera_motion")=="fail":
         return outcome["correction"]
     if outcome.get("checks",{}).get("screen_layout") in ("fail","uncertain") and edit_continuity.layout(shot):
@@ -1538,6 +1587,8 @@ def check_take(engine, job, shot, project, take, family, previous):
     scene = bible.scene_for(project,index)
     if take.get("composition_reference"):
         scene = {**scene,"use":"reference","image":take["composition_reference"]}
+        if take.get("surface_parent"):
+            shot = {**shot,"composition_reference":take["composition_reference"],"surface_parent":take["surface_parent"]}
     people = shot_conditioning.required_people(shot, assets)
     policy = face_visibility.resolve(shot,assets,people,scene,project,index)
     plan = edit_continuity.physical_plan({**project,"shots":project.get("shots") or [shot]},index,assets,scene)
@@ -1562,7 +1613,7 @@ def check_take(engine, job, shot, project, take, family, previous):
             return {"decision":"repair" if failed else "uncertain","checks":{"cast":"fail" if failed else "uncertain"},
                     "evidence":"Expected one visible person. "+evidence[:600],
                     "correction":"Recompose with the named person alone in an otherwise empty setting."}
-    images = [("Bible reference for "+next(a["name"] for a in assets.values() if r in a["images"])
+    images = [("Bible reference for "+shot_conditioning.reference_name(r,assets)
                +" · "+str(r.get("role") or "appearance").replace("_"," "),r)
               for r in references]
     guide = scene.get("image")
@@ -1605,6 +1656,8 @@ def check_take(engine, job, shot, project, take, family, previous):
     if review_plan:
         spec["scene_plan"] = review_plan
     spec["required_people"] = [assets[key]["name"] for key in people]
+    spec["performers"] = [shot_conditioning.performer_cue(assets[key]) for key in people
+                          if shot_conditioning.performer_view(shot,key,assets[key])]
     if people:
         spec["scale_cue"] = scene_expansion.scale_cue(shot,assets)
     if take.get("blocking"):

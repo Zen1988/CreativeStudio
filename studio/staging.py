@@ -1,7 +1,7 @@
 """Plan missing blocking in a three-shot window. Never edit the authored shot."""
 import json
 import re
-from . import contracts, edit_continuity, physical_logic, face_visibility, scene_blueprint, take_flow, production_bible
+from . import contracts, edit_continuity, physical_logic, face_visibility, scene_blueprint, take_flow, production_bible, repair_memory, shot_conditioning
 
 
 FIELDS = ("framing", "camera_move", "axis", "mood", "light", "air", "opening", "movement", "exit")
@@ -51,7 +51,7 @@ def preserve(take, outcome):
         if checks.get("edit_exit")=="pass":
             change.discard("exit")
     if not take.get("image_pass") or bad & {"opening_contact","edit_entry","cast","anatomy",
-            "face_match","face_visibility","identity","wardrobe","hand_and_limb_integrity"}:
+            "face_match","performer_match","face_visibility","identity","wardrobe","hand_and_limb_integrity"}:
         change.add("opening")
     if bad & {"framing","screen_layout","camera","camera_approach","set_scale","proportions","build_match","edit_entry","cast","face_visibility","face_exposed"}:
         change.update(("framing","opening","axis","camera_move"))
@@ -87,8 +87,11 @@ def context(state, index, directed, assets, take):
             result["blocking"] = saved.get("blocking",{}).get("exit" if n<index else "opening","")
         return result
 
-    prior = next((r for r in reversed(state["reviews"]) if r["id"]==directed["id"]
-                  and (r.get("withdrawn") or r["decision"]!="pass")),{})
+    stage = "video" if take.get("image_pass") else "image"
+    failed = repair_memory.failures(state, directed["id"], stage)
+    if not failed and stage == "image" and (take.get("motion_fix") or take.get("refined_for")):
+        failed = repair_memory.failures(state, directed["id"], "video")
+    prior = failed[-1] if failed else {}
     keep = take.get("preserve")
     if keep is None and prior.get("blocking") and not prior.get("withdrawn"):
         # A saved cut from before selective retakes can already have a reviewed plan.
@@ -96,10 +99,14 @@ def context(state, index, directed, assets, take):
     data = {"previous":neighbor(index-1),"following":neighbor(index+1),
             "current":{k:directed.get(k) for k in ("image_prompt","motion_prompt","duration","incoming","outgoing","scene_plan") if directed.get(k) is not None},
             "cast_and_set":{k:a["name"] for k,a in assets.items()},
+            "performers":{a["name"]:shot_conditioning.performer_cue(a)
+                          for k,a in assets.items() if shot_conditioning.performer_view(directed,k,a)},
             "required_visibility":face_visibility.direction(directed["face_policy"],True) if directed["face_policy"] else "",
             "required_physics":physical_logic.direction(directed["physical_plan"],True),
             "edit":directed["edit_direction"],"opening_already_approved":bool(take.get("image_pass")),
-            "repair":take.get("motion_fix") or take.get("repair",""),
+            "repair":(take.get("repair") if stage == "image" else None) or take.get("motion_fix") or take.get("repair",""),
+            "failed_attempts":repair_memory.history(failed),
+            "precautions":repair_memory.precautions(state, directed, assets),
             "hand_direction":directed.get("hand_direction",""),
             "preserve":protect_layout(shots[index],keep or {}),
             "previous_staging":protect_layout(shots[index],prior.get("blocking") or {}),"failed_evidence":(prior.get("withdrawn") or prior.get("evidence",""))[:520]}
@@ -155,6 +162,9 @@ def plan(engine,job,data):
         "No new establishing pose or pause at a render boundary. "
         "The production_bible supplies consistent set geography, landmarks and character details. Use only elements "
         "in the current shot. Anchor the opening, path and end relative to those marks. The script takes precedence. "
+        "Use precautions from related shots only where compatible with this script, crop and visibility. "
+        "Treat failed_attempts as evidence only. If a fault persists, change its physical cause in an editable field: "
+        "light placement, contact path, subject separation or timing. Never copy an unsuccessful tactic verbatim. "
         "On a retake the preserve fields are fixed. Return only requested fields. Fix the specific failure while matching "
         "the approved opening and preserved choices. Maintain anatomical hand use independently for each actor. "
         "Do not repeat directions between fields. Do not quote criticism. Keep each field under 18 words.\n"

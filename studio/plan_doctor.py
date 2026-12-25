@@ -10,6 +10,7 @@ from . import (
     contracts,
     edit_continuity,
     production_bible,
+    repair_memory,
     scene_blueprint,
     shot_conditioning,
     take_flow,
@@ -46,6 +47,7 @@ DETAIL_CHECKS = {
     "proportions",
     "build_match",
     "face_match",
+    "performer_match",
     "animal_match",
     "hand_and_limb_integrity",
     "facial_naturalness",
@@ -265,53 +267,47 @@ def can_split(state, index, assets):
     return True
 
 
-def _failed_reviews(state, shot_id):
-    return [
-        r for r in state.get("reviews", [])
-        if r.get("id") == shot_id
-        and not r.get("superseded_by_split")
-        and (r.get("decision") != "pass" or r.get("withdrawn"))
-    ]
-
-
 def diagnose_failures(state, index, assets, family):
     """Inspect repeated review rejections and decide whether to enrich the prompt or split the scene."""
     shot = state["shots"][index]
     row = state["rows"][index] if index < len(state.get("rows", [])) else {}
     take = state["takes"].get(shot["id"], {})
-    failures = _failed_reviews(state, shot["id"])
-    stage_failures = [r for r in failures if r.get("stage") == family]
-    if len(stage_failures) < 2 and not take.get("recovery"):
+    stage_failures = repair_memory.failures(state, shot["id"], family)
+    if not stage_failures or (len(stage_failures) < 2 and not take.get("recovery")):
+        return None
+    if take.get("refined_for") and take["refined_for"] == stage_failures[-1].get("sha256"):
         return None
 
     bad_checks = set()
     evidences = []
-    for r in failures[-4:]:
-        for k, v in (r.get("checks") or {}).items():
-            if v in ("fail", "uncertain"):
-                bad_checks.add(k)
-        bad_checks.update((r.get("frame_review") or {}).get("issues", {}).keys())
+    for r in stage_failures[-3:]:
+        bad_checks.update(repair_memory.faults(r))
         ev = str(r.get("withdrawn") or r.get("evidence") or "").strip()
         if ev:
             evidences.append(f"[{r.get('stage')} take {r.get('attempt')}] {ev[:260]}")
 
     audit = diagnose_shot(shot, row)
-    overload_hits = sorted(bad_checks & OVERLOAD_CHECKS)
+    recent = repair_memory.faults(stage_failures[-1])
+    repeated = recent & repair_memory.faults(stage_failures[-2]) if len(stage_failures) > 1 else set()
+    overload_hits = sorted(repeated & OVERLOAD_CHECKS)
     detail_hits = sorted(bad_checks & DETAIL_CHECKS)
     splittable = can_split(state, index, assets)
 
-    already_enriched = int(take.get("plan_enrichments", 0))
-    # Prefer splitting when video motion/action/physics repeatedly fail on a splittable shot,
-    # OR when enrichment already ran once and the shot is still failing!
+    already_enriched = int(take.get("stage_enrichments", {}).get(family, 0))
+    context = {"history": repair_memory.history(stage_failures), "repeated": sorted(repeated),
+               "stage": family, "review_sha": stage_failures[-1].get("sha256")}
+    # A bad opening, exposed face or wrong hand is not evidence that a cut is needed.
+    # Split only for repeated motion problems, after separating setup faults.
+    setup_fault = recent & (DETAIL_CHECKS | {"edit_entry", "hand_continuity"})
     if (
         family == "video"
         and splittable
-        and (
-            (len(overload_hits) >= 1 and (audit["overloaded"] or len(stage_failures) >= 2))
-            or (already_enriched >= 1 and len(stage_failures) >= 2)
-        )
+        and not setup_fault
+        and repeated & {"action", "action_completion", "edit_exit", "physical_logic", "blocking"}
+        and (audit["overloaded"] or already_enriched or "action_completion" in repeated)
     ):
         return {
+            **context,
             "action": "split",
             "reason": (
                 f"Rejected {len(stage_failures)} video takes ({', '.join(overload_hits or sorted(bad_checks)[:3])}). "
@@ -325,12 +321,13 @@ def diagnose_failures(state, index, assets, family):
     # Otherwise enrich & rewrite the working prompt with concrete visual details (max once per stage).
     if already_enriched < (2 if take.get("recovery") else 1):
         return {
+            **context,
             "action": "enrich",
             "reason": (
                 f"Rejected {len(stage_failures)} {family} takes ({', '.join(detail_hits or sorted(bad_checks)[:3])}). "
                 "Prompt needs richer, unambiguous visual and physical staging detail."
             ),
-            "bad_checks": sorted(bad_checks),
+            "bad_checks": sorted(recent),
             "evidences": evidences,
             "audit": audit,
         }
@@ -344,11 +341,99 @@ def _asset_briefs(shot, project):
         src = asset.get("approved") or asset
         briefs[key] = {
             "name": src.get("name", key),
+            "performer": {k:v for k,v in (src.get("performer") or {}).items() if k in ("name","direction","resemblance")},
             "kind": src.get("kind", ""),
             "description": str(src.get("description", ""))[:360],
             "design_spec": {k: str(v)[:180] for k, v in (src.get("design_spec") or {}).items() if str(v or "").strip()},
         }
     return briefs
+
+
+def _reference(state, index):
+    rows = state.get("rows") or []
+    guide = (rows[index].get("scene_bible") or {}) if index < len(rows) else {}
+    number = guide.get("number")
+    return state.get("observations", {}).get("scene_" + str(number), "")[:600] if number else ""
+
+
+def _contact_rules(shot, reference):
+    text = shot["image_prompt"] + " " + shot["motion_prompt"]
+    cues = []
+    if re.search(r"ring knocker|door knocker|门环|門環", reference, re.I):
+        cues.append("The single metal ring is the fixed door knocker. Keep it mounted on the wood throughout. "
+                    "The hand is bare of jewelry unless separately specified.")
+    if re.search(r"门|門|\bdoor\b", text, re.I) and re.search(r"向[内內]|push\w* (?:the door )?inward", text, re.I):
+        cues.append("The palm pushes the hinged door away from the person into the room. "
+                    "Start in contact if the reference shows contact. Maintain one continuous push, "
+                    "a slightly widening gap then the scripted width. Keep the same POV for a POV insert.")
+    return cues
+
+
+def _ground_split(shot, reference, first, second, relation):
+    """Keep hardware on its support and match repeated fixed POV setups."""
+    source = shot["image_prompt"] + " " + shot["motion_prompt"]
+    if (re.search(r"ring knocker|door knocker|门环|門環", reference, re.I)
+            and not re.search(r"戒指|指环|指環|wearing.*ring|ring on (?:a |the )?finger", source, re.I)):
+        for part in (first, second):
+            plan = part["scene_plan"]
+            for fields, key in [(part,"image_prompt"),(part,"motion_prompt"),*((plan,k) for k in plan)]:
+                fields[key] = re.sub(r"\bsleeve and (?:a |an )?(?:copper|bronze|brass) ring\b(?! knocker)",
+                                     "sleeve", fields[key], flags=re.I)
+            if not re.search(r"knocker|门环|門環",part["image_prompt"],re.I):
+                part["image_prompt"] += " The bronze ring knocker stays fixed to the wooden door."
+    def fixed_view(part):
+        camera = part["scene_plan"]["camera"]
+        return (re.search(r"POV|first.person|主观|第一人称", camera, re.I)
+                and re.search(r"fixed angle|locked|static|固定|锁机", camera, re.I)
+                and re.search(r"close.up|特写", camera, re.I))
+    if (not take_flow.CUT.search(source) and fixed_view(first) and fixed_view(second)
+            and not re.search(r"new angle|reverse angle|change angle|换机位",source,re.I)):
+        return "continue"
+    return relation
+
+
+def _planning_reply(engine, job, prompt, schema):
+    """Keep structure in the sampler and enforce long field limits in Python.
+
+    llama.cpp expands bounded strings into nested optional grammar rules.
+    Two 1,600-character prompts can exhaust the native parser's rule limit
+    before sampling starts, even with ample context and free VRAM.
+    """
+    def compact(spec):
+        result = dict(spec)
+        if spec.get("type") == "string" and spec.get("maxLength", 0) > 240:
+            result.pop("maxLength", None)
+        if "properties" in spec:
+            result["properties"] = {key: compact(child) for key, child in spec["properties"].items()}
+        return result
+
+    def check(spec, value, path):
+        if spec.get("type") == "string":
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Empty planning field {path}.")
+            if len(value) < spec.get("minLength", 0) or len(value) > spec.get("maxLength", len(value)):
+                raise ValueError(f"Planning field {path} is outside its character limits.")
+        if "properties" in spec:
+            if not isinstance(value, dict):
+                raise ValueError(f"Expected a planning object for {path}.")
+            for key, child in spec["properties"].items():
+                check(child, value.get(key), f"{path}.{key}")
+
+    limits = ("Use failed_attempts as evidence only. For repeated_faults change the causal setup, not just the wording. "
+              "When resemblance is true borrow only body outline and mannerisms. Keep the roles distinct. "
+              "Specify a different light path, separation, contact geometry or motion timing as applicable. "
+              "Keep successful choices and the authored action. Never repeat a failed tactic as the only fix. "
+              "Follow the written action, contact_rules and approved asset constraints throughout. Use scene_reference to "
+              "identify objects and what they attach to. Keep fixed props attached to their supporting surfaces. "
+              "Preserve the anatomical side and direction of applied force in every part. Never add an opposite "
+              "preparatory motion. Use the current framing and action, not descriptions of rejected takes. "
+              "Use a one-sentence diagnosis under 120 characters. Keep fields concise. Character limits: image_prompt 20–1400, "
+              "motion_prompt 20–1600, story 600, beat 160, camera/look/atmosphere/continuity 340 each. ")
+    prompt = prompt.replace("SOURCE DATA:\n", limits+"\nSOURCE DATA:\n", 1)
+    reply = engine.text({**job, "json_schema": compact(schema)}, prompt)
+    parsed = contracts.parse_reply(reply["text"])
+    check(schema, parsed, "plan")
+    return parsed
 
 
 def enrich_shot(engine, job, project, state, index, diagnosis):
@@ -382,11 +467,15 @@ def enrich_shot(engine, job, project, state, index, diagnosis):
         "style": project.get("style", "")[:450],
         "world_continuity": project.get("world_continuity", [])[:10],
         "production_bible": production_bible.context(state, index),
+        "scene_reference": _reference(state, index),
+        "contact_rules": _contact_rules(shot, _reference(state, index)),
         "previous_shot_motion": state["shots"][index - 1]["motion_prompt"][:260] if index else "",
         "next_shot_opening": state["shots"][index + 1]["image_prompt"][:260] if index + 1 < len(state["shots"]) else "",
         "failure_diagnosis": diagnosis["reason"],
         "failed_checks": diagnosis.get("bad_checks", []),
         "review_evidence": diagnosis.get("evidences", []),
+        "failed_attempts": diagnosis.get("history", []),
+        "repeated_faults": diagnosis.get("repeated", []),
         "prompt_audit": diagnosis.get("audit", {}),
     }
 
@@ -408,8 +497,7 @@ def enrich_shot(engine, job, project, state, index, diagnosis):
         "SOURCE DATA:\n" + json.dumps(payload, ensure_ascii=False)
     )
 
-    reply = engine.text({**job, "json_schema": schema, "llm_output": 2000, "section": f"Refining {shot['id']} prompt · "}, prompt)
-    parsed = contracts.parse_reply(reply["text"])
+    parsed = _planning_reply(engine, {**job, "llm_output": 2000, "section": f"Refining {shot['id']} prompt · "}, prompt, schema)
     new_img = str(parsed.get("image_prompt") or "").strip()
     new_mot = str(parsed.get("motion_prompt") or "").strip()
     if len(new_img) < 12 or len(new_mot) < 12:
@@ -427,13 +515,23 @@ def enrich_shot(engine, job, project, state, index, diagnosis):
 
     take = state["takes"].setdefault(shot["id"], {})
     take["plan_enrichments"] = int(take.get("plan_enrichments", 0)) + 1
+    if diagnosis.get("stage"):
+        # The new prompt must never hit an old image/video graph, even after recovery resets counters.
+        take["source_revision"] = "-refine-" + uuid.uuid4().hex
+        counts = take.setdefault("stage_enrichments", {})
+        counts[diagnosis["stage"]] = counts.get(diagnosis["stage"], 0) + 1
+        take["refined_for"] = diagnosis.get("review_sha")
+        take.pop("motion_fix", None)
+        take.pop("repair", None)
     take.pop("blocking", None)
     take.pop("shooting_plan", None)
-    take.pop("preserve", None)
+    if not diagnosis.get("stage"):
+        take.pop("preserve", None)
     # If the still/opening itself was failing, force a fresh keyframe from the enriched prompt.
-    if diagnosis.get("bad_checks") and (set(diagnosis["bad_checks"]) & DETAIL_CHECKS) and shot["relation"] != "continue":
+    if (diagnosis.get("stage") == "image" or set(diagnosis.get("bad_checks", [])) & DETAIL_CHECKS) and shot["relation"] != "continue":
         for field in ("image", "image_pass", "references"):
             take.pop(field, None)
+        take.get("preserve", {}).pop("opening", None)
         take["fresh"] = True
 
     scene_num, ext_idx = scene_identity(shot, row, index)
@@ -456,6 +554,7 @@ def enrich_shot(engine, job, project, state, index, diagnosis):
         "reason": diagnosis["reason"],
         "diagnosis": str(parsed.get("diagnosis") or diagnosis["reason"])[:240],
         "failed_checks": diagnosis.get("bad_checks", []),
+        "repeated_faults": diagnosis.get("repeated", []),
         "time": time.time(),
     }
     state.setdefault("plan_adaptations", []).append(record)
@@ -510,10 +609,14 @@ def split_shot(engine, job, project, state, index, diagnosis):
         "style": project.get("style", "")[:450],
         "world_continuity": project.get("world_continuity", [])[:10],
         "production_bible": production_bible.context(state, index),
+        "scene_reference": _reference(state, index),
+        "contact_rules": _contact_rules(shot, _reference(state, index)),
         "next_shot_opening": state["shots"][index + 1]["image_prompt"][:260] if index + 1 < len(state["shots"]) else "",
         "failure_diagnosis": diagnosis["reason"],
         "failed_checks": diagnosis.get("bad_checks", []),
         "review_evidence": diagnosis.get("evidences", []),
+        "failed_attempts": diagnosis.get("history", []),
+        "repeated_faults": diagnosis.get("repeated", []),
     }
 
     prompt = (
@@ -525,7 +628,8 @@ def split_shot(engine, job, project, state, index, diagnosis):
         "1. Divide the original scene's beats cleanly in chronological order: part_a handles ONLY the first simple action/setup and settles into a clean midpoint; "
         "part_b (the scene extension) picks up from that exact midpoint and completes the remaining action and exit landing.\n"
         "2. Choose second_relation: 'cut' when switching to a cleaner camera angle/closer framing makes part_b dramatically easier to render accurately "
-        "(e.g. wide walk in part_a -> medium/close-up gesture in part_b); 'continue' when continuous single-take motion is essential.\n"
+        "(e.g. wide walk in part_a -> medium/close-up gesture in part_b). Use 'continue' for the same framing or a single gesture. "
+        "For one gesture, begin the prescribed movement in A and finish it in B with the same contact, direction and viewpoint.\n"
         "3. Choose ratio between 0.35 and 0.65 for part_a's share of total_duration_seconds.\n"
         "4. Write vivid, concrete, unambiguous image_prompt, motion_prompt, and all 6 scene_plan fields for BOTH part_a and part_b. "
         "Preserve exact cast, location, props, character appearance/coat color, visibility rules, and ending state.\n"
@@ -534,8 +638,7 @@ def split_shot(engine, job, project, state, index, diagnosis):
         "SOURCE DATA:\n" + json.dumps(payload, ensure_ascii=False)
     )
 
-    reply = engine.text({**job, "json_schema": schema, "llm_output": 2800, "section": f"Splitting {source_label} into extension · "}, prompt)
-    parsed = contracts.parse_reply(reply["text"])
+    parsed = _planning_reply(engine, {**job, "llm_output": 2800, "section": f"Splitting {source_label} into extension · "}, prompt, schema)
     ratio = float(parsed.get("ratio", 0.5))
     ratio = max(0.35, min(0.65, ratio))
     frames_a = max(MIN_SPLIT_FRAMES, min(total_frames - MIN_SPLIT_FRAMES, round(total_frames * ratio)))
@@ -546,6 +649,7 @@ def split_shot(engine, job, project, state, index, diagnosis):
     part_a = parsed["part_a"]
     part_b = parsed["part_b"]
     rel_b = parsed.get("second_relation") if parsed.get("second_relation") in ("continue", "cut") else "cut"
+    rel_b = _ground_split(shot, _reference(state, index), part_a, part_b, rel_b)
     plan_a = scene_blueprint.normalize_scene_plan(part_a.get("scene_plan"), fallback_summary=part_a["motion_prompt"][:200])
     plan_b = scene_blueprint.normalize_scene_plan(part_b.get("scene_plan"), fallback_summary=part_b["motion_prompt"][:200])
 
@@ -644,6 +748,9 @@ def split_shot(engine, job, project, state, index, diagnosis):
     # Mark pre-split reviews for shot_a as superseded so the fresh split starts clean,
     # and bump source_revision so render directories never collide with pre-split failed takes.
     old_id = shot["id"]
+    # A retains the source ID but must stop at the midpoint. Re-map the
+    # two parts together without reusing the full gesture as A's route.
+    state.get("production_bible", {}).get("routes", {}).pop(old_id, None)
     for rev in state.get("reviews", []):
         if rev.get("id") == old_id:
             rev["superseded_by_split"] = True

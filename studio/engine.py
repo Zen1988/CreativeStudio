@@ -50,6 +50,7 @@ def bind(value: Any, context: dict) -> Any:
 
 
 class LiveEngine:
+    plans_film_edit = True
     scans_every_frame = True
     plans_edits = True
     expands_scene_plans = True
@@ -724,7 +725,13 @@ class LiveEngine:
                     dx,dy = w//16,h//16
                     request["push_crop"] = [w-2*dx,h-2*dy,dx,dy]
             lora_binding.resolve(self.client, request)
-            graph = workflows.video(request, keyframe["path"], prepared_audio, frames, previous, skip, overlap)
+            start_image = keyframe["path"]
+            if shot.get("projection_plate") and not previous:
+                if not request.get("end_guide"):
+                    raise ValueError("A projected reveal requires LTXVAddGuide to retain the filmed wall.")
+                start_image = media.verify(shot["projection_plate"])
+                request.update(target_image=media.verify(keyframe),guide_frame=max(1,frames//3),end_guide=.86)
+            graph = workflows.video(request, start_image, prepared_audio, frames, previous, skip, overlap)
             lora_binding.verify_graph(graph, request, video=True)
             atomic_write_json(graph_path, graph)
         lora_binding.verify_graph(graph, self.config["video"], video=True)

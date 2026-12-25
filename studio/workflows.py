@@ -104,7 +104,7 @@ def video(request, still, audio, frames, previous="", skip=0, overlap=9):
         if i==1 and not previous and request.get("end_guide"):
             # Soft keyframe conditioning in the coarse pass. The existing crop
             # removes the extra guide latent before upscaling and decoding.
-            end = source
+            end = load_image(add,"target_image",request["target_image"]) if request.get("target_image") else source
             if request.get("push_crop"):
                 width,height,x,y = request["push_crop"]
                 end = add("closer_view","ImageCrop",image=source,width=width,height=height,x=x,y=y)

@@ -112,7 +112,8 @@ def resolve(shot, assets, scene):
             rules[key]["canopy"] = True
     stop = bool(actors and stop_required(action))
     door = bool(re.search(r"门|門|\bdoor\b",image+action,re.I) and re.search(
-        r"(?:门|門).{0,5}(?:推开|打开|開|开)|推[开開]?[门門]|(?:opens?|pushes?).{0,18}\bdoor\b",action,re.I))
+        r"(?:门|門).{0,5}(?:推开|打开|開|开)|推[开開]?[门門]|(?:opens?|push(?:es|ing)?).{0,18}\bdoor\b|"
+        r"\bpress(?:es|ing)?\b.{0,20}\bdoor\b.{0,18}\b(?:inwards?|open|outwards?)\b",action,re.I))
     tether = tether_rule(image+" "+action,assets,actors)
     if not rules and not stop and not door and not tether:
         return {}
@@ -172,6 +173,9 @@ def direction(plan, temporal):
         if plan.get("soft_exit"):
             parts.append("Finish the physical opening before the last half second. The foreground falls out of focus as the light becomes the visual link.")
     if plan.get("wall"):
+        if temporal and plan.get("forming"):
+            parts.append("Begin on the same bare wall. Shade spreads visibly from its anchored edge immediately. "
+                         "Build the silhouette in place over the first third, then stretch its contour.")
         parts.append("Side light grazes the wall. The cast shadow is a reduction of light on the same material. "
                      "Keep surface grain, cracks and highlights traceable across the boundary. "
                      "A soft penumbra follows the uneven surface. Reflected fill light reveals detail inside the shadow. "

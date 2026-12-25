@@ -1171,7 +1171,13 @@ class Studio:
                 prompt += f"\nReference {len(references)} guides composition and lighting. Keep each character's own identity reference."
                 if shot.get("physical_plan",{}).get("props"):
                     prompt += " Written prop assignments override the reference pose, including the anatomical hand. Show the point of contact clearly."
-                if shot.get("physical_plan",{}).get("wall"):
+                if shot.get("wall_plate"):
+                    prompt += (" This last reference is the filmed wall. Preserve every crack, texture, angle and "
+                               "screen position edge to edge. Change only the specified light and shadow.")
+                elif shot.get("surface_parent"):
+                    prompt += (" This is the preceding filmed frame. Carry its viewpoint, landmark positions and "
+                               "ongoing gesture into the next phase. Keep the current cast and scripted action.")
+                elif shot.get("physical_plan",{}).get("wall"):
                     prompt += " Match this scene picture's shadow attachment, orientation, light falloff and visible masonry. Extend the wall laterally into widescreen without stretching the design."
             previous_quality=(shot.get('candidate_image') or {}).get('quality') or {}
             if previous_quality.get('decision')=='repair' and not job.get("director"):

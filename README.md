@@ -128,6 +128,10 @@ The still prompt describes the opening. The video prompt adds the timed action a
 
 ## Face visibility in the film bible
 
+For two distinct characters who should look familiar, add `Resembles: Xiaoyu` to the second character's section. Use the exact source name and label a full-body view of that character. The Director borrows silhouette and proportions while keeping the second character's wardrobe, identity and face rules. A hand insert or mouth detail keeps its own framing. Put a later reveal with a different likeness in a separate role.
+
+For the same actor in another role, use `Performer: Xiaoyu` instead. List only the role in the scene cast. The Director uses the extra picture as a reference for one subject.
+
 The director reads character descriptions and individual scene directions in English or Chinese. For example, “face always hidden in shadow” applies to subsequent appearances. “镜头不找脸” on a wrist close-up keeps the head outside the crop in every part of the scene. A mouth detail permits only the scripted fragment. A portrait supplies identity without granting permission to show a face.
 
 For precise control add a separate `Face visibility: hidden` line under a character. In a scene, use the exact cast names, for example `Face visibility: Lin=hidden; Mei=visible`. A scene entry overrides that character's default. Choose `hidden` for an unreadable silhouette, `out` for a face outside the frame, `insert` for a hand detail, `mouth` for lips only or `visible` for a readable face. Use `Lin=reveal` in a scene that starts concealed, with a distinct Motion sentence such as “Lin turns to reveal her face.” For split scenes Studio uses the part containing the cue, falling back to the final part. Give subsequent scenes their own direction if visibility changes permanently.
@@ -191,6 +195,10 @@ The separate whole-shot review uses selected frames and Bible references to chec
 For a full shot of clean black, write `Hold on black` or `保持全黑` as the complete action with an empty cast. Studio creates a black background directly and checks brightness and color across every decoded frame before adding titles. A credit-only continuation can also use this path after an explicit fade to black when the credits cover its entire duration. A dark scene, fading embers or a cut to black at the end of a visible shot keep their scripted action.
 
 Write the story beats and any details you care about. The local planner fills gaps in the opening, movement and ending using the previous approved ending when available and the next scripted beat. For example, a hand pushing a door can finish the movement early enough for the light through the gap to lead into the next shot. An explicit hand, camera position, reveal or cut in the Bible takes priority. The saved cut keeps the staging for each reviewed attempt. On rejection the planner sees the failed staging and evidence and revises the next attempt.
+
+Open **Production Bible addendum → Film edit** to see how the Director intends each shot to lead into the next. The local planner reads the story and an outline of the film, then considers each outgoing action alongside the next opening, lyrics, timing and title cues. It saves one decision per transition. This adds planning time before rendering. A restart can reuse completed decisions. Rewriting a shot prompts a fresh look at both neighboring edits.
+
+A verse change can carry an action across the beat. A later return to an empty location can instead cut straight to what has changed. When a transformation needs the same camera view, the next shot waits for the approved frame it depends on. An independent scene can be scheduled separately. The plan describes the intended edit. Watch the rendered join to judge the result.
 
 The reviewer inspects the opening separately for carried props and projected wall shadows. It checks visible support, changes of grip, scripted stops, door movement, eyes and facial motion. For a wall shadow it looks for a change in illumination across the same surface feature. A locked projection also requires a connected base and stable landmarks. Scripted contour changes need evidence of local changes in light before a final flash. A human silhouette in a doorway does not automatically require wall projection.
 

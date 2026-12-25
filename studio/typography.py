@@ -39,6 +39,46 @@ def generate(engine, job, asset, project, managed):
         "text_method": "font_render", "font_style": selected, "transparent": True}, "image")
 
 
+def shadow_titles(state):
+    """Find authored ink cues that take over from a projected silhouette."""
+    from . import edit_continuity, shot_conditioning
+    titles = [dict(c) for c in state["titles"]]
+    clock = 0
+    for a,b in zip(state["shots"],state["shots"][1:]):
+        clock += a["duration"]
+        if edit_continuity.shared_surface(a,b) and shot_conditioning.projected(a,{}):
+            for cue in titles:
+                if cue["look"] in ("ink","shadow") and abs(cue["start"]-clock)<1/24:
+                    cue["from_projection"] = True
+    return titles
+
+
+def ink_transition(frame, layer, directory, count=24):
+    """Contract the last projected shadow toward the actual glyph strokes during the flash."""
+    from PIL import ImageChops, ImageOps, ImageFilter
+    w,h=layer.size
+    glyph=layer.getchannel("A")
+    ink=ImageOps.invert(frame.convert("L")).filter(ImageFilter.GaussianBlur(max(1,h/110)))
+    ink=ImageOps.autocontrast(ink,cutoff=6).point(lambda x: max(0,(x-94)*1.45))
+    for i in range(count+1):
+        u=i/count
+        t=u*u*(3-2*u)
+        # The dark area narrows as the strokes resolve. The last frame is
+        # the unmodified Unicode title and is held by the overlay filter.
+        if i==count:
+            out=layer
+        else:
+            size=round(w*(1-.52*t)),round(h*(1-.64*t))
+            mass=Image.new("L",layer.size)
+            mass.paste(ink.resize(size,Image.Resampling.BILINEAR),((w-size[0])//2,(h-size[1])//2))
+            mass=mass.point(lambda x:x*min(1,5*u)*(1-t))
+            strokes=glyph.filter(ImageFilter.GaussianBlur(max(.05,h*.032*(1-t)**2)))
+            strokes=strokes.point(lambda x:min(255,x*min(1,2*t)*(1+3*(1-t))))
+            out=Image.new("RGBA",layer.size)
+            out.putalpha(ImageChops.lighter(mass,strokes))
+        out.save(directory/f"ink-{i:03}.png",compress_level=1)
+
+
 def composite_titles(engine, job, film, cues):
     """Use glyph masks after motion rendering, so lettering survives every frame."""
     from . import media, platform_utils
@@ -69,6 +109,20 @@ def composite_titles(engine, job, film, cues):
         layer.paste("white" if cue["look"]=="white" else "black",
                     ((width-mask.width)//2,(height-mask.height)//2,(width-mask.width)//2+mask.width,(height-mask.height)//2+mask.height),mask)
         layer.save(path)
+        if cue.get("from_projection") and cue["start"]>=.5:
+            folder=directory/f"ink-{i}"
+            folder.mkdir(exist_ok=True)
+            sample=folder/"projection.png"
+            media.run([engine.ffmpeg,"-y","-v","error","-ss",str(cue["start"]-.45),
+                       "-i",film["path"],"-frames:v","1",str(sample)])
+            with Image.open(sample) as last:
+                ink_transition(last,layer,folder)
+            start=cue["start"]-.25
+            command += ["-framerate","24","-i",str(folder/"ink-%03d.png")]
+            filters.append(f"[{i}:v]setpts=PTS+{start}/TB[ink{i}]")
+            filters.append(f"[{stream}][ink{i}]overlay=repeatlast=1:enable='gte(t,{start})*lt(t,{cue['end']})'[v{i}]")
+            stream=f"v{i}"
+            continue
         command += ["-i",str(path)]
         filters.append(f"[{stream}][{i}:v]overlay=enable='gte(t,{cue['start']})*lt(t,{cue['end']})'[v{i}]")
         stream = f"v{i}"

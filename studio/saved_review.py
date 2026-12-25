@@ -9,7 +9,8 @@ def pending(state):
     by_id = {shot["id"]:i for i,shot in enumerate(state["shots"])}
     for row in reversed(state["reviews"]):
         scan = row.get("frame_review") or {}
-        if (not scan.get("flagged") or scan.get("context_review") or row.get("recheck")
+        if (row.get("superseded_by_split") or row.get("superseded_by_direction")
+                or not scan.get("flagged") or scan.get("context_review") or row.get("recheck")
                 or row.get("withdrawn") or row.get("stage")!="video" or row.get("decision")!="repair"
                 or row["id"] not in by_id or row.get("sha256")!=scan.get("sha256")):
             continue

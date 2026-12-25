@@ -9,6 +9,17 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from studio.atomic_write import atomic_write_json
 
 
+def read_completed(path):
+    """A newly published file can be briefly locked by Windows sync or scanning."""
+    for delay in (.05, .15, .35, .75, 1.5, None):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
 class Session:
     """The Director calls one task at a time. Copies of its engine share this owner."""
     def __init__(self):
@@ -59,10 +70,10 @@ class Session:
                 if time.monotonic()-start>deadline:
                     raise ValueError("Shared Gemma timed out during "+kind)
                 time.sleep(.12)
-            report = json.loads(ack.read_text(encoding="utf-8"))
+            report = read_completed(ack)
             if report.get("error") or not result.exists():
                 raise ValueError(("Visual review" if kind=="review" else "Local planning")+" failed: "+report.get("error","missing result"))
-            return json.loads(result.read_text(encoding="utf-8"))
+            return read_completed(result)
         except BaseException:
             self.release()
             raise

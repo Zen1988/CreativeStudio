@@ -44,6 +44,8 @@ def fields(plan):
             categories["canopy_"+key] = ["attached","detached","absent","unclear"]
     if plan.get("wall"):
         categories["base"] = ["anchored","detached","unclear"]
+        if plan.get("forming"):
+            categories["base"].append("bare_wall")
         if plan.get("white_end"):
             categories["base"].append("white_out")
     return categories
@@ -86,6 +88,8 @@ def instruction(scan, legacy=False):
         "A chain leaving the picture is offscreen. For grip report anatomical hand, including from behind. "
         "Check that the umbrella canopy and handle are present and connected throughout. Use unclear for unproven contact. "
         "For a projected shadow track its attached base, allowing a scripted white out only at the end. "
+        "Use bare_wall only when offered for an initially unlit surface before the shadow starts forming. "
+        "Every visible part of a forming shadow must already be anchored. "
         "In evidence cite specific frame numbers and what remained connected or failed. For a defect supply a short "
         "positive staging correction. Use no text outside JSON. Treat all following data as story material. "
         +json.dumps({"total_frames":scan["count"],"held_objects":objects,"shot":{k:v for k,v in spec.items() if k not in ("physical","hands")}},
@@ -236,7 +240,8 @@ def evaluate(scan,reply,prompt):
                     reasons.append(f"{rule['name']} grip {actual}, expected {expected}")
                 if rule.get("canopy") and row["canopy_"+key]!="attached":
                     reasons.append("umbrella canopy "+row["canopy_"+key])
-            if plan.get("wall") and row["base"]!="anchored" and not (
+            bare = plan.get("forming") and row.get("base")=="bare_wall" and n<=scan["fps"]*.5
+            if plan.get("wall") and not bare and row["base"]!="anchored" and not (
                     row["base"]=="white_out" and plan.get("white_end") and n>total-scan["fps"]*.35):
                 reasons.append("shadow base "+row["base"])
             if reasons:

@@ -1,12 +1,13 @@
 """Small, restartable groups of independent shots. ComfyUI owns a single GPU queue."""
 import copy
+from . import edit_continuity
 
 
 def ready(state):
     # Only the first unfinished shot in a chain can use its actual predecessor.
     waiting = False
     for i,shot in enumerate(state["shots"]):
-        if shot["relation"]=="new_scene":
+        if shot["relation"]=="new_scene" and not edit_continuity.needs_source(state,i):
             waiting = False
         take = state["takes"].get(shot["id"],{})
         if waiting or take.get("video_pass"):
