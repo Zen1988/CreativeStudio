@@ -49,7 +49,7 @@ def repeated_setup(state, key, digest):
     """Count confirmed failures of distinct renders conditioned on this exact still."""
     if not digest:
         return None
-    groups = {"face":{"face_continuity","facial_naturalness","face_distortion","face_match","identity_drift"},
+    groups = {"face":{"face_continuity","facial_naturalness","face_distortion","face_match","identity_drift","incidental_face"},
               "contact":{"hand_continuity","hand_and_limb_integrity","opening_contact","grip"},
               "action":{"action_completion","blocking","physical_logic"}}
     strikes = []
@@ -99,7 +99,7 @@ def treatment(state,shot,stage):
         return {}
     groups={
         "hands":{"hand_continuity","hand_and_limb_integrity"},
-        "face":{"face_continuity","facial_naturalness","face_distortion","face_match","identity_drift"},
+        "face":{"face_continuity","facial_naturalness","face_distortion","face_match","identity_drift","incidental_face"},
         "contact":{"physical_evidence","physical_logic","opening_contact","tether","grip"},
         "layout":{"framing","screen_layout","set_scale","proportions"},
         "landing":{"action","action_completion","edit_exit","blocking"},

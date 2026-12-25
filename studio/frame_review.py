@@ -31,6 +31,8 @@ def describe(ffprobe, video, spec):
 
 def fields(plan):
     categories = {"issue":ISSUES}
+    if plan.get("incidental_faces"):
+        categories["other_faces"]=["none_readable","natural","distorted","check"]
     for actor in plan.get("face_tracks",{}):
         categories["face_"+actor] = ["visible","obscured","distorted","unclear"]
     if plan.get("tether"):
@@ -81,6 +83,13 @@ def instruction(scan, legacy=False):
                      "Use visible for readable features including profile, obscured for hidden, back or absent, "
                      "distorted for sliding eyes, stretched jaw, melting or altered geometry, unclear for doubtful "
                      "visible features. A blink or a turn alone is normal. Cite the actor and frame of any distortion. ")
+    if spec.get("incidental_faces"):
+        guidance += ("For other_faces inspect ALL remaining people, including customers, walk-ons and the distant "
+                     "background. Report the worst visible face in each frame. Size alone never excuses a visible "
+                     "defect. Use none_readable only if none have any readable feature or abnormal head outline. "
+                     "Use natural if intact, distorted for a collapsed or sliding feature, fused eyes or rubbery "
+                     "facial motion, check for a questionable visible face. Allow intentional stylization, uniform "
+                     "blur and concealment. Cite frame, location and specific feature. ")
     return guidance+(
         "Inspect EVERY labelled video frame separately, comparing consecutive frames including the context frame. "
         "Each numbered frame needs its own observations. Only the prior context frame has no output row. "
@@ -145,7 +154,8 @@ def validate(window,plan,numbers):
 
 def frame_plan(scan):
     spec=scan["spec"]
-    return {**spec["physical"],"face_tracks":spec.get("face_tracks",{})}
+    return {**spec["physical"],"face_tracks":spec.get("face_tracks",{}),
+            "incidental_faces":spec.get("incidental_faces",False)}
 
 
 def run(scan,ffmpeg,folder,prompt,ask,notify,pose=None):
@@ -327,7 +337,7 @@ def evaluate(scan,reply,prompt):
                   issues=issues,opening_fault=opening_fault,hand_end=carry)
     if plan["face_tracks"]:
         from . import face_tracking
-        report["face_tracks"] = face_tracking.collect(plan["face_tracks"],windows,total)
+        report["face_tracks"] = face_tracking.collect(plan["face_tracks"],windows,total,issues.values())
         faults = [(n,key) for key,t in report["face_tracks"].items() for n in t["distorted"]]
         if faults:
             if hand_faults and all(w["compare_contact"] for _,_,w in hand_faults):

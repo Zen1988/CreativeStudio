@@ -14,7 +14,8 @@ class OpeningTests(unittest.TestCase):
                        for k,name in zip("ab",["Ana","Ben"])}
         self.spec = {"face_references":["Ana","Ben"]}
         self.face = dict(identity="same",geometry="natural",eyes="wide set",contour="oval chin",position="1")
-        self.pose = dict(readiness="ready",support="Ben holds cup",path="left exit free",possession="giver_only")
+        self.pose = dict(readiness="ready",support="Ben holds cup",path="left exit free",possession="giver_only",
+                         receiver_fingers="visible_gap",other_faces="none_readable",background_detail="empty lane")
 
     def review(self,*replies):
         engine = Mock()
@@ -39,13 +40,24 @@ class OpeningTests(unittest.TestCase):
 
     def test_visibility_and_pose(self):
         self.spec["face_references"]=["Ana"]
-        for fault in (dict(readiness="blocked"),dict(possession="shared"),dict(possession="duplicate")):
+        for fault in (dict(readiness="blocked"),dict(possession="shared"),dict(possession="duplicate"),dict(receiver_fingers="touching")):
             result = self.review(self.face,dict(self.pose,**fault))
             self.assertEqual(len(self.calls),2)
             self.assertEqual(result["checks"]["opening_pose"],"fail")
         self.spec["concealed_face"]=True
         self.assertEqual(self.review(dict(self.pose,possession="unclear"))["decision"],"uncertain")
         self.assertEqual(len(self.calls),1)
+
+    def test_readable_customer_is_checked_even_without_a_portrait(self):
+        result=self.review(self.face,dict(self.face,position="2"),
+                           dict(self.pose,other_faces="distorted",background_detail="customer with split mouth"))
+        self.assertEqual(result["checks"]["incidental_face"],"fail")
+        self.assertIn("customer",result["evidence"])
+
+    def test_customer_rejection_survives_an_identical_rerender(self):
+        take=dict(image={"sha256":"old"},rejected_portraits=["old"])
+        result=director.check_take(None,{},self.shot,{},take,"image",None)
+        self.assertEqual(result["checks"]["face_match"],"fail")
 
     def test_intentional_shared_grip_and_overlap(self):
         self.shot["image_prompt"]+=" Both already hold it."

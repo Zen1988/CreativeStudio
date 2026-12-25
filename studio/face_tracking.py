@@ -10,6 +10,56 @@ CORRECTION = ("Anchor each actor to their own Bible portrait. Preserve eye spaci
               "and keep foreground objects clear of eyes where the script permits. After an obstruction "
               "resume the same face, angle, glasses and expression.")
 
+EXTRA_FIX = ("Give background performers stable human facial proportions and subtle natural expressions. "
+             "Separate their profiles from crossing edges and simplify incidental movement.")
+
+
+def review_extras(engine,job,video,reply,report):
+    """Check questionable incidental faces at source resolution against nearby frames."""
+    suspects = {int(n):row["other_faces"] for w in reply["windows"] for n,row in w["frames"].items()
+                if row.get("other_faces") in ("distorted","check")}
+    if not suspects:
+        return
+    count=report["frames"]
+    def context(n):
+        return {max(1,n-1),n,min(count,n+1)}
+    numbers=sorted(set().union(*(context(n) for n in suspects)))
+    _,images=frame_review.comparison_images(engine,job,video,report,numbers)
+    frames=dict(zip(numbers,images,strict=True))
+    findings=[]
+    bad=[]
+    targets=sorted(suspects)
+    for i in range(0,len(targets),3):
+        group=targets[i:i+3]
+        samples=sorted(set().union(*(context(n) for n in group)))
+        schema=frame_review.obj({str(n):frame_review.obj({
+            "appearance":{"type":"string","enum":["natural","unreadable","distorted","unclear"]},
+            "location_and_feature":{"type":"string","minLength":1,"maxLength":160}}) for n in group})
+        prompt=(f"Inspect every incidental human face at source frames {group} against adjacent views. "
+                "Include people passing behind the main action, even small faces. Locate the least natural face "
+                "and describe visible head contour, eye alignment, mouth and jaw. Distorted means visibly melted, "
+                "nonhuman or sliding features inconsistent with the scene style. Uniform blur, a turn and "
+                "occlusion are normal. Unreadable requires no discernible features AND no malformed outline. "
+                "If a visible defect remains doubtful use unclear. Do not require a portrait.")
+        observations=engine.survey_incidental(job,prompt,schema,[(f"Frame {n}",frames[n]) for n in samples])
+        for n in group:
+            obs=observations[str(n)]
+            status=obs["appearance"]
+            if not obs["location_and_feature"].strip() or (status=="unreadable" and suspects[n]=="distorted"):
+                status="unclear"
+            findings.append(dict(frame=n,initial=suspects[n],status=status,evidence=obs["location_and_feature"]))
+            if status not in ("natural","unreadable"):
+                bad.append(findings[-1])
+    report["incidental_review"]=findings
+    if not bad:
+        return
+    first=next((item for item in bad if item["status"]=="distorted"),bad[0])
+    report["issues"]["incidental_face"]=first["frame"]
+    report["flagged"]=sorted(set(report["flagged"])|{item["frame"] for item in bad})
+    report["opening_fault"] |= any(item["frame"]==1 and item["status"]=="distorted" for item in bad)
+    report["evidence"]=(report.get("evidence","")+f" Background face at frame {first['frame']}: "+first["evidence"]).strip()
+    report["correction"]=(report.get("correction","")+" "+EXTRA_FIX).strip()
+
 
 def motion_windows(track, count, fps):
     """Check every suspect frame, bounded by context from BOTH sides of a short event."""
@@ -167,7 +217,7 @@ def resolve_motion(engine,job,video,scan,reply,prompt,report):
     return updated
 
 
-def collect(actors,windows,total):
+def collect(actors,windows,total,events=()):
     tracks={}
     for key,name in actors.items():
         visible,distorted,unclear,returns=[],[],[],[]
@@ -184,9 +234,14 @@ def collect(actors,windows,total):
             visible.append(n)
         # Keep the first reappearance AND a slightly later view. Even a brief
         # deformation can settle before the next evenly spaced sample.
-        points=set(unclear)
+        points=set(unclear+distorted)
         if visible:
-            points.update([visible[0],visible[len(visible)//2],visible[-1]])
+            center=visible[len(visible)//2]
+            points.update([visible[0],center,visible[-1]])
+            # Compare movement across the midpoint and around independently
+            # detected faults even when the broad scan labelled a face visible.
+            for n in set(events) | ({center} if not returns else set()):
+                points.update(p for p in (n-1,n,n+1) if p in visible)
         for before,after in returns:
             points.update([before,after])
             points.add(next((n for n in visible if n>=after+3),visible[-1]))
@@ -199,7 +254,8 @@ def survey(name,numbers):
             f"{numbers}. Other people are separate identities. Track eye spacing, eyelids, nose bridge, "
             "cheekbones, mouth and jaw shape. Examine the first readable view after each obstruction. "
             "A different face in the same clothes is a mismatch. A stretched eye or melting cheek in a single "
-            "frame is distorted even if it recovers. Allow perspective, expression, blinking and lighting. "
+            "frame is distorted even if it recovers. Look for drifting pupils, melted teeth or a mouth "
+            "sliding independently of the jaw. Allow perspective, expression, blinking and lighting. "
             "Cite frame numbers and actual visible geometry separately for the eyes and lower face. "
             "Gaze, action, hair and costume cannot establish facial consistency. "
             "Judge only views where this actor is readable. An exit or covered face is not a change of identity. "
@@ -217,7 +273,7 @@ def compare(engine,job,video,report,assets):
         return {}
     _,images=frame_review.comparison_images(engine,job,video,report,numbers)
     frames=dict(zip(numbers,images,strict=True))
-    findings={}
+    findings,verdicts,errors={},{},[]
     for key,t in tracks.items():
         points=t["frames"]
         if not points:
@@ -226,19 +282,45 @@ def compare(engine,job,video,report,assets):
         ref=next((r for role in ("identity_photo","face_closeup") for r in pictures
                   if r.get("role")==role),pictures[0] if pictures else None)
         if not ref:
-            return {"decision":"uncertain","checks":{"face_continuity":"uncertain"},
-                    "evidence":"Missing portrait for "+t["name"],"correction":CORRECTION}
+            errors.append("Missing portrait for "+t["name"])
+            findings[key]=[errors[-1]]
+            verdicts[key]="uncertain"
+            continue
+        verdicts[key]="pass"
         # Each bounded group keeps the same portrait and earliest visible sample.
         groups=[points[:7]]+[[points[0],*points[i-1:i+5]] for i in range(7,len(points),5)]
         for group in groups:
             result=engine.survey_face_track(job,key,t["name"],ref,[(n,frames[n]) for n in group])
             evidence=f"{t['name']} · frames {group}. "+str(result.get("eyes",""))+" "+str(result.get("contour",""))
+            evidence+=f" Identity {result.get('identity')}, geometry {result.get('geometry')}."
             findings.setdefault(key,[]).append(evidence)
             failed=result.get("identity")=="different" or result.get("geometry")=="distorted"
             if (failed or result.get("identity")!="same" or result.get("geometry")!="stable"
                     or any(str(result.get(k) or "").strip().lower() in ("","unclear","none","n/a","pass")
                            for k in ("eyes","contour"))):
-                return dict(decision="repair" if failed else "uncertain",
-                            checks={"face_continuity":"fail" if failed else "uncertain"},
-                            evidence=evidence,correction=CORRECTION,findings={"face_continuity":findings})
-    return {"decision":"pass","checks":{"face_continuity":"pass"},"findings":{"face_continuity":findings}}
+                if verdicts[key]!="fail":
+                    verdicts[key]="fail" if failed else "uncertain"
+                errors.append(evidence)
+    status="fail" if "fail" in verdicts.values() else "uncertain" if errors else "pass"
+    return dict(decision={"fail":"repair","uncertain":"uncertain","pass":"pass"}[status],
+                checks={"face_continuity":status},findings={"face_continuity":findings},
+                face_verdicts=verdicts,evidence=" ".join(errors),correction=CORRECTION if errors else "")
+
+
+def combine(outcome,comparison):
+    """Keep both diagnoses. A clean portrait cannot clear a physical fault or vice versa."""
+    if not comparison:
+        return outcome
+    outcome.setdefault("findings",{}).update(comparison["findings"])
+    outcome["face_verdicts"]=comparison["face_verdicts"]
+    outcome["checks"].update(comparison["checks"])
+    if comparison["decision"]!="pass":
+        if outcome["decision"]=="pass":
+            outcome.update(decision=comparison["decision"],evidence=comparison["evidence"],correction=CORRECTION)
+        else:
+            if comparison["decision"]=="repair":
+                outcome["decision"]="repair"
+            outcome["evidence"]=(outcome.get("evidence","")+" "+comparison["evidence"]).strip()
+            if CORRECTION not in outcome.get("correction",""):
+                outcome["correction"]=(outcome.get("correction","")+" "+CORRECTION).strip()
+    return outcome

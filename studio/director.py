@@ -563,7 +563,7 @@ def scan_take(engine,job,project,index,take,previous=None,recheck=False):
             "movement":edit_continuity.local_instruction(shot["motion_prompt"].replace(take_flow.OLD,take_flow.CARRY))[:900],
             "cast":[assets[k]["name"] for k in dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])],
             "visibility":face_visibility.direction(policy,True),"physical":physical,
-            "hands":hand_plan(shot,assets,physical,previous)}
+            "hands":hand_plan(shot,assets,physical,previous),"incidental_faces":True}
     tracks={k:assets[k]["name"] for k in people if assets[k].get("images")
             and assets[k].get("form")!="shadow"
             and not (k in policy and face_visibility.stage(policy[k],True) in face_visibility.CONCEALED)}
@@ -590,11 +590,30 @@ def scan_take(engine,job,project,index,take,previous=None,recheck=False):
 
 
 def review_candidate(engine,job,shot,project,take,family,previous,scan):
-    if scan and scan["flagged"] and not scan.get("confirm"):
-        return frame_review.failure(scan)
     if scan and scan.get("confirm"):
         job = child(job,"context-"+contracts.digest([scan,shot]))
-    outcome = check_take(engine,job,shot,project,take,family,previous)
+    if scan and scan["flagged"] and not scan.get("confirm"):
+        outcome = frame_review.failure(scan)
+    else:
+        outcome = check_take(engine,job,shot,project,take,family,previous)
+    if scan and "incidental_face" in scan.get("issues",{}):
+        from . import face_tracking
+        status="fail" if any(r["status"]=="distorted" for r in scan["incidental_review"]) else "uncertain"
+        outcome["checks"]["incidental_face"]=status
+        if status=="fail":
+            outcome["decision"]="repair"
+        elif outcome["decision"]=="pass" or set(scan["issues"])=={"incidental_face"} and not scan.get("confirm"):
+            outcome["decision"]="uncertain"
+            if outcome["checks"].get("frame_continuity")=="fail":
+                outcome["checks"]["frame_continuity"]="uncertain"
+        if scan.get("confirm"):
+            outcome["evidence"]=(outcome.get("evidence","")+" "+scan["evidence"]).strip()
+            outcome["correction"]=(outcome.get("correction","")+" "+face_tracking.EXTRA_FIX).strip()
+    if family=="video" and scan and scan.get("face_tracks"):
+        from . import face_tracking
+        assets = {k:project["assets"][k]["approved"] for k in scan["face_tracks"]}
+        comparison = face_tracking.compare(engine,child(job,"compare-faces"),take["video"],scan,assets)
+        face_tracking.combine(outcome,comparison)
     return frame_review.settle(scan,outcome) if scan else outcome
 
 
@@ -1355,7 +1374,7 @@ def run(studio, job):
                 progress(target+" · auditing previously approved video")
                 previous = state["takes"].get(state["shots"][index-1]["id"],{}).get("video") if index else None
                 scan = scan_take(engine,job,project,index,item,previous)
-                if scan.get("confirm"):
+                if scan.get("confirm") or (scan["flagged"] and scan.get("face_tracks")):
                     outcome = review_candidate(engine,child(job,"audit-"+target),review_direction(state,index),
                                                project,item,"video",previous,scan)
                     if outcome["decision"]!="pass":
@@ -1632,6 +1651,23 @@ def ending_direction(shot):
 
 
 def repair_direction(shot, outcome):
+    from . import face_tracking
+    checks=outcome.get("checks",{})
+    fixes={}
+    if checks.get("incidental_face") in ("fail","uncertain"):
+        fixes["incidental_face"]=face_tracking.EXTRA_FIX
+    if outcome.get("face_verdicts") and checks.get("face_continuity") in ("fail","uncertain"):
+        fixes["face_continuity"]=face_tracking.CORRECTION
+    if not fixes:
+        return primary_correction(shot,outcome)
+    other={k:v for k,v in checks.items() if k not in fixes}
+    base=""
+    if any(v in ("fail","uncertain") for v in other.values()):
+        base=primary_correction(shot,{**outcome,"checks":other})
+    return " ".join([base]+[cue for cue in fixes.values() if cue not in base]).strip()
+
+
+def primary_correction(shot,outcome):
     if any((k=="opening_pose" or k.startswith("opening_face_")) and v!="pass"
            for k,v in outcome.get("checks",{}).items()) and outcome.get("correction"):
         return outcome["correction"]
@@ -1719,6 +1755,10 @@ def dark_transition(frames, direction):
 
 
 def check_take(engine, job, shot, project, take, family, previous):
+    if family=="image" and take["image"].get("sha256") in take.get("rejected_portraits",[]):
+        return {"decision":"repair","checks":{"face_match":"fail"},
+                "evidence":"This starting image was withdrawn for a character mismatch.",
+                "correction":"Rebuild the cast from the individual Bible portraits."}
     if (family=="image" and take.get("restage") and take["image"]["sha256"]==take["restage"]["guide"]):
         return {"decision":"repair","checks":{"opening_pose":"fail"},
                 "evidence":"This is the same starting image withdrawn after repeated failures.",
@@ -1894,18 +1934,9 @@ def check_take(engine, job, shot, project, take, family, previous):
         spec["cast_limit"] = "Exactly one person per candidate frame, including distant figures. Alternate bible views show the same person."
     if any(r.get("role")=="identity_photo" for r in references):
         spec["match_photo"] = True
-    comparison = {}
-    if temporal and scan.get("face_tracks"):
-        from . import face_tracking
-        comparison=face_tracking.compare(engine,child(job,"compare-faces"),take["video"],scan,assets)
-        if comparison and comparison["decision"]!="pass":
-            return comparison
     result = inspect(engine,job,images,spec,temporal)
     if not temporal and result["decision"]=="pass" and hasattr(type(engine),"survey_opening"):
         opening_review.check(engine,job,shot,assets,people,spec,take["image"],result)
-    if comparison:
-        result["checks"].update(comparison["checks"])
-        result["findings"].update(comparison["findings"])
     if temporal and getattr(engine, "checks_voice_gender", False) is True and audio_path:
         try:
             mismatch = voice_gender.verify_audio_gender(shot, assets, audio_path, row=row_for_review, model_path=voice_model)

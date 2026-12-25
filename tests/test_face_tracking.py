@@ -57,6 +57,51 @@ class FaceTrackingTests(unittest.TestCase):
                 row.update(face_a="obscured",face_b="obscured")
         self.assertEqual(face_tracking.compare(None,{}, {},self.report(),{}),{})
 
+    def test_hand_fault_and_first_bad_face_never_skip_a_later_actor(self):
+        assets={k:{"approved":{"images":[{"role":"identity_photo","sha256":k}]}} for k in ("a","b")}
+        scan=self.report()
+        scan.update(flagged=[50],issues={"hand_continuity":50},evidence="Grip changed",correction="Keep grip")
+        engine=Mock()
+        engine.survey_face_track.side_effect=[
+            dict(eyes="eye split",contour="stable",geometry="distorted",identity="same"),
+            dict(eyes="wide",contour="jaw shifted",geometry="stable",identity="different")]
+        job={"id":"00000000-0000-0000-0000-000000000001","project_id":"project"}
+        with patch.object(frame_review,"comparison_images",side_effect=lambda *args:(args[-1],args[-1])):
+            result=director.review_candidate(engine,job,{},dict(assets=assets),dict(video={}),"video",None,scan)
+        self.assertEqual(result["face_verdicts"],{"a":"fail","b":"fail"})
+        self.assertEqual(result["checks"]["hand_continuity"],"fail")
+        self.assertIn("Grip changed",result["evidence"])
+        self.assertIn("jaw shifted",result["evidence"])
+        fix=director.repair_direction({"image_prompt":"medium"},result)
+        self.assertIn("Keep grip",fix)
+        self.assertIn("portrait",fix)
+
+    def test_small_background_face_checked_with_adjacent_frames(self):
+        self.scan["spec"]["incidental_faces"]=True
+        self.reply=packet(self.scan,lambda rows:[row.update(face_a="visible",face_b="visible",
+                              other_faces="check" if n=="58" else "none_readable") for n,row in rows.items()])
+        self.assertIn("other_faces",frame_review.fields(frame_review.frame_plan(self.scan)))
+        engine=Mock()
+        for status,flagged in (("distorted",[58]),("natural",[]),("unreadable",[]),("unclear",[58])):
+            report=self.report()
+            engine.survey_incidental.return_value={"58":dict(appearance=status,location_and_feature="left customer jaw")}
+            with patch.object(frame_review,"comparison_images",side_effect=lambda *args:(args[-1],args[-1])):
+                face_tracking.review_extras(engine,{}, {},self.reply,report)
+            self.assertEqual([n for _,n in engine.survey_incidental.call_args.args[-1]],[57,58,59])
+            self.assertEqual(report["flagged"],flagged)
+            if flagged:
+                self.assertIn("left customer jaw",report["evidence"])
+
+    def test_missing_portrait_and_non_face_failure_both_survive(self):
+        report=self.report()
+        with patch.object(frame_review,"comparison_images",side_effect=lambda *args:(args[-1],args[-1])):
+            comparison=face_tracking.compare(None,{}, {},report,{"a":{},"b":{}})
+        result=face_tracking.combine(dict(decision="repair",checks={"cast":"fail"},evidence="Extra",
+                                         correction="Keep two actors."),comparison)
+        self.assertEqual(result["face_verdicts"],{"a":"uncertain","b":"uncertain"})
+        self.assertEqual(result["decision"],"repair")
+        self.assertEqual(result["checks"]["cast"],"fail")
+
     def test_visible_gaze_is_inconsistent_with_no_inspectable_faces(self):
         result=dict(checks={"facial_naturalness":"pass"},evidence="Stable.",
                     observation=dict(face_motion="not_visible",face_evidence="Frame 1: Man looks at woman."))

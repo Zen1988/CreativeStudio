@@ -150,7 +150,7 @@ def restore(engine,root,folder,project,index,take,reviews,row,latest=False):
             media.verify(saved)
             media.verify(take["audio"])
             result = {k:take[k] for k in ("audio","attempts","notes","body_restage","composition_reference",
-                      "surface_parent","source_revision","recovery","take_offset","restage","fresh") if k in take}
+                      "surface_parent","source_revision","recovery","take_offset","restage","fresh","rejected_portraits") if k in take}
             result.update(image=copy.deepcopy(saved),references=row.get("references",[]))
             if row.get("blocking"):
                 result["blocking"]=staging.protect_layout(shot,row["blocking"])

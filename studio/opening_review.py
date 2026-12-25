@@ -103,31 +103,44 @@ def check(engine, job, shot, assets, people, spec, image, result):
         checks["face_match"] = "fail" if any(checks.get("opening_face_"+k)=="fail" for k in actors) else "uncertain"
 
     if shot.get("relation")!="continue" and shot.get("motion_prompt","").strip():
-        fields = dict(readiness=_enum("ready","blocked"), support=text, path=text)
+        fields = dict(readiness=_enum("ready","blocked"), support=text, path=text,
+                      other_faces=_enum("natural","none_readable","distorted"), background_detail=text)
         if precontact(shot):
             fields["possession"] = _enum("giver_only","shared","receiver_only","duplicate")
+            fields["receiver_fingers"] = _enum("visible_gap","touching")
         prompt = (
             "Observe the still first. Describe current pose, hand occupancy and physical support, then the available "
-            "path and facing relative to the planned movement. If asked, classify possession at this instant. "
+            "path and actual screen-facing direction relative to the planned movement. If asked, classify possession "
+            "at this instant and inspect the receiver's fingertips separately. Touching includes contact with a handle "
+            "even when the giver alone bears the weight. Visible_gap requires open space between fingers and object. "
             "Judge whether the opening permits the scripted action without a reset, teleport, duplicate prop or "
             "unplanned reversal. Allow scripted pivots, static poses and offscreen destinations. Do not require "
-            "future movement or parts outside the crop. Opening: "+shot["image_prompt"][:850]+
+            "future movement or parts outside the crop. Inspect background people separately. For other_faces "
+            "report the worst readable face outside the main cast, even a small one. Cite its location and "
+            "eye, mouth or jaw condition in background_detail. Use none_readable only for no extra people or "
+            "no discernible features and no malformed outline. Opening: "+shot["image_prompt"][:850]+
             "\nSubsequent action: "+shot["motion_prompt"][:850])
         obs = engine.survey_opening(job,prompt,frame_review.obj(fields),[("Opening",image)])
         ready = obs.get("readiness")
         verdict = "fail" if ready=="blocked" else "uncertain"
         if ready=="ready" and all(_evidence(obs.get(k)) for k in ("support","path")):
             verdict = "pass"
-        if "possession" in fields and obs.get("possession")!="giver_only":
-            if obs.get("possession") in ("shared","receiver_only","duplicate"):
+        if "possession" in fields and (obs.get("possession")!="giver_only" or obs.get("receiver_fingers")!="visible_gap"):
+            if obs.get("possession") in ("shared","receiver_only","duplicate") or obs.get("receiver_fingers")=="touching":
                 verdict = "fail"
             elif verdict=="pass":
                 verdict = "uncertain"
         checks["opening_pose"] = verdict
-        findings["opening_pose"] = " ".join(str(obs[k]) for k in fields if k in obs)
+        findings["opening_pose"] = " ".join(str(obs[k]) for k in ("readiness","support","path","possession","receiver_fingers") if k in obs)
         if verdict!="pass":
-            fixes.append(cues(shot)[0] or "Set the initial support, free the acting limb and leave a clear route along the scripted axis.")
+            fixes.append((cues(shot)[0]+" Set the initial support, free the acting limb and leave a clear route along the scripted axis.").strip())
+        background = obs.get("other_faces")
+        if background not in ("natural","none_readable") or (background=="natural" and not _evidence(obs.get("background_detail"))):
+            from .face_tracking import EXTRA_FIX
+            checks["incidental_face"]="fail" if background=="distorted" else "uncertain"
+            findings["incidental_face"]=str(obs.get("background_detail") or "Unresolved background face.")
+            fixes.append(EXTRA_FIX)
     if fixes:
         result["decision"] = "repair" if "fail" in checks.values() else "uncertain"
         result["correction"] = " ".join(fixes)
-        result["evidence"] = " ".join(v for k,v in findings.items() if k.startswith("opening_") and checks.get(k)!="pass")
+        result["evidence"] = " ".join(v for k,v in findings.items() if (k.startswith("opening_") or k=="incidental_face") and checks.get(k)!="pass")

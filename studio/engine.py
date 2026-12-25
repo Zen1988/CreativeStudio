@@ -224,6 +224,7 @@ class LiveEngine:
                 report = frame_review.evaluate(scan,reply,prompt)
                 report["wrist_cross_check"] = verified
         report=face_tracking.resolve_motion(self,job,video,scan,reply,prompt,report)
+        face_tracking.review_extras(self,job,video,reply,report)
         if ownership:
             report["hand_ownership"]=ownership
         return report
@@ -233,6 +234,9 @@ class LiveEngine:
 
     def survey_opening(self,job,prompt,fields,images):
         return self._survey(job,prompt,fields,images,"opening-")
+
+    def survey_incidental(self,job,prompt,fields,images):
+        return self._survey(job,prompt,fields,images,"incidental-")
 
     def _survey(self,job,prompt,fields,images,prefix):
         config=self.config["image_quality"]
