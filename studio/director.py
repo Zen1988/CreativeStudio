@@ -665,7 +665,7 @@ def screening(directory, job):
     """Read the atomic cut without exposing the full production snapshot."""
     checkpoint = directory / "cut.json"
     session = {k:job.get(k) for k in ("id","status","error","progress")}
-    session.update(clips=[], saved=False)
+    session.update(clips=[], images=[], saved=False)
     if not checkpoint.exists():
         return session
     state = json.loads(checkpoint.read_text(encoding="utf-8"))
@@ -686,16 +686,37 @@ def screening(directory, job):
             "duration":shot["duration"],"lyrics":row.get("lyric_text",""),"summary":row.get("summary",""),
             "scene_number":s_num,"extension_index":s_ext,"scene_label":s_label,
             "scene_parts":shot.get("scene_parts") or row.get("scene_parts") or (row.get("scene_bible") or {}).get("parts") or 1}
-    for r in state["reviews"]:
-        digest = r.get("sha256","")
-        if r["stage"] != "video" or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
+    media_dir=directory.parent.parent/"media"
+    def saved_path(digest,stage):
+        if not isinstance(digest,str) or not re.fullmatch("[0-9a-f]{64}",digest):
+            return None
+        for ext in ((".mp4",) if stage=="video" else (".png",".jpg")):
+            path=media_dir/(digest+ext)
+            if path.is_file():
+                return str(path)
+        return None
+
+    for order,r in enumerate(state["reviews"]):
+        stage=r["stage"]
+        if stage not in ("image","video"):
             continue
-        path = directory.parent.parent / "media" / (digest+".mp4")
-        if path.is_file():
-            session["clips"].append({**{k:r.get(k) for k in ("id","attempt","decision","evidence","correction","applied_correction","references","blocking","caption","preserved")},
-                                     "path":str(path)})
-            if r.get("withdrawn"):
-                session["clips"][-1].update(decision="repair",evidence=r["withdrawn"])
+        path=saved_path(r.get("sha256"),stage)
+        if not path:
+            continue
+        entry={k:r.get(k) for k in ("id","attempt","decision","evidence","correction","applied_correction","references","blocking","preserved")}
+        entry.update(path=path,order=order,earlier=bool(r.get("superseded_by_split") or r.get("superseded_by_direction")))
+        if r.get("withdrawn"):
+            entry.update(decision="repair",evidence=r["withdrawn"])
+        if stage=="video":
+            # Never substitute a newer retake's guide for an older clip.
+            take=takes.get(r["id"],{})
+            guide=r.get("guide_sha256")
+            if not guide and (take.get("video") or {}).get("sha256")==r["sha256"]:
+                guide=(take.get("image") or {}).get("sha256")
+            entry.update(caption=r.get("caption"),starting_image=saved_path(guide,"image"))
+            session["clips"].append(entry)
+        else:
+            session["images"].append(entry)
     session["deferred"] = [key for key,t in takes.items() if t.get("deferred") or t.get("hold")]
     for _,shot in work_order(state):
         target = shot["id"]
@@ -706,11 +727,26 @@ def screening(directory, job):
         session["blocking"] = take.get("shooting_plan") or take.get("blocking")
         if take.get("image"):
             session["still"] = take["image"]["path"]
-        if take.get("video"):
-            session["clips"].append({"id":target,"path":take["video"]["path"],
-                                     "blocking":session["blocking"],"caption":take["video"].get("render_prompt",""),
-                                     "attempt":take.get("take_offset",0)+take.get("attempts",{}).get("video",0)+(4 if take.get("recovery") else 1),"decision":"pending"})
         break
+    # All rendered members of a batch can be inspected while another one is being reviewed.
+    pending=[]
+    for target,take in takes.items():
+        if take.get("video_pass"):
+            continue
+        stage="video" if take.get("video") else "image"
+        item=take.get(stage)
+        if not item or take.get(stage+"_pass") or not Path(item["path"]).is_file():
+            continue
+        entry=dict(id=target,path=item["path"],decision="pending",references=take.get("references",[]),
+                   blocking=take.get("shooting_plan") or take.get("blocking"),
+                   attempt=take.get("take_offset",0)+take.get("attempts",{}).get(stage,0)+(4 if take.get("recovery") else 1))
+        if stage=="video":
+            entry.update(caption=item.get("render_prompt",""),starting_image=(take.get("image") or {}).get("path"))
+        pending.append((stage,entry))
+    pending.sort(key=lambda pair:pair[1]["id"]==session.get("target"))
+    for order,(stage,entry) in enumerate(pending,len(state["reviews"])):
+        entry["order"]=order
+        session["clips" if stage=="video" else "images"].append(entry)
     for clip in session["clips"]:
         if clip.get("references") is None:
             clip["references"] = takes.get(clip["id"],{}).get("references",[])

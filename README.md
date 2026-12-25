@@ -112,6 +112,10 @@ Checkpoints and media live under the selected library. Keep the whole directory 
 
 ## Reading a take’s shooting plan
 
+**Watch a take** groups videos and starting images by shot number, with continuations beside their parent. Switch to descending order or **Newest first** to follow production activity. Search for `29`, `Shot 29`, `Scene 25` or a keyword. Combine **Media** and **Review** filters to find items such as rejected starting images. **Show latest match** respects your filters. Earlier versions remain available after a split or change of direction.
+
+Select **Preview starting image** on a linked video to inspect its guide, then **Back to video** to return at the same playback position. For older videos without a recorded link, search for the shot and select **Starting images** to browse the saved candidates.
+
 During production, select a video in **Watch a take** and expand **Shooting plan**. The story and emotional beat come from the shot plan. Before rendering, the director uses the film look, scene reference, music timing, neighboring cuts and previous review to choose the camera angle and movement, screen direction, lighting, atmosphere, opening pose, performance and exit. A retake can change those choices. An authored starting image still supplies the first frame.
 
 Open **Production Bible addendum** to review the inferred set layout, discovered names and routes from starting mark to destination. These records live in this cut's checkpoint. They guide later shots and retries while the published cast and assets stay unchanged. An inferred position or description can be wrong. New character notes do not authorize changes to the cast.

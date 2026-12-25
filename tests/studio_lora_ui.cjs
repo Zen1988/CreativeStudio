@@ -94,3 +94,46 @@ assert.equal(vm.runInContext("sceneHeading({id:'shot_015_ext2',scene_label:'Scen
   'Shot 15 · Continuation 2 · Bible scene 14 · Part 3');
 assert.equal(vm.runInContext("shotText('shot_001_ext1 → shot_002')",context),'Shot 1 · Continuation 1 → Shot 2');
 console.log('Continuation labels, Bible parts, saved splits and live progress verified.');
+const updateList=()=>vm.runInContext('showScreening(projectFixture)',context);
+const filter=(name,value)=>{
+  const control=get('#take'+name);
+  control.value=value;
+  control[name==='Search'?'oninput':'onchange']();
+};
+p.screening={id:'library',status:'running',plans:{shot_029:{scene_number:25,story:'A lantern goes dark'}},
+  clips:['shot_029','shot_002_ext2','shot_010','shot_002'].map((id,i)=>({
+    id,attempt:1,decision:i?'pass':'repair',path:id+'.mp4',order:i,starting_image:i?null:'original.png'})),
+  images:[{id:'shot_029',attempt:2,decision:'pending',path:'new.png',order:4}]};
+updateList();
+const options=()=>get('#screeningSelect').innerHTML;
+assert.match(options(),/Shot 2 · Take 1.*Shot 2 · Continuation 2.*Shot 10.*Shot 29/);
+filter('Sort','desc');
+assert.match(options(),/Shot 29.*Shot 10.*Shot 2 · Take 1/);
+filter('Sort','latest');
+assert.match(options(),/Shot 29 · Starting image 2.*Latest.*Shot 2 · Take 1/);
+filter('Search','2');
+assert.equal(get('#takeCount').textContent,'2 of 5');
+filter('Search','shot_029');
+filter('Media','image');
+assert.match(get('#screeningPlayer').innerHTML,/new.png/);
+filter('Status','pass');
+assert.match(get('#screeningPlayer').innerHTML,/No matches/);
+get('#takeClear').onclick();
+filter('Search','scene 25');
+filter('Status','repair');
+assert.equal(get('#takeCount').textContent,'1 of 5');
+filter('Search','lantern');
+assert.match(get('#screeningPlayer').innerHTML,/shot_029.mp4/);
+const video={pause(){this.paused=true;}},still={};
+const player=get('#screeningPlayer');
+player.querySelector=q=>q==='video'?video:still;
+get('#takePreview').onclick();
+assert(video.paused&&video.hidden&&!still.hidden);
+p.screening.images.push({id:'shot_032',path:'another.png',decision:'pending',attempt:1,order:5});
+updateList();
+assert.equal(get('#takeSearch').value,'lantern');
+assert(video.hidden&&!still.hidden);
+get('#takePreview').onclick();
+assert(!video.hidden&&still.hidden);
+assert.equal(get('#takeCount').textContent,'1 of 6');
+console.log('Take sorting, search, status, images and pinned preview verified.');

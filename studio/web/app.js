@@ -100,9 +100,9 @@ function adaptationLabels(item){
 }
 const verdict=r=>({pass:'Passed',repair:'Needs repair',pending:'Awaiting review',uncertain:'Needs review'}[r.decision]||'Needs review');
 function takePlan(session,clip){
-  const plan=session.plans?.[clip.id]||{}, b=clip.blocking||{};
-  const route=session.production_bible?.routes?.[clip.id];
-  const incoming=clip.id&&Object.entries(session.production_bible?.joins||{}).find(([,join])=>join.next===clip.id);
+  const plan=clip.earlier?{}:session.plans?.[clip.id]||{}, b=clip.blocking||{};
+  const route=!clip.earlier&&session.production_bible?.routes?.[clip.id];
+  const incoming=!clip.earlier&&clip.id&&Object.entries(session.production_bible?.joins||{}).find(([,join])=>join.next===clip.id);
   const rows=[['Source',biblePart(plan)],['Story',plan.story||plan.summary],['Lyric cue',plan.lyrics],['Beat',plan.beat],['Mood on screen',b.mood],
     ['Camera & angle',b.framing||plan.camera],['Camera movement',b.camera_move],['Screen direction',b.axis],
     ['Look & lighting',b.light||plan.look],['Atmosphere',b.air||plan.atmosphere],
@@ -163,6 +163,31 @@ function showPlanAdaptations(items){
     return `<p><b>${esc(action)}</b>${item.failed_checks?.length?` · <small>${esc(item.failed_checks.join(', '))}</small>`:''}<br>${esc(item.diagnosis||item.reason)}</p>`;
   }).join('');
 }
+let screeningView;
+function takeMatches(row,plan,query){
+  const q=query.trim().toLowerCase();
+  if(!q)return true;
+  const shot=q.match(/^(?:shot[ _-]*)?(\d+)$/);
+  if(shot)return Number(row.id.match(/^shot_(\d+)/i)?.[1])===Number(shot[1]);
+  const scene=q.match(/^(?:bible )?scene\s*(\d+)$/);
+  if(scene)return Number(plan.scene_number)===Number(scene[1]);
+  const text=[row.id,shotLabel(row.id),biblePart(plan),'take '+row.attempt,
+    plan.story,plan.summary,plan.lyrics,plan.beat,row.blocking?.opening,row.evidence].join(' ').toLowerCase();
+  return text.includes(q);
+}
+function takeResults(rows,plans,view){
+  const results=rows.filter(r=>(view.media==='all'||r.kind===view.media)&&
+    (view.status==='all'||r.decision===view.status)&&takeMatches(r,plans?.[r.id]||{},view.query));
+  if(view.sort==='latest')return results;
+  const direction=view.sort==='desc'?-1:1;
+  return results.sort((a,b)=>{
+    const parts=id=>id.match(/^shot_(\d+)(?:_ext(\d+))?$/i);
+    const x=parts(a.id),y=parts(b.id);
+    if(!x||!y)return direction*a.id.localeCompare(b.id,undefined,{numeric:true});
+    // Keep each base shot and its continuations together in story order.
+    return direction*(Number(x[1])-Number(y[1]))||Number(x[2]||0)-Number(y[2]||0);
+  });
+}
 function showScreening(p){
   const session=p.screening, panel=$('#screening');
   if(!session||!panel)return;
@@ -183,42 +208,41 @@ function showScreening(p){
     ${interrupted?`<p>${esc(session.error?.startsWith('Submission has no queue')?'ComfyUI lost this render. Studio will check for an existing result before retrying the same take.':session.error)}</p>
       ${button('resume_director','Resume saved take',session.id,'class="primary"')}` : ''}`;
   if(panel.lastBanner!==banner){$('#screeningStatus').innerHTML=banner;panel.lastBanner=banner;}
-  const clips=session.clips.slice().reverse();
-  const key=JSON.stringify([clips,session.still,session.target,session.references,session.status,session.plans,session.blocking,session.production_bible]);
+  const scope=JSON.stringify([p.id,session.id]);
+  if(screeningView?.scope!==scope)screeningView={scope,query:'',sort:'asc',media:'all',status:'all'};
+  const view=screeningView;
+  const key=JSON.stringify([scope,session.clips,session.images,session.still,session.target,session.status,session.plans,session.blocking,session.production_bible]);
   if(panel.clipKey===key)return;
   panel.clipKey=key;
+  const images=session.images??(session.still?[{id:session.target,path:session.still,decision:'pending',
+    blocking:session.blocking,references:session.references}]:[]);
+  const rows=[...session.clips.map(r=>({...r,kind:'video'})),...images.map(r=>({...r,kind:'image'}))]
+    .map((r,i)=>({...r,order:r.order??i})).sort((a,b)=>b.order-a.order);
   const player=$('#screeningPlayer'), select=$('#screeningSelect');
+  const controls={query:$('#takeSearch'),sort:$('#takeSort'),media:$('#takeMedia'),status:$('#takeStatus')};
+  const preview=$('#takePreview'), latest=$('#screeningLatest');
   function displayPlan(clip){
     const plan=$('#takePlan'), body=$('#takePlanBody');
     const content=takePlan(session,clip);
     plan.hidden=!content;
-    const seconds=session.plans?.[clip.id]?.duration;
+    const seconds=clip.earlier?null:Math.round(session.plans?.[clip.id]?.duration*100)/100;
     $('#takePlanTitle').textContent='Shooting plan · '+shotLabel(clip.id)+(seconds?' · '+seconds+'s':'');
     if(body.lastContent!==content){body.innerHTML=content;body.lastContent=content;}
   }
-  if(!clips.length){
-    $('#screeningTools').hidden=!session.still;
-    if(session.still){
-      $('#screeningTitle').textContent=shotLabel(session.target)+' · Keyframe';
-      $('#screeningSelect').parentElement.hidden=true;
-      $('#screeningReferences').innerHTML=referencePanel(session.references||[]);
-      displayPlan({id:session.target,blocking:session.blocking});
-    }
-    player.innerHTML=session.still?`<p>${esc(shotLabel(session.target))} · Keyframe</p>${image({path:session.still})}`:'<p class="muted">The first playable take will appear here.</p>';
-    return;
-  }
-  $('#screeningTools').hidden=false;
-  if(select.parentElement)select.parentElement.hidden=false;
   const running=session.status==='running';
-  const label=r=>{
+  const label=(r,compact=false)=>{
     const plan=session.plans?.[r.id];
-    const source=plan?.scene_parts>1?' · '+biblePart(plan):'';
-    return `${shotLabel(r.id)}${source} · Take ${r.attempt} · ${running&&r.decision==='repair'?'Rejected by director':verdict(r)}`;
+    const source=!compact&&!r.earlier&&plan?.scene_parts>1?' · '+biblePart(plan):'';
+    const name=r.kind==='image'?'Starting image'+(r.attempt?' '+r.attempt:''):'Take '+r.attempt;
+    const decision=r.decision==='repair'&&compact?'Rejected':running&&r.decision==='repair'?'Rejected by director':verdict(r);
+    return `${shotLabel(r.id)}${source} · ${name} · ${decision}${r.earlier?' · Earlier version':''}`;
   };
-  const previous=clips.findIndex(r=>r.path===panel.path);
-  select.innerHTML=clips.map((r,i)=>`<option value="${i}">${i?'':'Latest · '}${esc(label(r))}</option>`).join('');
+  const identity=r=>JSON.stringify([r.id,r.kind,r.attempt,r.path]);
+  let clips,newest;
   function choose(i){
     const r=clips[i];
+    if(!r)return;
+    view.selected=identity(r);
     select.value=String(i);
     $('#screeningTitle').textContent=label(r);
     displayPlan(r);
@@ -227,18 +251,66 @@ function showScreening(p){
     const refs=r.references||[];
     const refPanel=$('#screeningReferences');
     if(refPanel)refPanel.innerHTML=referencePanel(refs);
-    $('#screeningLatest').hidden=i===0;
+    latest.hidden=i===newest;
+    preview.hidden=!r.starting_image;
     if(panel.path!==r.path){
-      player.innerHTML=`<video controls playsinline preload="metadata" src="${esc(mediaUrl(r.path))}"></video>`;
+      player.innerHTML=r.kind==='image'?image(r):`<video controls playsinline preload="metadata" src="${esc(mediaUrl(r.path))}"></video>`;
       panel.path=r.path;
+      panel.preview=false;
     }
+    function showGuide(show){
+      const video=player.querySelector('video');
+      if(video){
+        if(show)video.pause();
+        video.hidden=show;
+        let still=player.querySelector('img');
+        if(show&&!still){
+          player.insertAdjacentHTML('beforeend',image({path:r.starting_image}));
+          still=player.querySelector('img');
+        }
+        if(still)still.hidden=!show;
+      }
+      panel.preview=show;
+      preview.textContent=show?'Back to video':'Preview starting image';
+    }
+    showGuide(!!(panel.preview&&r.starting_image));
+    preview.onclick=()=>showGuide(!panel.preview);
   }
-  select.onchange=()=>{panel.pinned=select.value!=='0';choose(Number(select.value));};
-  $('#screeningLatest').onclick=()=>{panel.pinned=false;choose(0);};
-  const playing=player.querySelector('video');
-  const passed=clips.findIndex(r=>r.decision==='pass');
-  const preferred=running&&passed>=0&&['repair','uncertain'].includes(clips[0].decision)?passed:0;
-  choose(previous>=0&&(panel.pinned||(playing&&!playing.paused&&!playing.ended))?previous:preferred);
+  function renderList(){
+    clips=takeResults(rows,session.plans,view);
+    $('#takeFilters').hidden=!rows.length;
+    $('#screeningTools').hidden=!clips.length;
+    $('#takeCount').textContent=clips.length+' of '+rows.length;
+    if(!clips.length){
+      select.innerHTML='';
+      player.innerHTML=rows.length?'<p>No matches. Change or clear the filters.</p>':'<p class="muted">The first starting image or video will appear here.</p>';
+      panel.path=null;
+      return;
+    }
+    newest=clips.reduce((best,r,i)=>r.order>clips[best].order?i:best,0);
+    select.innerHTML=clips.map((r,i)=>`<option value="${i}">${esc(label(r,true))}${i===newest?' · Latest':''}</option>`).join('');
+    const previous=clips.findIndex(r=>identity(r)===view.selected);
+    const playing=player.querySelector('video');
+    const passed=clips.reduce((best,r,i)=>r.kind==='video'&&r.decision==='pass'&&
+      (best<0||r.order>clips[best].order)?i:best,-1);
+    const preferred=running&&!view.pinned&&passed>=0&&['repair','uncertain'].includes(clips[newest].decision)?passed:newest;
+    choose(previous>=0&&(view.pinned||panel.preview||(playing&&!playing.paused&&!playing.ended))?previous:preferred);
+  }
+  for(const [field,control] of Object.entries(controls)){
+    control.value=view[field];
+    control[field==='query'?'oninput':'onchange']=()=>{
+      view[field]=control.value;
+      view.pinned=true;
+      renderList();
+    };
+  }
+  $('#takeClear').onclick=()=>{
+    for(const field of ['query','media','status'])controls[field].value=view[field]=field==='query'?'':'all';
+    renderList();
+  };
+  select.onchange=()=>{view.pinned=true;choose(Number(select.value));};
+  latest.onclick=()=>{view.pinned=false;choose(newest);};
+  renderList();
 }
 function modelPicker(family){
   return `<div class="row"><select data-model aria-label="Replacement model"><option value="">Keep current model</option></select>
@@ -296,10 +368,18 @@ function directorPanel(p){
       <div id="screening"><div id="screeningStatus" role="status"></div>
       <details id="bibleAddendum" hidden><summary>Production Bible addendum · locations, characters and routes</summary><div id="bibleNotes"></div></details>
       <details id="planAdaptations" hidden><summary>Director plan refinements · enriched prompts &amp; split scenes</summary><div id="planAdaptationsBody"></div></details>
+      <div id="takeFilters" hidden>
+        <label>Search<input id="takeSearch" type="search" placeholder="Shot number, scene or keyword" autocomplete="off"></label>
+        <label>Sort by<select id="takeSort"><option value="asc">Shot number ↑</option><option value="desc">Shot number ↓</option><option value="latest">Newest first</option></select></label>
+        <label>Media<select id="takeMedia"><option value="all">All media</option><option value="video">Videos</option><option value="image">Starting images</option></select></label>
+        <label>Review<select id="takeStatus"><option value="all">All results</option><option value="pass">Passed</option><option value="repair">Rejected</option><option value="uncertain">Needs review</option><option value="pending">Awaiting review</option></select></label>
+        <div class="row"><span id="takeCount" class="muted" role="status"></span><button type="button" id="takeClear">Clear filters</button></div>
+      </div>
       <div class="screeningGrid"><div id="screeningPlayer"></div>
       <div id="screeningTools" hidden><small>NOW VIEWING</small><h3 id="screeningTitle"></h3>
       <label>Watch a take<select id="screeningSelect"></select></label>
-      <button id="screeningLatest" hidden>Watch latest take</button>
+      <button type="button" id="takePreview" hidden>Preview starting image</button>
+      <button type="button" id="screeningLatest" hidden>Show latest match</button>
       <details id="takePlan" hidden><summary id="takePlanTitle">Shooting plan</summary><div id="takePlanBody"></div></details>
       <p id="screeningEvidence"></p><p class="muted" id="screeningCorrection"></p><div id="screeningReferences"></div></div></div></div>`;
     if(active&&session.status!=='failed')return html+'</section>';

@@ -19,6 +19,14 @@ header h1,#production>section:first-child h2{margin:0}
 #production>section:first-child{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;padding:8px 18px;margin:12px 0}
 #screeningStatus{margin:10px 0 18px}
 #screeningStatus strong{color:#a0e3cc}
+#takeFilters{display:grid;grid-template-columns:minmax(230px,2fr) repeat(3,minmax(158px,1fr)) auto;gap:12px;align-items:end;margin:12px 0 18px}
+#takeFilters label{margin:0;min-width:0;font-size:13px}
+#takeFilters input,#takeFilters select{display:block;width:100%;margin-top:5px;font-size:15px;height:44px}
+#takeFilters .row{justify-content:space-between;min-height:44px}
+#takeFilters button{margin:0}
+#screeningPlayer p{padding:24px}
+@media(max-width:1100px){#takeFilters{grid-template-columns:repeat(3,minmax(0,1fr))}#takeFilters label:first-child{grid-column:span 2}}
+@media(max-width:680px){#takeFilters{grid-template-columns:repeat(2,minmax(0,1fr))}#takeFilters .row{gap:4px;flex-wrap:wrap}#takeFilters select,#takeFilters button{font-size:13px;padding:7px}}
 .screeningGrid{display:grid;grid-template-columns:minmax(0,2.3fr) minmax(265px,1fr);gap:22px}
 #screeningPlayer{background:#070c13;align-self:start;border-radius:9px;overflow:hidden;text-align:center}
 #screeningPlayer video,#screeningPlayer img{display:block;margin:0 auto;width:100%;max-height:57vh;object-fit:contain}
