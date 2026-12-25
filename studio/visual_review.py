@@ -284,12 +284,13 @@ def observation_schema(facial=False, camera=False):
 
 
 FACE_OBSERVE = (
-    " Inspect the clearest face and every change in gaze. Compare left and right eye size, iris color, single "
+    " Inspect each readable face before and after any obstruction. Compare left and right eye size, iris color, single "
     "round pupil alignment relative to the eyelids and head, blink timing, mouth corners, cheeks and jaw across "
     "samples. Cite the frame number and visible eye/face detail in face_evidence. Use distorted for wrong eyes "
     "(cross-eyed/wall-eyed divergence, mismatched eye size, double/melted pupils, smeared eyelids), incompatible "
     "eye motion, slipping or duplicated features or abrupt anatomical distortion. Use not_visible only if no "
-    "facial features can be inspected. Real changes in expression, blinking, natural asymmetry and perspective "
+    "facial features can be inspected in ANY sample. A later exit cannot erase prior visible evidence. "
+    "Real changes in expression, blinking, natural asymmetry and perspective "
     "alone are not distortion.")
 
 
@@ -336,6 +337,10 @@ def check_face_motion(result):
     detail = str(observed.get("face_evidence") or "").strip()
     if state=="distorted":
         result["checks"]["facial_naturalness"] = "fail"
+    elif (state=="not_visible" and re.search(r"\b(?:looks? (?:at|right|left|down|up)|gazes? (?:at|toward)|"
+            r"eyes? (?:open|closed|move|shift)|blinks?)\b|望向|眨眼|看向",detail,re.I)
+            and result["checks"]["facial_naturalness"]!="fail"):
+        result["checks"]["facial_naturalness"] = "uncertain"
     elif (state not in ("natural","not_visible") or not detail) and result["checks"]["facial_naturalness"]!="fail":
         result["checks"]["facial_naturalness"] = "uncertain"
     else:

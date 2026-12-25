@@ -222,6 +222,15 @@ class LiveEngine:
                 report["wrist_cross_check"] = verified
         return report
 
+    def survey_face_track(self,job,key,name,portrait,frames):
+        from . import face_tracking
+        prompt,fields=face_tracking.survey(name,[n for n,_ in frames])
+        images=[("Bible portrait · "+name,portrait)]+[(f"Source frame {n}",frame) for n,frame in frames]
+        digest=contracts.digest([key,prompt,[x["sha256"] for _,x in images]])
+        node={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),"face-track-"+digest))}
+        config={**self.config["image_quality"],"cut_review":fields}
+        return self._vision(node,config,prompt,images,director=True)
+
     def survey_layout(self,job,image,names):
         """Ask which crop contains each object without providing the intended layout."""
         import io

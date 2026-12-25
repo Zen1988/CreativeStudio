@@ -563,6 +563,11 @@ def scan_take(engine,job,project,index,take,previous=None,recheck=False):
             "cast":[assets[k]["name"] for k in dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])],
             "visibility":face_visibility.direction(policy,True),"physical":physical,
             "hands":hand_plan(shot,assets,physical,previous)}
+    tracks={k:assets[k]["name"] for k in people if assets[k].get("images")
+            and assets[k].get("form")!="shadow"
+            and not (k in policy and face_visibility.stage(policy[k],True) in face_visibility.CONCEALED)}
+    if tracks and (policy or not visual_review.hidden_face(shot)):
+        spec["face_tracks"]=tracks
     if take.get("shooting_plan"):
         spec["planned_motion"] = {k:take["shooting_plan"][k] for k in ("camera_move","axis","movement","exit")}
     node = child(job,"frame-review-"+shot["id"])
@@ -1510,6 +1515,10 @@ def ending_direction(shot):
 
 
 def repair_direction(shot, outcome):
+    if (outcome.get("checks",{}).get("face_continuity") in ("fail","uncertain")
+            or "face_distortion" in outcome.get("frame_review",{}).get("issues",{})):
+        from . import face_tracking
+        return face_tracking.CORRECTION
     if outcome.get("checks",{}).get("performer_match") in ("fail","uncertain"):
         return ("Restage the visible silhouette against the linked body reference. Separate the hair outline "
                 "and shoulders from the background, keeping the role's own clothing and exact face visibility.")
@@ -1754,7 +1763,16 @@ def check_take(engine, job, shot, project, take, family, previous):
         spec["cast_limit"] = "Exactly one person per candidate frame, including distant figures. Alternate bible views show the same person."
     if any(r.get("role")=="identity_photo" for r in references):
         spec["match_photo"] = True
+    comparison = {}
+    if temporal and scan.get("face_tracks"):
+        from . import face_tracking
+        comparison=face_tracking.compare(engine,child(job,"compare-faces"),take["video"],scan,assets)
+        if comparison and comparison["decision"]!="pass":
+            return comparison
     result = inspect(engine,job,images,spec,temporal)
+    if comparison:
+        result["checks"].update(comparison["checks"])
+        result["findings"].update(comparison["findings"])
     if temporal and getattr(engine, "checks_voice_gender", False) is True and audio_path:
         try:
             mismatch = voice_gender.verify_audio_gender(shot, assets, audio_path, row=row_for_review, model_path=voice_model)

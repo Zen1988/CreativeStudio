@@ -31,6 +31,8 @@ def describe(ffprobe, video, spec):
 
 def fields(plan):
     categories = {"issue":ISSUES}
+    for actor in plan.get("face_tracks",{}):
+        categories["face_"+actor] = ["visible","obscured","distorted","unclear"]
     if plan.get("tether"):
         categories.update(clasp=["fastened","loose","absent","unclear"],
                           span=["continuous","gap","floating","missing","unclear"],
@@ -73,6 +75,12 @@ def instruction(scan, legacy=False):
         "Never demand motion before its cue. For concealed faces compare contour and wardrobe only. "
         "An expected silhouette has no facial landmarks to drift. Check actual exposure separately. "
         "Use unclear only when a REQUIRED visible detail cannot be verified. ")
+    if spec.get("face_tracks"):
+        guidance += ("For each face_ field follow only that actor. Independently inspect eyes, cheek contour, "
+                     "mouth and jaw in EVERY frame, especially on emergence from behind a foreground object. "
+                     "Use visible for readable features including profile, obscured for hidden, back or absent, "
+                     "distorted for sliding eyes, stretched jaw, melting or altered geometry, unclear for doubtful "
+                     "visible features. A blink or a turn alone is normal. Cite the actor and frame of any distortion. ")
     return guidance+(
         "Inspect EVERY labelled video frame separately, comparing consecutive frames including the context frame. "
         "Each numbered frame needs its own observations. Only the prior context frame has no output row. "
@@ -135,10 +143,15 @@ def validate(window,plan,numbers):
         raise ValueError("Missing visual evidence for frame review.")
 
 
+def frame_plan(scan):
+    spec=scan["spec"]
+    return {**spec["physical"],"face_tracks":spec.get("face_tracks",{})}
+
+
 def run(scan,ffmpeg,folder,prompt,ask,notify,pose=None):
     """One model load per clip. Save a complete window before advancing."""
     media.verify(scan)
-    plan = scan["spec"]["physical"]
+    plan = frame_plan(scan)
     actors = scan["spec"].get("hands",{}).get("actors")
     fingerprint = contracts.digest([scan,prompt])
     saved = Path(folder)/"frame_windows.json"
@@ -252,7 +265,7 @@ def evaluate(scan,reply,prompt):
     """Require an observation for every frame and enforce authored contacts independently."""
     if reply.get("fingerprint")!=contracts.digest([scan,prompt]):
         raise ValueError("Frame review belongs to another take or direction.")
-    plan = scan["spec"]["physical"]
+    plan = frame_plan(scan)
     total = scan["count"]
     windows = reply.get("windows")
     if not isinstance(windows,list) or len(windows)!=(total+BATCH-1)//BATCH:
@@ -312,6 +325,18 @@ def evaluate(scan,reply,prompt):
     report = dict(version=VERSION,context_review=True,sha256=scan["sha256"],frames=total,checked=total,
                   flagged=sorted({n for n,_,_ in defects+hand_faults}),windows=len(windows),
                   issues=issues,opening_fault=opening_fault,hand_end=carry)
+    if plan["face_tracks"]:
+        from . import face_tracking
+        report["face_tracks"] = face_tracking.collect(plan["face_tracks"],windows,total)
+        faults = [(n,key) for key,t in report["face_tracks"].items() for n in t["distorted"]]
+        if faults:
+            n,key=min(faults)
+            issues["face_distortion"]=n
+            report["flagged"]=sorted(set(report["flagged"])|{f for f,_ in faults})
+            report["opening_fault"] |= n==1
+            report["evidence"]=f"Frame {n}/{total} at {(n-1)/scan['fps']:.3f}s. Distorted facial features on {plan['face_tracks'][key]}. "+windows[(n-1)//BATCH]["evidence"]
+            report["correction"]=face_tracking.CORRECTION
+            return report
     if not report["flagged"]:
         return report
     grip_points = grip_comparison(plan,hands,windows,issues,hand_faults)
@@ -366,11 +391,12 @@ def comparison_frames(scan,report):
     return sorted(points)
 
 
-def comparison_images(engine,job,video,report):
+def comparison_images(engine,job,video,report,numbers=None):
     scan = describe(engine.ffprobe,video,{})
     if scan["sha256"]!=report["sha256"] or scan["count"]!=report["checked"] or report["frames"]!=report["checked"]:
         raise ValueError("Context review does not match the complete scan.")
-    numbers = comparison_frames(scan,report)
+    if numbers is None:
+        numbers = comparison_frames(scan,report)
     folder = engine.directory(job)
     images = []
     for n,raw in decode(scan,engine.ffmpeg):
@@ -413,5 +439,7 @@ def failure(report):
         checks["opening_contact"] = "fail"
     if "hand_continuity" in report.get("issues",{}):
         checks["hand_continuity"] = "fail"
+    if "face_distortion" in report.get("issues",{}):
+        checks["facial_naturalness"] = "fail"
     return dict(decision="repair",checks=checks,evidence=report["evidence"],
                 correction=report["correction"],frame_review=report)

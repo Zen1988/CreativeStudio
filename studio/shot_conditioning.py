@@ -264,6 +264,14 @@ def constraints(shot, assets, temporal=False):
     elif re.search(r'真人静止|only the reflection smiles',text,re.I):
         rules.append("Keep the real person motionless. Only the reflected face changes expression.")
     people = required_people(shot,assets)
+    if temporal and (len(people)>1 or re.search(
+            r"遮挡|遮擋|掠过|掠過|经过|經過|\b(?:occlu\w+|behind|foreground|passes by|reappears?)\b",text,re.I)):
+        visible = [assets[k]["name"] for k in people if assets[k].get("form")!="shadow"
+                   and policy.get(k,{}).get("mode") not in face_visibility.CONCEALED]
+        if visible and not rear_view(shot):
+            rules.append("Keep distinct identities for "+", ".join(visible)+
+                         ". Whenever visible, each face keeps its own eye spacing, cheekbones and jawline. "
+                         "Resume the same features after any foreground crossing.")
     for key in people:
         if performer_view(shot,key,assets[key]):
             rules.append(performer_cue(assets[key]))
