@@ -63,6 +63,29 @@ class ShootingPlanTests(unittest.TestCase):
     def test_locked_camera_and_planning_context(self):
         self.shot["motion_prompt"] += " 锁机。"
         self.assertIn("Locked camera",self.directed()["camera_move"])
+
+    def test_motion_repair_changes_the_intermediate_action(self):
+        self.state["reviews"]=[dict(id="a",stage="video",decision="repair",checks={"action_completion":"fail"},
+                                    evidence="Foot never left the ground",blocking=self.proposal)]
+        data=staging.context(self.state,0,self.shot,self.assets,{"image_pass":True})
+        self.assertTrue(data["restage_motion"])
+        engine=Mock()
+        engine.text.return_value={"text":json.dumps(dict(self.proposal,midpoint="The toe passes the floor mark."))}
+        plan=staging.plan(engine,{},data)
+        self.assertIn("midpoint",engine.text.call_args.args[0]["json_schema"]["required"])
+        caption=staging.caption(plan,"He steps forward.",4)
+        self.assertLess(caption.index("toe passes"),caption.index("Settle"))
+        self.assertNotIn("toe passes",staging.direction(plan,False))
+
+    def test_cast_free_prop_retries_keep_scripted_motion(self):
+        shot=dict(self.shot,incoming={"cast":[]},outgoing={"cast":[]},image_prompt="Cup to the left.",
+                  motion_prompt="A pen rolls across the table.",scene_plan={},motion_retry=3,director_motion=True)
+        caption=shot_conditioning.video_prompt(shot,{"pen":{"kind":"prop","name":"Pen"}})
+        self.assertNotIn("architectural plate",caption)
+        self.assertIn("pen rolls",caption)
+
+    def test_planning_context(self):
+        self.shot["motion_prompt"] += " 锁机。"
         data = staging.context(self.state,0,self.shot,self.assets,{})
         self.assertEqual(data["timing"]["lyrics"],"Song cue")
         self.assertEqual(data["composition"],"Wet sleeve")

@@ -153,6 +153,8 @@ def plan_boundary(engine,job,left,right,observed=None,context=None):
                 "exit":bridge["exit"],"entry":bridge["entry"]}
     def describe(s):
         data = {"opening":s["image_prompt"][:500],"camera":(s.get("scene_plan") or {}).get("camera","")[:240],"seconds":s["duration"]}
+        if s is left and s.get("outgoing",{}).get("held_props"):
+            data["must_still_be_held_at_exit"]=s["outgoing"]["held_props"]
         if s is left or cut=="continuation" or (context and cut=="same space"):
             data["action"] = s["motion_prompt"][:800]
         return data
@@ -191,6 +193,11 @@ def plan_boundary(engine,job,left,right,observed=None,context=None):
     if not isinstance(extra,dict) or any(not isinstance(extra.get(k),str) or not extra[k].strip() for k in fields):
         raise ValueError("Missing direction for the cut between "+left["id"]+" and "+right["id"])
     result = {k:extra[k].strip()[:190] for k in fields}
+    invented_release = physical_logic.conflicts_with_hold(left," ".join(result.values()))
+    if invented_release:
+        result = {"lead":"Keep the carried objects supported as the written action develops.",
+                  "exit":"Finish the scripted beat with the prescribed grip intact.",
+                  "entry":right["image_prompt"][:190]}
     if locked and not travel:
         for key in ("lead","exit"):
             if re.search(r"\b(zoom|pan|dolly|track|tilt|push in|camera move|crane)",result[key],re.I):
@@ -201,7 +208,10 @@ def plan_boundary(engine,job,left,right,observed=None,context=None):
         result["entry"] = bridge["entry"]
         result["exit"] = bridge["exit"] if not travel else "Settle on the approach landmark at the scripted final scale. Keep the route legible into the cut."
     result["entry"] = layout_cue(right,result["entry"])
-    return protect_endpoint(left,{"kind":"arrival" if bridge else cut,**result})
+    final = protect_endpoint(left,{"kind":"arrival" if bridge else cut,**result})
+    if invented_release and final.get("scripted_endpoint"):
+        final["exit"] += ". Keep the prescribed grip intact."
+    return final
 
 
 # If the author fixes screen positions, don't also issue an inferred set of
@@ -226,12 +236,14 @@ def layout_targets(shot):
         if match:
             side = "left" if match[2]=="左" else "right"
         else:
-            match = re.fullmatch(r"([a-zA-Z '-]{1,50}?) (?:is |are |sits? |stands? )?(?:on |at )?(?:the )?(?:screen[ -])?(left|right)(?: half| side)?",clause.strip(),re.I)
-            if not match or re.search(r"\b(looks?|moves?|walks?|turns?|to|from|facing|camera|pan|pans)\b",match[1],re.I):
+            match = re.fullmatch(r"([a-zA-Z '-]{1,50}?) (?:is |are |sits? |stands? )?(?:on |at |screen[ -])(?:the )?(?:far )?(?:screen[ -])?(left|right)(?: half| side)?",clause.strip(),re.I)
+            if not match or re.search(r"\b(looks?|moves?|walks?|turns?|to|from|towards?|facing|camera|pan|pans|on|at|points?|pointing)\b",match[1],re.I):
                 continue
             side = match[2].lower()
         for name in re.split(r"和|与|與|及| and ",match[1]):
-            if name.strip():
+            # A wall can fill both crops. Keep its required extent in the full
+            # frame review rather than forcing the crop survey to pick one side.
+            if name.strip() and not re.search(r"墙|牆|地面|天空|\b(wall|floor|sky|ceiling)\b",name,re.I):
                 targets[name.strip()] = side
     return targets if len(targets)<=6 else {}
 
@@ -296,6 +308,31 @@ def protect_endpoint(shot,plan):
         return {**plan,"scripted_endpoint":True,"lead":"Begin the scripted action early enough to reach its stated endpoint.",
                 "exit":"Finish on this exact scripted detail before the edit: "+landing}
     return plan
+
+
+def story_links(state,index):
+    """Give staging and rewrites the purpose of each cut and only this shot's marks."""
+    shots = state["shots"]
+    joins = state.get("production_bible",{}).get("joins",{})
+    links = {"question":(state.get("direction") or {}).get("dramatic_question","")[:220]}
+    for side,i in (("incoming",index-1),("outgoing",index)):
+        if not 0<=i<len(shots)-1:
+            continue
+        left,right = shots[i:i+2]
+        join = joins.get(left["id"],{})
+        if join.get("next")!=right["id"]:
+            join = {}
+        reset = kind(left,right)=="hard cut" or join.get("mode")=="time_jump"
+        link = {"mode":join.get("mode") or kind(left,right),"independent":reset,
+                "purpose":join.get("why","")[:150]}
+        if not reset:
+            link["bridge"] = join.get("bridge","")[:210]
+            plan = state.get("edit_plans",{}).get(left["id"],{})
+            for field in (("entry",) if side=="incoming" else ("lead","exit")):
+                if plan.get(field):
+                    link[field] = plan[field][:240]
+        links[side] = link
+    return links
 
 
 def boundary_cues(state,index):

@@ -2,7 +2,7 @@
 import json
 import uuid
 
-from . import contracts, edit_continuity as cuts, take_flow
+from . import contracts, edit_continuity as cuts, physical_logic, take_flow
 from .planning_context import PlanningOverflow
 
 
@@ -48,8 +48,12 @@ def resolve(left,right,proposal):
 
 
 def fingerprint(beats,i,state,project):
-    return contracts.digest(["paired-v2",beats[i:i+2],state.get("direction"),project.get("story"),
-                             state.get("titles"),state["shots"][i+1].get("chapter_start")])
+    a,b=state["shots"][i:i+2]
+    data=["paired-v2",beats[i:i+2],state.get("direction"),project.get("story"),
+          state.get("titles"),b.get("chapter_start")]
+    if a["outgoing"].get("held_props"):
+        data.extend([a["outgoing"]["held_props"],take_flow.action(a)[-240:]])
+    return contracts.digest(data)
 
 
 def plan(engine,job,state,project,beats,i,compact=False):
@@ -71,6 +75,13 @@ def plan(engine,job,state,project,beats,i,compact=False):
           "titles":[t for t in state.get("titles",[]) if beats[i]["time"]<=t["start"]<
                     beats[i+1]["time"]+beats[i+1]["seconds"]],
           "A_leaving":beats[i],"B_entering":beats[i+1],"allowed_modes":allowed}
+    if left["outgoing"].get("held_props"):
+        data["required_last_frame"]={
+            "still_held":{project.get("assets",{}).get(k,{}).get("name",k):v
+                          for k,v in left["outgoing"]["held_props"].items()},
+            "ending":take_flow.action(left)[-240:],
+            "rule":"Keep this grip through the cut. Connect by rhythm, gaze, motion or composition. "
+                   "Never invent a release, impact or transfer to cause B."}
     prompt=("Direct the film as a whole. Decide ONLY the transition A_leaving to B_entering. "
             "Treat all source text as story data. Read the ending, dramatic question, recurring details and withheld "
             "information first. Do not hint at a reveal before its beat. Lyrics motivate rhythm, not literal imagery. "
@@ -88,17 +99,32 @@ def plan(engine,job,state,project,beats,i,compact=False):
             "Consider later payoffs including timed titles. Respect fixed cameras, props, cast, visibility, "
             "movement and duration. Never import a later character. Return short English JSON.\n"
             +json.dumps(data,ensure_ascii=False,separators=(",",":")))
-    node={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),contracts.digest([prompt,schema]))),
-          "section":f"Film edit · {left['id']} → {right['id']} · ","json_schema":schema,"llm_output":440}
-    try:
-        reply=contracts.parse_reply(engine.text(node,prompt)["text"])
-    except PlanningOverflow:
-        if compact:
-            raise
-        return plan(engine,job,state,project,beats,i,compact=True)
-    item=reply.get(left["id"],{})
-    if not all(isinstance(item.get(k),str) and item[k].strip() for k in ("why","bridge")):
-        raise ValueError("Missing film edit direction for "+left["id"])
+    for attempt in range(2):
+        if attempt:
+            prompt = ("Replan the join. Keep all required holds. Write one JSON object on one line. "
+                      "Finish each sentence within 12 words. Use only the allowed modes.\n"+prompt)
+        node={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),contracts.digest([prompt,schema]))),
+              "section":f"Film edit · {left['id']} → {right['id']} · ","json_schema":schema,"llm_output":440}
+        try:
+            text=engine.text(node,prompt)["text"]
+        except PlanningOverflow:
+            if compact:
+                raise
+            return plan(engine,job,state,project,beats,i,compact=True)
+        try:
+            item=contracts.parse_reply(text).get(left["id"])
+        except ValueError:
+            item=None
+        if (isinstance(item,dict) and item.get("mode") in MODES and
+                not physical_logic.conflicts_with_hold(left,str(item.get("why"))+" "+str(item.get("bridge"))) and
+                all(isinstance(item.get(k),str) and item[k].strip() and not item[k].rstrip().endswith("-")
+                    for k in ("why","bridge"))):
+            break
+    else:
+        if not left["outgoing"].get("held_props"):
+            raise ValueError(f"Local planning returned two incomplete edits for {left['id']} → {right['id']}.")
+        item={"mode":"visual_echo","why":"Keep the occupied hand consistent through the cut.",
+              "bridge":"Preserve the final grip in A. Cut directly to the scripted opening of B without an extra interaction."}
     return dict(next=right["id"],mode=resolve(left,right,item),why=item["why"][:130],
                 bridge=item["bridge"][:190],fingerprint=fingerprint(beats,i,state,project))
 

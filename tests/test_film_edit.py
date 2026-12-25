@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from PIL import Image
-from studio import dispatch, edit_continuity as cuts, film_edit, shared_gemma, typography
+from studio import contracts, dispatch, edit_continuity as cuts, film_edit, plan_doctor, shared_gemma, typography
 
 
 def shot(key,opening,motion,place="village"):
@@ -32,6 +32,50 @@ class FilmEditTests(unittest.TestCase):
         self.assertNotIn("from_projection",self.state["titles"][0])
         self.assertFalse(cuts.shared_surface(self.a,dict(self.b,image_prompt="Next day, same wall close up")))
         self.assertEqual(film_edit.resolve(self.a,dict(self.b,relation="continue"),{"mode":"contrast"}),"continuous")
+
+    def test_raw_whitespace_only_in_planner_json(self):
+        self.assertEqual(contracts.parse_reply('{"line":"first\nsecond\tthird"}'),{"line":"first second third"})
+        self.assertEqual(contracts.parse_reply('{"line":"first\\nsecond"}')["line"],"first\nsecond")
+        for malformed in ('{"key":"x\x00"}','{"x":','[1]','{"a":"x\n" "b":2}'):
+            with self.assertRaises(ValueError):
+                contracts.parse_reply(malformed)
+
+    def test_retry_truncated_explanation_without_replaying_cached_model_output(self):
+        model=Mock()
+        model.text.side_effect=[{"text":'{"a":{"mode":"same_view","why":"gaze to-\n","bridge":"Wall"}}'},
+                                {"text":'{"a":{"mode":"same_view","why":"Focus","bridge":"Follow the crack."}}'}]
+        args=(model,{"id":"16e453f9-1059-4dab-904a-1fbd2ac845bf"},self.state,{},Mock())
+        self.assertTrue(film_edit.step(*args))
+        self.assertEqual(len({c.args[0]["id"] for c in model.text.call_args_list}),2)
+        self.assertEqual(self.state["production_bible"]["joins"]["a"]["why"],"Focus")
+
+    def test_rewrite_preserves_links_and_omits_unrelated_chapter(self):
+        cuts.mark_chapters(self.state)
+        self.state["production_bible"]={"joins":{"b":{"next":"c","mode":"same_view","bridge":"Follow the wall"}}}
+        self.state["edit_plans"]={"b":{"entry":"Lock onto the crack"}}
+        context=plan_doctor._edit_context(self.state,2)
+        self.assertEqual(context["story_links"]["incoming"]["entry"],"Lock onto the crack")
+        self.assertEqual(context["story_links"]["incoming"]["bridge"],"Follow the wall")
+        self.assertTrue(context["story_links"]["outgoing"]["independent"])
+        self.assertNotIn("next_shot_opening",context)
+
+    def test_bridge_cannot_invent_a_release_to_explain_the_next_action(self):
+        a=shot("a","Courier with bag","She stops at the table.")
+        a["outgoing"]["held_props"]={"bag":"Courier's left arm"}
+        b=shot("b","A marble on the table","It rolls.")
+        state=dict(shots=[a,b],takes={})
+        bad={"mode":"cause_effect","why":"Impact","bridge":"She places the bag onto the desk, starting the marble."}
+        good={"mode":"visual_echo","why":"Movement","bridge":"Her gaze drops toward the marble."}
+        model=Mock()
+        model.text.side_effect=[{"text":json.dumps({"a":item})} for item in (bad,good)]
+        film_edit.step(model,{"id":"16e453f9-1059-4dab-904a-1fbd2ac845bf"},state,{},Mock())
+        self.assertEqual(state["production_bible"]["joins"]["a"]["bridge"],good["bridge"])
+        self.assertIn("Courier's left arm",model.text.call_args.args[1])
+        model.text.side_effect=None
+        model.text.return_value={"text":json.dumps(dict(lead="Reach the table",exit=bad["bridge"],entry="Impact"))}
+        edit=cuts.plan_boundary(model,{},a,b)
+        self.assertIn("grip intact",edit["exit"])
+        self.assertNotIn("Impact",edit["entry"])
 
     def test_song_boundary_alone_does_not_skip_door_action(self):
         self.state["rows"][-1]["scene_bible"]={"name":"Dancer"}

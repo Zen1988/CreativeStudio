@@ -1029,7 +1029,9 @@ def run(studio, job):
             if take.get("blocking"):
                 take["blocking"] = staging.protect_layout(shot,staging.constrain(take["blocking"],directed["physical_plan"]))
                 if exit_cue:
-                    for field in ("movement","exit"):
+                    for field in ("movement","midpoint","exit"):
+                        if field not in take["blocking"]:
+                            continue
                         take["blocking"][field] = edit_continuity.local_instruction(take["blocking"][field]) or exit_cue
                     if fixed_end:
                         take["blocking"]["exit"] = exit_cue
@@ -1070,7 +1072,8 @@ def run(studio, job):
                 directed["lock_projection"] = True
                 if directed.get("surface_parent") and directed["physical_plan"].get("forming"):
                     directed["projection_plate"] = directed["composition_reference"]
-            elif number>1 and not take.get("preserve") and not projection and (family=="image" or not shot_conditioning.empty_cast(shot)):
+            elif number>1 and not take.get("preserve") and not projection and (family=="image" or
+                    (not directed.get("shooting_plan") and not shot_conditioning.empty_cast(shot))):
                 strategy = retry_strategy(family,number,take.get("motion_checks",{}))
                 if family=="image":
                     directed["image_prompt"] += "\n"+strategy

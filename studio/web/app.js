@@ -105,7 +105,7 @@ function takePlan(session,clip){
   const rows=[['Scene',plan.scene_label],['Story',plan.story||plan.summary],['Lyric cue',plan.lyrics],['Beat',plan.beat],['Mood on screen',b.mood],
     ['Camera & angle',b.framing||plan.camera],['Camera movement',b.camera_move],['Screen direction',b.axis],
     ['Look & lighting',b.light||plan.look],['Atmosphere',b.air||plan.atmosphere],
-    ['Opening',b.opening||b.entry],['Performance',b.movement],['Exit',b.exit||plan.continuity]].filter(([,v])=>v);
+    ['Opening',b.opening||b.entry],['Performance',b.movement],['Midpoint',b.midpoint],['Exit',b.exit||plan.continuity]].filter(([,v])=>v);
   if(route)rows.push(['Starting mark',route.origin],['Path',route.path],['End mark',route.destination]);
   if(clip.preserved?.length){
     const names={camera_move:'camera movement',air:'atmosphere',axis:'screen direction',light:'lighting',opening:'opening pose'};
@@ -341,7 +341,8 @@ function draw(p){
   out+=`<details id="library" ${p.screening||p.director||p.opening?.length||p.storyline?.[0]?.directed_action?'':'open'}><summary>Production library · ${Object.values(p.assets).filter(a=>a.approved).length} published bibles · ${p.shots.length} planned shots · Manual controls</summary><section>`;
   out+=button('autobuild','Run automatically until review');
   if(p.image_model)out+=`<p class="muted">当前图像模型：${esc(p.image_model)}</p>`;
-  if(p.waiting)out+=`<p class="success">${esc(p.waiting)}</p>`;
+  const resumed=['running','queued'].includes(p.screening?.status)&&p.screening.id!==p.director?.job;
+  if(p.waiting&&!(resumed&&p.waiting===p.director?.message))out+=`<p class="success">${esc(p.waiting)}</p>`;
   if(p.mode==='music'){
     const map=p.music.alignment;
     out+=`<h3>1 · Music and lyric timing</h3>${button('prepare_music','Prepare audio / estimate tempo')}<div data-music-player>${audio(p.music.prepared)}</div>${p.music.prepared?`<p>Estimated tempo: ${esc(p.music.prepared.analysis.bpm_estimate??'undetermined')} BPM · ${esc(p.music.prepared.analysis.duration)} seconds</p>`:''}`;

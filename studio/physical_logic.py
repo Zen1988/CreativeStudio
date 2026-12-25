@@ -13,6 +13,17 @@ def grip(text):
         return "hand"
 
 
+def conflicts_with_hold(shot,text):
+    """Do not insert a release that contradicts the recorded final grip."""
+    held=shot.get("outgoing",{}).get("held_props",{})
+    if not any(grip(str(v)) for v in held.values()):
+        return False
+    return bool(re.search(
+        r"\b(?:sets?|puts?|places?|lays?|slams?)\b[^.;/]{0,65}\b(?:down|onto|on (?:a |the )?(?:desk|table|floor|ground))\b"
+        r"|\b(?:drops?|releases?|lets? go of|hands? over)\s+(?:the |his |her |their |it\b)(?!(?:gaze|eyes|head|chin|voice|focus)\b)"
+        r"|放下|放到|搁在|擱在|脱手|脫手|松开手|鬆開手",text,re.I))
+
+
 def stop_required(action):
     # A camera, gaze or moving object coming to rest is a different instruction.
     travel = re.search(r"步行|缓步|緩步|前行|走[向到进進出上过過]|踏上|跑[向到]|"

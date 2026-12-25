@@ -64,3 +64,8 @@ assert.match(get('#screeningStatus').innerHTML,/Shot 1 · Set aside for repair/)
 assert.match(get('#screeningPlayer').innerHTML,/accepted.mp4/);
 get('#screeningLatest').onclick();
 assert.match(get('#screeningTitle').textContent,/Rejected by director/);
+p.waiting='Previous planner error';
+p.director={job:'earlier',message:p.waiting};
+vm.runInContext('draw(projectFixture)',context);
+assert.doesNotMatch(get('#production').innerHTML,/Previous planner error/);
+assert.match(vm.runInContext('takePlan(projectFixture.screening,{blocking:{midpoint:"Crosses the mark"}})',context),/Midpoint.*Crosses the mark/s);

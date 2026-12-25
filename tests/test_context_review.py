@@ -52,6 +52,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(edit_continuity.layout_targets({"image_prompt":"Mug on the left. Chair on the right."}),
                          {"Mug":"left","Chair":"right"})
         self.assertFalse(edit_continuity.layout_targets({"image_prompt":"Camera moves to the right."}))
+        for text in ("On the left, a cup. On the right, a pen, its nib pointing toward the left.",
+                     "粗灰墙占左半，右缘灯光擦过水痕。"):
+            self.assertFalse(edit_continuity.layout_targets({"image_prompt":text}))
+            self.assertTrue(edit_continuity.layout({"image_prompt":text}))
         self.assertEqual(edit_continuity.layout_cue({"image_prompt":"桌灯亮着。"},"Lamp flickers to life."),"桌灯亮着。")
         self.assertEqual(edit_continuity.layout_cue(shot,"Pan from left to right."),"Pan from left to right.")
         shot.update(incoming={"cast":["x"]},asset_ids=["x","y"])
@@ -152,6 +156,20 @@ class ContextTests(unittest.TestCase):
         self.assertIn("35mm",saved["framing"])
         self.assertEqual(edit_continuity.layout_cue({"image_prompt":"She raises her right hand."},wrong),wrong)
         self.assertEqual(state["edit_plans"]["a"]["entry"],wrong)
+
+    def test_only_latest_matching_layout_reject_is_reopened(self):
+        shot=dict(id="a",relation="new_scene",image_prompt="On the right, a dark pen.")
+        row=dict(id="a",stage="video",decision="uncertain",checks={"screen_layout":"uncertain"},
+                 guide_sha256="guide",sha256="clip",frame_review={"sha256":"clip"})
+        take=dict(audio={"sha256":"audio"},recovery=True,rejected={"sha256":"clip","graph_path":"graph.json"})
+        state=dict(shots=[shot],reviews=[row],takes={"a":take})
+        self.assertEqual(list(saved_review.pending(state)),[(0,row)])
+        for change in (dict(video_pass=True),dict(rejected={"sha256":"other"}),dict(hold=True)):
+            state["takes"]["a"]={**take,**change}
+            self.assertFalse(list(saved_review.pending(state)))
+        state["takes"]["a"]=take
+        row["recheck"]={"original":{}}
+        self.assertFalse(list(saved_review.pending(state)))
 
     def test_saved_take_recheck_is_idempotent_with_history_and_cut_screening(self):
         report = self.blanket()

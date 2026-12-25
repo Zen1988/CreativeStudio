@@ -30,7 +30,15 @@ def parse_reply(text: str) -> Dict[str, Any]:
     text = text.strip()
     if text.startswith("```json") and text.endswith("```"):
         text = text[7:-3].strip()
-    value = json.loads(text)
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        # A local model can emit literal line breaks in otherwise valid strings.
+        # Normalize only raw JSON whitespace. Keep quotes, escapes and structural
+        # errors subject to the strict decoder and the caller's schema checks.
+        if not exc.msg.startswith("Invalid control character") or text[exc.pos] not in "\r\n\t":
+            raise
+        value = json.loads(re.sub(r"[\r\n\t]", " ", text))
     if not isinstance(value, dict):
         raise ValueError("Planner must return a JSON object.")
     return value

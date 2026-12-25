@@ -43,6 +43,12 @@ def empty_motion(shot):
         text = re.sub(r"gaze", "camera focus ",text,flags=re.I)
     text = re.sub(r"无人|無人|没有人|沒有人", "空旷寂静",text)
     text = re.sub(r"no (?:people|persons?|humans?|figures?)\b", "empty",text,flags=re.I)
+    # A cast-free shot can still require moving objects, changing light or
+    # uninterrupted camera travel. Do not add a competing retry trajectory.
+    if shot.get("prop_insert"):
+        return "The scripted objects remain in view in an unoccupied setting.\n"+text
+    if shot.get("shooting_plan"):
+        return "One unoccupied setting throughout.\n"+text
     level = shot.get("motion_retry",0)
     strategies = [
         "One uninterrupted view of the empty setting. Keep the open space clear throughout.",
@@ -63,7 +69,8 @@ def video_prompt(shot, assets):
     if not shot.get("caption") and scene_blueprint.has_scene_plan(plan) and any(plan.get(k) for k in ("camera","look","atmosphere","continuity")):
         base_motion = scene_blueprint.merge_prompt(base_motion, plan, temporal=True)
     if shot.get("director_motion") and empty_cast(shot) and not projected(shot,assets) and not any(a.get("form")=="shadow" for a in assets.values()):
-        prompt = empty_motion({**shot, "motion_prompt": base_motion})
+        prompt = empty_motion({**shot, "motion_prompt": base_motion,
+                               "prop_insert":any(a.get("kind")=="prop" for a in assets.values())})
         if shot.get("edit_direction"):
             prompt += "\n"+shot["edit_direction"]
     else:
@@ -433,7 +440,9 @@ def image_inputs(shot, assets, style, reserve=0):
             prompt += ' One solitary subject. Keep the entire background empty.'
         else:
             prompt += ' Preserve each person’s own anatomy, visible features and clothing.'
-    if empty_cast(shot) and surface_insert(shot):
+    if empty_cast(shot) and any(a.get("kind")=="prop" for a in assets.values()):
+        prompt += '\nUnoccupied setting. Preserve the scripted props, their size, placement and contact with the supporting surfaces.'
+    elif empty_cast(shot) and surface_insert(shot):
         prompt += '\nUnoccupied surface insert. Retain the requested crop without widening the view.'
     elif empty_cast(shot):
         prompt += '\nEmpty establishing view. Use only the architecture, setting and light from the references. Keep the entire frame unoccupied.'

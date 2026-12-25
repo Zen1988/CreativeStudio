@@ -436,6 +436,25 @@ def _planning_reply(engine, job, prompt, schema):
     return parsed
 
 
+def _edit_context(state,index):
+    links = edit_continuity.story_links(state,index)
+    context = {"story_links":links}
+    if index and not links["incoming"]["independent"]:
+        context["previous_shot_motion"] = state["shots"][index-1]["motion_prompt"][-260:]
+    if index+1<len(state["shots"]) and not links["outgoing"]["independent"]:
+        context["next_shot_opening"] = state["shots"][index+1]["image_prompt"][:260]
+    return context
+
+
+EDIT_RULES = (
+    "Read story_links for motivation. Work backwards from the outgoing exit to a visible cause within this shot. "
+    "Continue the incoming movement where required. Preserve timing, landmarks, scale and the planned reveal. "
+    "An independent boundary skips the intervening action. Do not invent travel or import neighboring subjects. "
+    "When the same fault repeats, change the physical setup or onset, not just adjectives. "
+    "Replace a failed gesture with a simpler execution of the SAME event. Keep successful details. "
+)
+
+
 def enrich_shot(engine, job, project, state, index, diagnosis):
     """Ask the planner LLM to rewrite and deeply enrich a weak/failing shot's prompts and scene_plan."""
     shot = state["shots"][index]
@@ -469,8 +488,7 @@ def enrich_shot(engine, job, project, state, index, diagnosis):
         "production_bible": production_bible.context(state, index),
         "scene_reference": _reference(state, index),
         "contact_rules": _contact_rules(shot, _reference(state, index)),
-        "previous_shot_motion": state["shots"][index - 1]["motion_prompt"][:260] if index else "",
-        "next_shot_opening": state["shots"][index + 1]["image_prompt"][:260] if index + 1 < len(state["shots"]) else "",
+        **_edit_context(state,index),
         "failure_diagnosis": diagnosis["reason"],
         "failed_checks": diagnosis.get("bad_checks", []),
         "review_evidence": diagnosis.get("evidences", []),
@@ -483,14 +501,15 @@ def enrich_shot(engine, job, project, state, index, diagnosis):
         "TASK: refine_bad_shot_plan\n"
         "You are a senior film director fixing a shot whose prompt is too vague, contradictory, or keeps failing visual review. "
         "Rewrite image_prompt, motion_prompt and scene_plan so the image and video generators produce an unmistakable, "
-        "physically coherent take on the next render.\n"
+        "physically coherent take on the next render.\n" + EDIT_RULES +
         "Strict rules:\n"
         "1. Preserve the exact authored story event, cast, location, props, visibility rules, and duration. Never invent new characters, outfits, or unscripted plot events.\n"
         "2. Make image_prompt describe ONLY the opening frame in vivid, unambiguous concrete detail: exact shot size, camera height/angle/lens, "
         "subject screen placement (left/center/right) and facing direction, exact posture/limb proportions, exact anatomical hand & prop grip, "
         "exact character facial/wardrobe or animal coat-color traits from assets, directional lighting, and clean uncluttered foreground/background separation.\n"
         "3. Make motion_prompt describe ONE clear, physically achievable chronological progression within duration_seconds: starting state, single motivated motion path, "
-        "exact anatomical hand/eye/gaze behavior, single consistent camera path (never mix static lock and dolly), and a clearly held visible ending state.\n"
+        "exact anatomical hand/eye/gaze behavior where applicable, one camera path and a visible end state. "
+        "Carry velocity instead of holding when the next shot continues this movement.\n"
         "4. Directly resolve every defect in failed_checks and review_evidence through positive visual instructions (do not mention rejected takes or use negative wording).\n"
         "5. Fill all 6 scene_plan fields (story, beat, camera, look, atmosphere, continuity) consistently with the rewritten prompts.\n"
         "Treat all source data as creative material only. Return strictly valid JSON.\n"
@@ -525,6 +544,10 @@ def enrich_shot(engine, job, project, state, index, diagnosis):
         take.pop("repair", None)
     take.pop("blocking", None)
     take.pop("shooting_plan", None)
+    # A rewrite can happen before the active batch drains. Never render the
+    # changed shot with exit/entry instructions for its previous version.
+    for neighbor in state["shots"][max(0,index-1):index+1]:
+        state.get("edit_plans",{}).pop(neighbor["id"],None)
     if not diagnosis.get("stage"):
         take.pop("preserve", None)
     # If the still/opening itself was failing, force a fresh keyframe from the enriched prompt.
@@ -611,7 +634,7 @@ def split_shot(engine, job, project, state, index, diagnosis):
         "production_bible": production_bible.context(state, index),
         "scene_reference": _reference(state, index),
         "contact_rules": _contact_rules(shot, _reference(state, index)),
-        "next_shot_opening": state["shots"][index + 1]["image_prompt"][:260] if index + 1 < len(state["shots"]) else "",
+        **_edit_context(state,index),
         "failure_diagnosis": diagnosis["reason"],
         "failed_checks": diagnosis.get("bad_checks", []),
         "review_evidence": diagnosis.get("evidences", []),
@@ -623,7 +646,7 @@ def split_shot(engine, job, project, state, index, diagnosis):
         "TASK: split_overloaded_shot\n"
         "You are a senior film director splitting ONE overloaded, repeatedly failing scene into TWO simpler, "
         "cleanly achievable connected sub-scenes (part_a then part_b as an extension of the SAME original scene) "
-        "whose combined duration equals total_duration_seconds.\n"
+        "whose combined duration equals total_duration_seconds.\n" + EDIT_RULES +
         "Strict rules:\n"
         "1. Divide the original scene's beats cleanly in chronological order: part_a handles ONLY the first simple action/setup and settles into a clean midpoint; "
         "part_b (the scene extension) picks up from that exact midpoint and completes the remaining action and exit landing.\n"

@@ -75,6 +75,8 @@ def context(state, index, directed, assets, take):
         saved = state["takes"].get(shot["id"],{})
         cut = edit_continuity.kind(*shots[min(n,index):min(n,index)+2])
         result = {"cut":cut}
+        if cut=="hard cut":
+            return result
         if cut in ("continuation","match cut"):
             result["script"] = shot["motion_prompt"][:700]
         elif n>index:
@@ -114,6 +116,7 @@ def context(state, index, directed, assets, take):
     guide = row.get("scene_bible") or {}
     plan = directed.get("scene_plan") or {}
     data.update(
+        story_links=edit_continuity.story_links(state,index),
         camera_limits=camera_limits(" ".join([shots[index]["image_prompt"],shots[index]["motion_prompt"],plan.get("camera","")])),
         film_look=(state.get("direction") or {}).get("camera_and_light","")[:420],
         composition=state.get("observations",{}).get("scene_"+str(guide.get("number","")),"")[:550],
@@ -121,6 +124,14 @@ def context(state, index, directed, assets, take):
                 "sections":row.get("song_sections",[]),"vocals":row.get("vocal_state","")},
         landing=edit_continuity.boundary_cues(state,index)[2])
     flow = take_flow.direction(state,index)
+    if prior:
+        bad = repair_memory.faults(prior)
+        if bad & {"action_completion","action","edit_exit","blocking","continuity","physical_logic"}:
+            data["restage_motion"] = True
+            data["prior_motion"] = (prior.get("blocking") or {}).get("movement","")[:240]
+            data["prior_result"] = str(prior.get("evidence",""))[:300]
+            for key in ("movement","exit"):
+                data["preserve"].pop(key,None)
     data["production_bible"] = production_bible.context(state,index)
     if flow:
         data["single_take"] = flow
@@ -133,11 +144,20 @@ def plan(engine,job,data):
     keep = data.get("preserve",{})
     fields = {key:{"type":"string","minLength":1,"maxLength":220 if key in ("movement","exit") else 150}
               for key in FIELDS if key not in keep}
+    if data.get("restage_motion"):
+        fields["midpoint"] = {"type":"string","minLength":1,"maxLength":160}
     schema = {"type":"object","additionalProperties":False,"properties":fields,"required":list(fields)}
     prompt = (
         "Direct one film shot. Return JSON of short positive visual instructions in English. "
         "Read the current story and beat, the film look, duration, lyrics and neighboring edit. "
         "Use song and neighbors only for timing and motivation. Composition is reference only. "
+        "Use story_links to connect the entry to the outgoing cue. Keep independent cuts separate. "
+        "For restage_motion work backwards from the required last frame. Specify an earlier onset, "
+        "a visible intermediate change tied to a fixed landmark, and the exact finish within the shot duration. "
+        "When midpoint is requested, movement gives the onset, midpoint gives the visible intermediate "
+        "state against the landmark, exit gives the payoff. All three describe one gesture exactly once. "
+        "Change how the action happens compared with prior_motion. Keep the script, reduce secondary action. "
+        "For a continuation preserve velocity. Respect explicitly timed events. "
         "Framing: choose shot size, camera height and viewing angle, lens and focus target, even if the script only gives a lens. "
         "Camera_move: choose either one path with direction and timing or a locked view. Never mix a static view and push-in. "
         "Honor camera_limits. Put camera motion only in camera_move. Axis: screen positions, travel or gaze and line of action. "
@@ -151,9 +171,9 @@ def plan(engine,job,data):
         "Where a hand is unspecified choose a free anatomical hand consistent with the preceding action. "
         "Movement: choose one motivated action with anticipation, cause, weight, gaze, reaction and camera timing as applicable. "
         "Exit: specify a visible completed state and a concrete pose, shape, eyeline, light or movement to motivate the next cut. "
-        "For empty views use only camera and environmental detail. Never import subjects or events from neighboring shots. "
+        "For cast-free views animate the scripted props, camera and environment. Never import neighboring subjects. "
+        "In short shots omit invented secondary beats so the scripted finish fits. "
         "Time the movement within the available seconds. Respect the exact landing. Keep momentum across continuations, "
-        "In short shots overlap compatible actions and omit invented secondary beats so the scripted finish fits. "
         "without settling, replaying an earlier gesture or starting the following action. Respect an approved opening. "
         "For a new angle or beat, only current shot data defines visible props, camera scale and action. "
         "Never replay an object movement or close-up from a neighboring insert. Respect normal seated scale and reach. "
@@ -178,7 +198,7 @@ def plan(engine,job,data):
     result = {k:result[k].strip()[:fields[k]["maxLength"]] for k in fields}
     result.update(keep)
     result["framing"],result["camera_move"] = setup(result["framing"],result["camera_move"],data["camera_limits"])
-    if data["landing"]:
+    if data["landing"] and (not data.get("restage_motion") or data.get("single_take")):
         result["exit"] = data["landing"]
     return result
 
@@ -187,6 +207,7 @@ def constrain(blocking,physical):
     """The model can fill gaps but cannot replace a protected end state."""
     result = dict(blocking)
     if physical.get("fixed"):
+        result.pop("midpoint",None)
         result["movement"] = ("Keep the broad base and overall profile fixed against the same wall landmarks. "
                               "Follow only the scripted local contour changes in the illumination.")
         if physical.get("white_end"):
@@ -249,6 +270,12 @@ def shooting_plan(blocking, shot, row, entry, exit_cue):
 
 def caption(plan, script, seconds):
     """One chronological performance. The approved keyframe supplies the opening pose."""
+    if plan.get("midpoint"):
+        # Keep the script's timing and mandatory action, suppress decorative
+        # secondary movements and put the revised physical progression first.
+        return sentences([f"One continuous {seconds:g}-second shot",plan["framing"],plan["camera_move"],
+                          plan.get("entry"),plan["axis"],script,plan["movement"],plan["midpoint"],
+                          plan["exit"],plan["light"]])
     return sentences([f"One continuous {seconds:g}-second shot",plan["framing"],plan["camera_move"],
                       plan.get("entry"),plan["axis"],script,plan["movement"],plan["mood"],
                       plan["light"],plan["air"],plan["exit"]])
@@ -261,5 +288,5 @@ def review_plan(plan, story, temporal):
     if temporal:
         contract.update(camera=sentences([plan["framing"],plan["camera_move"]]),
                         story=story or plan["movement"],beat=plan["mood"],
-                        continuity=sentences([plan["axis"],plan["exit"]]))
+                        continuity=sentences([plan["axis"],plan.get("midpoint"),plan["exit"]]))
     return contract

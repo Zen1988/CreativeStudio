@@ -1,7 +1,18 @@
 """Recover already rendered, independently reproducible takes for contextual review."""
 import copy
+from pathlib import Path
 
-from . import media, staging
+from . import edit_continuity, media, staging
+
+
+def obsolete_layout(shot,take,row):
+    """A crop survey rejected an ambiguous subject. Require full-frame review."""
+    video = take.get("rejected") or {}
+    return (row.get("decision") in ("repair","uncertain")
+            and set(row.get("checks",{}))=={"screen_layout"}
+            and row.get("guide_sha256") and video.get("graph_path")
+            and video.get("sha256")==row.get("sha256")
+            and not edit_continuity.layout_targets(shot))
 
 
 def pending(state):
@@ -10,15 +21,19 @@ def pending(state):
     for row in reversed(state["reviews"]):
         scan = row.get("frame_review") or {}
         if (row.get("superseded_by_split") or row.get("superseded_by_direction")
-                or not scan.get("flagged") or scan.get("context_review") or row.get("recheck")
-                or row.get("withdrawn") or row.get("stage")!="video" or row.get("decision")!="repair"
+                or row.get("recheck") or row.get("withdrawn") or row.get("stage")!="video"
                 or row["id"] not in by_id or row.get("sha256")!=scan.get("sha256")):
             continue
         index = by_id[row["id"]]
         take = state["takes"].get(row["id"],{})
         if (state["shots"][index]["relation"]!="new_scene" or not take.get("audio")
-                or any(take.get(k) for k in ("video_pass","video","after_step","source_revision",
-                                             "take_offset","hold","recovery"))):
+                or any(take.get(k) for k in ("video_pass","video","after_step","hold"))):
+            continue
+        if obsolete_layout(state["shots"][index],take,row):
+            yield index,row
+            continue
+        if (not scan.get("flagged") or scan.get("context_review") or row.get("decision")!="repair"
+                or any(take.get(k) for k in ("source_revision","take_offset","recovery"))):
             continue
         if not 1<=row["attempt"]<=3 or row.get("checks",{}).get("frame_continuity")!="fail":
             continue
@@ -29,13 +44,23 @@ def restore(engine,root,folder,project,index,take,reviews,row):
     """An attempt number alone is not proof. Bind the original guide and both
     copies of the clip to the reviewed hashes. No workflow is submitted here."""
     shot = project["shots"][index]
+    layout = obsolete_layout(shot,take,row)
+    if layout:
+        saved = take["rejected"]
+        graph = Path(saved["graph_path"]).resolve()
+        if (graph.name!="graph.json" or graph.parent.parent!=(root/"jobs").resolve()
+                or saved.get("context_frames") or not take["audio"].get("sha256")
+                or (saved.get("audio_snapshot") or {}).get("sha256")!=take["audio"]["sha256"]):
+            raise ValueError("Saved layout candidate does not match this independent shot.")
+        folder = graph.parent
     guide = None
     for prior in reviews:
         if prior is row:
             break
         if prior["id"]==shot["id"] and prior["stage"]=="image":
             guide = prior if prior["decision"]=="pass" and not prior.get("withdrawn") else None
-    if not guide or not (folder/"graph.json").is_file():
+    if (not guide or not (folder/"graph.json").is_file()
+            or (layout and guide["sha256"]!=row["guide_sha256"])):
         raise ValueError("Missing original guide or render graph.")
     def asset(digest,ext):
         path = root/"media"/(digest+ext)
