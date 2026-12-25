@@ -207,33 +207,38 @@ def check(engine, job, shot, assets, people, spec, image, result):
     if shot.get("relation")!="continue" and shot.get("motion_prompt","").strip():
         fields = dict(readiness=_enum("ready","blocked"), support=text, path=text,
                       other_faces=_enum("natural","none_readable","distorted"), background_detail=text)
-        if precontact(shot):
-            fields["possession"] = _enum("giver_only","shared","receiver_only","duplicate")
-            fields["receiver_fingers"] = _enum("visible_gap","touching")
+        grip={}
         if shot_conditioning.handoff(shot):
-            fields["hand_pose"] = _enum("plausible","unnatural","outside_crop")
-            fields["grip_evidence"] = text
+            # A separate, script-free query prevents the expected pose from becoming the evidence.
+            form=dict(hand_pose=_enum("plausible","unnatural","outside_crop"),grip_evidence=text)
+            if precontact(shot):
+                form["possession"]=_enum("shared","receiver_only","giver_only","duplicate")
+                form["receiver_fingers"]=_enum("touching","visible_gap")
+            question=(
+                "Inspect the object being exchanged. Trace sleeves to wrists, thumbs and individual fingertips. "
+                "Identify who visibly supports it and who else touches it by position and clothing. Include "
+                "contact with its handle, rim, sides or base. Touching includes fingertips overlapping the object "
+                "even when somebody else supports the weight. Visible_gap requires a continuous strip of background "
+                "between the closest finger and object. If roles or contact are ambiguous use unclear. "
+                "Check wrist angle, palm orientation, distinct fingers and a feasible closing path. Flag fused "
+                "fingers, a twisted wrist or penetration. Cite precise contact surfaces and digit geometry.")
+            grip=engine.survey_opening(job,question,frame_review.obj(form),[("Observed frame",image)])
         prompt = (
             "Observe the still first. Describe current pose, hand occupancy and physical support, then the available "
-            "path and actual screen-facing direction relative to the planned movement. If asked, classify possession "
-            "at this instant and inspect the receiver's fingertips separately. Touching includes contact with a handle "
-            "even when the giver alone bears the weight. Visible_gap requires open space between fingers and object. "
-            "For a transfer trace sleeve, wrist, palm, thumb and individual fingers to the rim, handle or base. "
-            "Check wrist angle, palm orientation, distinct digits and a feasible closing path for a secure grip. "
-            "Reject fused fingertips, a twisted wrist or fingers passing through the object. An open hand before "
-            "contact is valid. Judge whether the opening permits the scripted action without a reset, teleport, duplicate prop or "
+            "path and actual screen-facing direction relative to the planned movement. "
+            "Judge whether the opening permits the scripted action without a reset, teleport, duplicate prop or "
             "unplanned reversal. Allow scripted pivots, static poses and offscreen destinations. Do not require "
             "future movement or parts outside the crop. Inspect background people separately. For other_faces "
             "report the worst readable face outside the main cast, even a small one. Cite its location and "
             "eye, mouth or jaw condition in background_detail. Use none_readable only for no extra people or "
             "no discernible features and no malformed outline. Opening: "+shot["image_prompt"][:850]+
             "\nSubsequent action: "+shot["motion_prompt"][:850])
-        obs = engine.survey_opening(job,prompt,frame_review.obj(fields),[("Opening",image)])
+        obs = {**engine.survey_opening(job,prompt,frame_review.obj(fields),[("Opening",image)]),**grip}
         ready = obs.get("readiness")
         verdict = "fail" if ready=="blocked" else "uncertain"
         if ready=="ready" and all(_evidence(obs.get(k)) for k in ("support","path")):
             verdict = "pass"
-        if "possession" in fields and (obs.get("possession")!="giver_only" or obs.get("receiver_fingers")!="visible_gap"):
+        if precontact(shot) and (grip.get("possession")!="giver_only" or grip.get("receiver_fingers")!="visible_gap"):
             if obs.get("possession") in ("shared","receiver_only","duplicate") or obs.get("receiver_fingers")=="touching":
                 verdict = "fail"
             elif verdict=="pass":
@@ -242,7 +247,7 @@ def check(engine, job, shot, assets, people, spec, image, result):
         findings["opening_pose"] = " ".join(str(obs[k]) for k in ("readiness","support","path","possession","receiver_fingers") if k in obs)
         if verdict!="pass":
             fixes.append((cues(shot)[0]+" Set the initial support, free the acting limb and leave a clear route along the scripted axis.").strip())
-        if "hand_pose" in fields:
+        if shot_conditioning.handoff(shot):
             hand=obs.get("hand_pose")
             checks["opening_grip"]=("fail" if hand=="unnatural" else "pass" if hand in ("plausible","outside_crop")
                                     and _evidence(obs.get("grip_evidence")) else "uncertain")

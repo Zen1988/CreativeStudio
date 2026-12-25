@@ -22,7 +22,7 @@ class OpeningTests(unittest.TestCase):
 
     def review(self,*replies):
         engine = Mock()
-        engine.survey_opening.side_effect = replies
+        engine.survey_opening.side_effect = [*replies,replies[-1]] if replies else []
         result = dict(decision="pass",checks={"face_match":"pass"})
         opening_review.check(engine,{},self.shot,self.assets,list(self.assets),self.spec,{},result)
         self.calls = engine.survey_opening.call_args_list
@@ -55,11 +55,19 @@ class OpeningTests(unittest.TestCase):
         self.spec["face_references"]=["Ana"]
         for fault in (dict(readiness="blocked"),dict(possession="shared"),dict(possession="duplicate"),dict(receiver_fingers="touching")):
             result = self.review(self.face,dict(self.pose,**fault))
-            self.assertEqual(len(self.calls),2)
+            self.assertEqual(len(self.calls),3)
+            self.assertNotIn("Ana",self.calls[1].args[1])
+            self.assertNotIn("walks left",self.calls[1].args[1])
             self.assertEqual(result["checks"]["opening_pose"],"fail")
         self.spec["concealed_face"]=True
         self.assertEqual(self.review(dict(self.pose,possession="unclear"))["decision"],"uncertain")
-        self.assertEqual(len(self.calls),1)
+        self.assertEqual(len(self.calls),2)
+
+    def test_script_cannot_override_observed_contact(self):
+        self.spec["concealed_face"]=True
+        result=self.review(dict(self.pose,receiver_fingers="touching"),self.pose)
+        self.assertEqual(result["checks"]["opening_pose"],"fail")
+        self.assertIn("touching",result["evidence"])
 
     def test_readable_customer_is_checked_even_without_a_portrait(self):
         result=self.review(self.face,dict(self.face,position="2"),
