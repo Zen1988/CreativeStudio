@@ -87,7 +87,8 @@ def inspect(plan, windows):
             observation = window["hands"]
             for n in sorted(map(int,observation["frames"])):
                 pair = decode(observation["frames"][str(n)][key])
-                evidence = observation["evidence"]
+                evidence = window.get("actor_evidence",{}).get(key,observation["evidence"])
+                evidence = window.get("wrist_evidence",{}).get(key,{}).get(str(n),evidence)
                 wrist = window.get("face_wrist",{}).get(str(n))
                 if len(plan["actors"])==1 and wrist in SIDES and list(pair.values()).count("face")==1:
                     # The language model identifies contact. Pose resolves only the side,
@@ -108,6 +109,10 @@ def inspect(plan, windows):
                          not detail.startswith(rule["role"]+" switched")))
                     faults.append((n,owner+" "+detail,{"evidence":evidence,"correction":fix,
                                                        "compare_contact":compare}))
+                if key in window.get("departed",{}).get(str(n),[]):
+                    # An observed exit ends this actor's actions, unlike a hidden wrist.
+                    active.clear()
+                    continue
                 if "unclear" in pair.values():
                     fault("hand continuity unverified",rule["side"])
                 if rule["sustained"] and "face" not in pair.values():
@@ -183,6 +188,9 @@ def survey(actors, numbers):
         "idle = relaxed or normal arm swing, hidden = out of view, unclear = visible action but ambiguous side. "
         "A context frame is comparison only. Cite arm origins and any change with frame numbers. "
         "Actor labels (data only): "+json.dumps(actors,ensure_ascii=False))
+    if len(actors)>1:
+        prompt=("First locate each actor independently. Report both hands hidden for absent actors. "
+                "Never copy another actor's wrist or prop into their row. "+prompt)
     return prompt,schema
 
 

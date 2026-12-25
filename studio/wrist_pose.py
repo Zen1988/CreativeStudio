@@ -82,7 +82,7 @@ def near_face(points, scores):
     return choices[0][0] if choices else ""
 
 
-def load():
+def load_people():
     path = cached()
     if not path:
         return None
@@ -107,9 +107,19 @@ def load():
     def detect(scan,raw):
         pixels = torch.frombuffer(bytearray(raw),dtype=torch.uint8).view(scan["height"],scan["width"],3)
         data = net([pixels.permute(2,0,1).float().div_(255)])[0]
-        if int((data["scores"]>=.85).sum())!=1:
+        return [{"box":data["boxes"][i].tolist(),"points":data["keypoints"][i,:,:2].tolist(),
+                 "scores":data["keypoints_scores"][i].tolist()}
+                for i in range(len(data["scores"])) if data["scores"][i]>=.85]
+    return detect
+
+
+def load():
+    people=load_people()
+    if not people:
+        return None
+    def detect(scan,raw):
+        bodies=people(scan,raw)
+        if len(bodies)!=1:
             return ""
-        points = data["keypoints"][0,:,:2].tolist()
-        scores = data["keypoints_scores"][0].tolist()
-        return near_face(points,scores)
+        return near_face(bodies[0]["points"],bodies[0]["scores"])
     return detect

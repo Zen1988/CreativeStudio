@@ -330,6 +330,8 @@ def evaluate(scan,reply,prompt):
         report["face_tracks"] = face_tracking.collect(plan["face_tracks"],windows,total)
         faults = [(n,key) for key,t in report["face_tracks"].items() for n in t["distorted"]]
         if faults:
+            if hand_faults and all(w["compare_contact"] for _,_,w in hand_faults):
+                report["hand_uncertain"]=True
             n,key=min(faults)
             issues["face_distortion"]=n
             report["flagged"]=sorted(set(report["flagged"])|{f for f,_ in faults})
@@ -438,10 +440,11 @@ def failure(report):
     if report.get("opening_fault",1 in report["flagged"]):
         checks["opening_contact"] = "fail"
     if "hand_continuity" in report.get("issues",{}):
-        checks["hand_continuity"] = "fail"
+        checks["hand_continuity"] = "uncertain" if report.get("hand_uncertain") else "fail"
     if "face_distortion" in report.get("issues",{}):
         checks["facial_naturalness"] = "uncertain" if report.get("motion_uncertain") else "fail"
-        if report.get("motion_uncertain") and set(report["issues"])=={"face_distortion"}:
+        if (report.get("motion_uncertain") and checks.get("hand_continuity")!="fail"
+                and set(report["issues"])<={"face_distortion","hand_continuity"}):
             checks["frame_continuity"]="uncertain"
             return dict(decision="uncertain",checks=checks,evidence=report["evidence"],
                         correction=report["correction"],frame_review=report)

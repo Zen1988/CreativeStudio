@@ -5,11 +5,18 @@ from pathlib import Path
 from . import edit_continuity, media, staging
 
 
-REVIEW_VERSION = 8
+REVIEW_VERSION = 11
 
 
 def reviewed(row):
     version = row.get("review_version",0)
+    if version==10:
+        report=row.get("frame_review") or {}
+        return not (report.get("hand_uncertain") and report.get("hand_ownership",{}).get("method")=="body_tracks")
+    if version==9:
+        return (row.get("frame_review") or {}).get("hand_ownership",{}).get("method")!="individual_views"
+    if version==8:
+        return "hand_continuity" not in (row.get("frame_review") or {}).get("issues",{})
     if version==7:
         from .face_tracking import conflicting_motion
         return not any(conflicting_motion(obs["result"],obs["targets"]) for obs in
@@ -46,7 +53,7 @@ def review_queue(state,batch):
     if any(dispatch.phase(state["takes"].get(k,{}))!=2 for k in batch):
         return []
     return [(index,row) for index,row in current_rejects(state) if row["id"] not in batch
-            and (row.get("frame_review") or {}).get("motion_review")]
+            and ((row.get("frame_review") or {}).get("motion_review") or row.get("review_version") in (8,9,10))]
 
 
 def current_rejects(state):
@@ -73,7 +80,7 @@ def current_rejects(state):
                 or (stage=="video" and (not row.get("guide_sha256") or rejected.get("context_frames")
                     or (take.get("image") and take["image"]["sha256"]!=row["guide_sha256"])))):
             continue
-        priority = row.get("review_version") in (3,4,5,6,7) or any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
+        priority = row.get("review_version") in (3,4,5,6,7,8,9,10) or any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
                        ("hand_continuity","opening_contact","screen_layout"))
         candidates.append((not priority,stage!="image",i,row))
     for _,_,index,row in sorted(candidates):

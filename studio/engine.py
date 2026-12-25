@@ -213,14 +213,27 @@ class LiveEngine:
         return self._evaluate_scan(job,video,scan,reply,prompt)
 
     def _evaluate_scan(self,job,video,scan,reply,prompt):
-        from . import wrist_pose,face_tracking
+        from . import wrist_pose,face_tracking,hand_ownership
         report = frame_review.evaluate(scan,reply,prompt)
+        reply,ownership=hand_ownership.resolve(self,job,scan,reply,report)
+        if ownership:
+            report=frame_review.evaluate(scan,reply,prompt)
         if "hand_continuity" in report.get("issues",{}):
             verified = wrist_pose.verify_conflicts(scan,reply["windows"],lambda:frame_review.decode(scan,self.ffmpeg))
             if verified:
                 report = frame_review.evaluate(scan,reply,prompt)
                 report["wrist_cross_check"] = verified
-        return face_tracking.resolve_motion(self,job,video,scan,reply,prompt,report)
+        report=face_tracking.resolve_motion(self,job,video,scan,reply,prompt,report)
+        if ownership:
+            report["hand_ownership"]=ownership
+        return report
+
+    def survey_hands(self,job,prompt,fields,images):
+        config=self.config["image_quality"]
+        digest=contracts.digest([prompt,fields,config.get("model"),config.get("mmproj"),
+                                 [(label,x["sha256"]) for label,x in images]])
+        node={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),"owner-"+digest))}
+        return self._vision(node,{**config,"cut_review":fields},prompt,images,director=True)
 
     def survey_face_motion(self,job,key,name,portrait,frames,targets,followup=False):
         from . import face_tracking

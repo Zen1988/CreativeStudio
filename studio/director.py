@@ -571,6 +571,10 @@ def scan_take(engine,job,project,index,take,previous=None,recheck=False):
     if take.get("shooting_plan"):
         spec["planned_motion"] = {k:take["shooting_plan"][k] for k in ("camera_move","axis","movement","exit")}
     node = child(job,"frame-review-"+shot["id"])
+    if len(spec["hands"].get("actors",{}))>1:
+        node["hand_appearance"]={key:dict(name=name,**{
+            field:str((assets[key].get("design_spec") or {}).get(field,""))[:110]
+            for field in ("hair","outfit")}) for key,name in spec["hands"]["actors"].items()}
     if spec.get("face_tracks"):
         node["face_portraits"]={
             key:next((r for role in ("identity_photo","face_closeup") for r in assets[key]["images"]
