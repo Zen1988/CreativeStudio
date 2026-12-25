@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from studio import director, face_tracking, frame_review, visual_review
+from studio import director, face_tracking, frame_review, saved_review, visual_review
 from tests.test_frame_review import candidate, packet
 
 
@@ -62,3 +62,71 @@ class FaceTrackingTests(unittest.TestCase):
                     observation=dict(face_motion="not_visible",face_evidence="Frame 1: Man looks at woman."))
         visual_review.check_face_motion(result)
         self.assertEqual(result["checks"]["facial_naturalness"],"uncertain")
+
+    def resolve(self,**changes):
+        engine=Mock()
+        for n in range(12,17):
+            self.reply["windows"][1]["frames"][str(n)]["face_a"]="distorted"
+        result=dict(before="clear",after="same",local_deformation="absent",
+                    frames={str(n):"directional_blur" for n in range(12,17)},
+                    motion_evidence="Hand and sleeve smear in the direction of the gesture.",
+                    landmark_evidence="The cheek contour follows the head without stretching.")
+        result.update(changes)
+        engine.survey_face_motion.return_value=result
+        with patch.object(frame_review,"comparison_images",side_effect=lambda *args:(args[-1],args[-1])):
+            return face_tracking.resolve_motion(engine,{"face_portraits":{"a":{"sha256":"ref"}}},
+                                                {},self.scan,self.reply,"p",self.report())
+
+    def test_short_blur_with_supporting_evidence_rechecks_every_frame(self):
+        resolved=self.resolve()
+        self.assertFalse(resolved["flagged"])
+        self.assertEqual(resolved["motion_review"][0]["context"],[6,11,12,13,14,15,16,17,22])
+        self.assertEqual(self.report()["flagged"],[12,13,14,15,16])
+        self.assertEqual(resolved["face_tracks"]["a"]["returns"][0],[11,17])
+
+    def test_one_warp_overrides_blur_even_if_the_eyes_recover(self):
+        frames={str(n):"occlusion" for n in range(12,17)}
+        frames["14"]="warped"
+        for report in [self.resolve(frames=frames),self.resolve(after="changed"),
+                       self.resolve(local_deformation="present")]:
+            self.assertEqual(frame_review.failure(report)["decision"],"repair")
+            self.assertEqual(report["motion_review"][0]["verdict"],"distortion")
+
+    def test_missing_or_inconclusive_motion_evidence_cannot_approve(self):
+        for report in [self.resolve(frames={"12":"occlusion"}),self.resolve(after="unclear"),
+                       self.resolve(before="unclear"),self.resolve(landmark_evidence="")]:
+            self.assertEqual(frame_review.failure(report)["decision"],"uncertain")
+
+    def test_all_unclear_gets_one_independent_classification_first_followup(self):
+        unclear=dict(before="unclear",after="unclear",local_deformation="unclear",
+                     frames={str(n):"unclear" for n in range(12,17)})
+        report=self.resolve(**unclear)
+        self.assertIn("initial",report["motion_review"][0])
+        self.assertTrue(report["motion_uncertain"])
+        _,schema=face_tracking.motion_survey("Lin",[12,13],followup=True)
+        self.assertEqual(schema["required"][:2],["before","frames"])
+        self.assertFalse(saved_review.reviewed(dict(review_version=6,frame_review=report)))
+
+    def test_motion_dispute_waits_for_inflight_render(self):
+        row=dict(id="a",frame_review={"motion_uncertain":True})
+        state={"takes":{"b":{"image_pass":True}}}
+        with patch.object(saved_review,"current_rejects",return_value=[(0,row)]):
+            self.assertFalse(saved_review.review_queue(state,["b"]))
+            state["takes"]["b"]["video"]={"sha256":"done"}
+            self.assertEqual(saved_review.review_queue(state,["b"]),[(0,row)])
+            row["id"]="b"
+            self.assertFalse(saved_review.review_queue(state,["b"]))
+
+    def test_exit_after_gesture_does_not_clear_other_defects(self):
+        self.reply["windows"][1]["frames"]["13"]["issue"]="disconnected"
+        resolved=self.resolve(after="exit")
+        self.assertEqual(resolved["flagged"],[13])
+        self.assertEqual(resolved["issues"],{"disconnected":13})
+
+    def test_unbounded_or_sustained_distortion_keeps_original_veto(self):
+        for fault in [[1],[112],list(range(4,19))]:
+            self.assertEqual(list(face_tracking.motion_windows({"distorted":fault},112,24)),[])
+        row={"frame_review":{"issues":{"face_distortion":12}},"review_version":5}
+        self.assertFalse(saved_review.reviewed(row))
+        self.assertTrue(saved_review.reviewed(dict(row,review_version=saved_review.REVIEW_VERSION)))
+        self.assertTrue(saved_review.reviewed(dict(row,frame_review={})))

@@ -440,6 +440,10 @@ def failure(report):
     if "hand_continuity" in report.get("issues",{}):
         checks["hand_continuity"] = "fail"
     if "face_distortion" in report.get("issues",{}):
-        checks["facial_naturalness"] = "fail"
+        checks["facial_naturalness"] = "uncertain" if report.get("motion_uncertain") else "fail"
+        if report.get("motion_uncertain") and set(report["issues"])=={"face_distortion"}:
+            checks["frame_continuity"]="uncertain"
+            return dict(decision="uncertain",checks=checks,evidence=report["evidence"],
+                        correction=report["correction"],frame_review=report)
     return dict(decision="repair",checks=checks,evidence=report["evidence"],
                 correction=report["correction"],frame_review=report)

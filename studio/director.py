@@ -571,6 +571,10 @@ def scan_take(engine,job,project,index,take,previous=None,recheck=False):
     if take.get("shooting_plan"):
         spec["planned_motion"] = {k:take["shooting_plan"][k] for k in ("camera_move","axis","movement","exit")}
     node = child(job,"frame-review-"+shot["id"])
+    if spec.get("face_tracks"):
+        node["face_portraits"]={
+            key:next((r for role in ("identity_photo","face_closeup") for r in assets[key]["images"]
+                      if r.get("role")==role),assets[key]["images"][0]) for key in tracks}
     if recheck:
         node["recheck"] = True
     result = engine.review_all_frames(node,video,spec)
@@ -863,9 +867,10 @@ def run(studio, job):
                 and film_edit.step(engine,child(job,"film-map"),state,project,progress)):
             advance()
         if (getattr(engine,"scans_every_frame",False) is True and not job.get("remote_id")
-                and not state.get("batch") and not any(t.get("after_step") for t in state["takes"].values())):
-            latest = list(saved_review.current_rejects(state))
-            for index,row in latest or saved_review.pending(state):
+                and not any(t.get("after_step") for t in state["takes"].values())):
+            batch=state.get("batch") or []
+            latest=saved_review.review_queue(state,batch)
+            for index,row in latest or (() if batch else saved_review.pending(state)):
                 target,family = row["id"],row["stage"]
                 item = state["takes"][target]
                 progress(f"{target} · rechecking saved {family} take {row['attempt']} before rendering")
@@ -1515,6 +1520,8 @@ def ending_direction(shot):
 
 
 def repair_direction(shot, outcome):
+    if (outcome.get("frame_review") or {}).get("motion_uncertain"):
+        return outcome["correction"]
     if (outcome.get("checks",{}).get("face_continuity") in ("fail","uncertain")
             or "face_distortion" in outcome.get("frame_review",{}).get("issues",{})):
         from . import face_tracking

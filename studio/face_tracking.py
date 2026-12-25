@@ -1,4 +1,7 @@
 """Compare each visible performer to their own portrait across interruptions in visibility."""
+import copy
+from itertools import groupby
+
 from . import frame_review
 
 
@@ -6,6 +9,122 @@ CORRECTION = ("Anchor each actor to their own Bible portrait. Preserve eye spaci
               "volume, nose and jaw outline through turns. Stagger the walking lanes, ease the camera move "
               "and keep foreground objects clear of eyes where the script permits. After an obstruction "
               "resume the same face, angle, glasses and expression.")
+
+
+def motion_windows(track, count, fps):
+    """Check every suspect frame, bounded by context from BOTH sides of a short event."""
+    for _,run in groupby(enumerate(track["distorted"]),lambda pair:pair[1]-pair[0]):
+        event=[n for _,n in run]
+        first,last=event[0],event[-1]
+        # A damaged guide, lingering change or missing endpoint cannot be excused by motion.
+        if first==1 or last==count or len(event)>max(1,round(fps*.4)):
+            continue
+        margin=max(2,round(fps*.25))
+        context={max(1,first-margin),first-1,last+1,min(count,last+margin)}
+        for start in range(0,len(event),5):
+            group=event[start:start+5]
+            yield group,sorted(context.union(group))
+
+
+def motion_survey(name,targets,followup=False):
+    prompt=(f"Inspect only {name}, identified by the portrait. Evaluate source frames {targets} individually. "
+            "Compare with the earlier and later source views. Separate uniform directional smear shared with "
+            "nearby moving edges from local displacement of an eye, cheek, mouth or jaw relative to the skull. "
+            "A passing hand can cover a landmark. Occlusion needs a visible foreground boundary. "
+            "Look for a split, stretched or sliding feature underneath or beside any blur. If present even "
+            "once use warped, even if the next view recovers. Soft focus alone is insufficient. "
+            "Cite frame numbers, the moving edges and the visible facial geometry. Use exit only if the "
+            "same subject visibly leaves the image without returning. Never substitute a bystander. "
+            "Use unclear if the source does not establish the cause.")
+    def choice(*options):
+        return {"type":"string","enum":list(options)}
+    detail={"type":"string","minLength":1,"maxLength":280}
+    labels={"before":choice("clear","warped","unclear"),
+            "frames":frame_review.obj({str(n):choice("directional_blur","occlusion","warped","unclear")
+                                       for n in targets}),
+            "after":choice("same","exit","changed","unclear"),
+            "local_deformation":choice("present","absent","unclear")}
+    if followup:
+        prompt=(f"Follow {name} from the reference photo. Classify each source image by its number. "
+                f"Before {targets[0]}: clear if facial geometry is readable, warped if deformed. "
+                f"For {targets}: occlusion = hand or another foreground edge covers features; "
+                "directional_blur = nearby edges streak together; warped = a distorted landmark even "
+                "when motion or a hand is present. A single local warp takes priority over blur. "
+                f"After {targets[-1]}: same = original shape, exit = leaves view, changed = altered shape. "
+                "Set local_deformation to present for any visible stretched, sliding or doubled feature, "
+                "absent for intact geometry. Use unclear for insufficient visual evidence. "
+                "Give two short observations under 25 words each for movement and facial landmarks.")
+        return prompt,frame_review.obj({**labels,"motion_evidence":detail,"landmark_evidence":detail})
+    return prompt,frame_review.obj({"motion_evidence":detail,"landmark_evidence":detail,**labels})
+
+
+def classify_motion(result,targets):
+    frames=result.get("frames") or {}
+    if not isinstance(frames,dict):
+        return "uncertain"
+    if (result.get("before")=="warped" or result.get("after")=="changed"
+            or result.get("local_deformation")=="present" or "warped" in frames.values()):
+        return "distortion"
+    if (set(frames)!={str(n) for n in targets}
+            or not all(x in ("directional_blur","occlusion") for x in frames.values())
+            or result.get("before")!="clear" or result.get("after") not in ("same","exit")
+            or result.get("local_deformation")!="absent"):
+        return "uncertain"
+    for field in ("motion_evidence","landmark_evidence"):
+        text=str(result.get(field) or "").strip().lower()
+        if len(text)<12 or text in ("not applicable","not visible in frame"):
+            return "uncertain"
+    return "motion"
+
+
+def resolve_motion(engine,job,video,scan,reply,prompt,report):
+    """Reinterpret only confirmed transient readings. Keep original windows and all other vetoes."""
+    tracks=report.get("face_tracks",{})
+    portraits=job.get("face_portraits",{})
+    groups=[(key,targets,context) for key,track in tracks.items() if portraits.get(key)
+            for targets,context in motion_windows(track,scan["count"],scan["fps"])]
+    if not groups:
+        return report
+    numbers=sorted({n for _,_,context in groups for n in context})
+    _,images=frame_review.comparison_images(engine,job,video,report,numbers)
+    frames=dict(zip(numbers,images,strict=True))
+    adjusted=copy.deepcopy(reply)
+    observations=[]
+    for key,targets,context in groups:
+        args=job,key,tracks[key]["name"],portraits[key],[(n,frames[n]) for n in context],targets
+        result=engine.survey_face_motion(*args)
+        verdict=classify_motion(result,targets)
+        observation=dict(actor=key,targets=targets,context=context)
+        if verdict=="uncertain" and all(result.get(k)=="unclear" for k in ("before","after","local_deformation")):
+            # A constrained response can exhaust the prose fields and default
+            # all labels to unclear. Request classifications first, once.
+            observation["initial"]=result
+            result=engine.survey_face_motion(*args,followup=True)
+            verdict=classify_motion(result,targets)
+        observation.update(verdict=verdict,result=result)
+        observations.append(observation)
+        if verdict=="motion":
+            for n in targets:
+                row=adjusted["windows"][(n-1)//frame_review.BATCH]["frames"][str(n)]
+                row["face_"+key]="obscured"
+    updated=frame_review.evaluate(scan,adjusted,prompt)
+    updated["motion_review"]=observations
+    if "face_distortion" in updated["issues"]:
+        first=updated["issues"]["face_distortion"]
+        disputed=[obs for obs in observations if first in obs["targets"] and obs["verdict"]!="motion"]
+        if disputed:
+            obs=disputed[0]
+            detail=obs["result"]
+            updated["evidence"]=(f"{tracks[obs['actor']]['name']} · frames {obs['targets']} · "
+                                 f"{obs['verdict']}. {detail.get('motion_evidence','')} "
+                                 f"{detail.get('landmark_evidence','')}")
+        unresolved={(obs["actor"],n) for obs in observations if obs["verdict"]=="uncertain" for n in obs["targets"]}
+        if all((key,n) in unresolved for key,t in updated["face_tracks"].items() for n in t["distorted"]):
+            updated["motion_uncertain"]=True
+            updated["correction"]="Keep the face readable before and after the gesture. Ease the motion and keep the camera steady."
+    if report.get("wrist_cross_check"):
+        updated["wrist_cross_check"]=report["wrist_cross_check"]
+    return updated
 
 
 def collect(actors,windows,total):
@@ -42,7 +161,9 @@ def survey(name,numbers):
             "A different face in the same clothes is a mismatch. A stretched eye or melting cheek in a single "
             "frame is distorted even if it recovers. Allow perspective, expression, blinking and lighting. "
             "Cite frame numbers and actual visible geometry separately for the eyes and lower face. "
-            "Gaze, action, hair and costume cannot establish facial consistency. Use unclear when unverifiable.")
+            "Gaze, action, hair and costume cannot establish facial consistency. "
+            "Judge only views where this actor is readable. An exit or covered face is not a change of identity. "
+            "Ignore absent views and other people. If no readable view exists use unclear.")
     detail={"type":"string","minLength":1,"maxLength":240}
     return prompt,frame_review.obj({"eyes":detail,"contour":detail,
            "identity":{"type":"string","enum":["same","different","unclear"]},

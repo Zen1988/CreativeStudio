@@ -5,11 +5,15 @@ from pathlib import Path
 from . import edit_continuity, media, staging
 
 
-REVIEW_VERSION = 5
+REVIEW_VERSION = 7
 
 
 def reviewed(row):
     version = row.get("review_version",0)
+    if version==6:
+        return not (row.get("frame_review") or {}).get("motion_uncertain")
+    if version==5:
+        return "face_distortion" not in (row.get("frame_review") or {}).get("issues",{})
     if version==4:
         return not ("Unverified wearer of " in (row.get("evidence") or "")
                     or row.get("checks",{}).get("screen_layout")=="fail")
@@ -28,6 +32,17 @@ def needs_second_look(result):
     return result.get("decision")!="pass" and any(
         result.get("checks",{}).get(k) in ("fail","uncertain")
         for k in ("hand_continuity","opening_contact","screen_layout","physical_evidence"))
+
+
+def review_queue(state,batch):
+    """A pending motion dispute can share a review phase once every render is saved."""
+    if not batch:
+        return list(current_rejects(state))
+    from . import dispatch
+    if any(dispatch.phase(state["takes"].get(k,{}))!=2 for k in batch):
+        return []
+    return [(index,row) for index,row in current_rejects(state) if row["id"] not in batch
+            and (row.get("frame_review") or {}).get("motion_uncertain")]
 
 
 def current_rejects(state):
@@ -54,7 +69,7 @@ def current_rejects(state):
                 or (stage=="video" and (not row.get("guide_sha256") or rejected.get("context_frames")
                     or (take.get("image") and take["image"]["sha256"]!=row["guide_sha256"])))):
             continue
-        priority = row.get("review_version") in (3,4) or any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
+        priority = row.get("review_version") in (3,4,5,6) or any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
                        ("hand_continuity","opening_contact","screen_layout"))
         candidates.append((not priority,stage!="image",i,row))
     for _,_,index,row in sorted(candidates):

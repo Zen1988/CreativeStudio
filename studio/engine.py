@@ -204,29 +204,37 @@ class LiveEngine:
             key = contracts.digest([scan,old,config.get("model"),config.get("mmproj")])
             saved = self.directory(job).parent/str(uuid.uuid5(uuid.UUID(job["id"]),key))/"image_quality.json"
             if saved.is_file():
-                return self._evaluate_scan(scan,json.loads(saved.read_text(encoding="utf-8")),old)
+                return self._evaluate_scan(job,video,scan,json.loads(saved.read_text(encoding="utf-8")),old)
         key = contracts.digest([scan,prompt,config.get("model"),config.get("mmproj")])
         worker = {**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),key))}
         progress = self.directory({**job,"id":job["progress_id"]})/"planning_progress.json"
         options = {**config,"frame_scan":scan,"ffmpeg":self.ffmpeg,"scan_progress":str(progress)}
         reply = self._vision(worker,options,prompt,[],director=True)
-        return self._evaluate_scan(scan,reply,prompt)
+        return self._evaluate_scan(job,video,scan,reply,prompt)
 
-    def _evaluate_scan(self,scan,reply,prompt):
-        from . import wrist_pose
+    def _evaluate_scan(self,job,video,scan,reply,prompt):
+        from . import wrist_pose,face_tracking
         report = frame_review.evaluate(scan,reply,prompt)
         if "hand_continuity" in report.get("issues",{}):
             verified = wrist_pose.verify_conflicts(scan,reply["windows"],lambda:frame_review.decode(scan,self.ffmpeg))
             if verified:
                 report = frame_review.evaluate(scan,reply,prompt)
                 report["wrist_cross_check"] = verified
-        return report
+        return face_tracking.resolve_motion(self,job,video,scan,reply,prompt,report)
+
+    def survey_face_motion(self,job,key,name,portrait,frames,targets,followup=False):
+        from . import face_tracking
+        prompt,fields=face_tracking.motion_survey(name,targets,followup)
+        return self._face_survey(job,key,name,portrait,frames,prompt,fields)
 
     def survey_face_track(self,job,key,name,portrait,frames):
         from . import face_tracking
         prompt,fields=face_tracking.survey(name,[n for n,_ in frames])
+        return self._face_survey(job,key,name,portrait,frames,prompt,fields)
+
+    def _face_survey(self,job,key,name,portrait,frames,prompt,fields):
         images=[("Bible portrait · "+name,portrait)]+[(f"Source frame {n}",frame) for n,frame in frames]
-        digest=contracts.digest([key,prompt,[x["sha256"] for _,x in images]])
+        digest=contracts.digest([key,prompt,fields,[(label,x["sha256"]) for label,x in images]])
         node={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),"face-track-"+digest))}
         config={**self.config["image_quality"],"cut_review":fields}
         return self._vision(node,config,prompt,images,director=True)
