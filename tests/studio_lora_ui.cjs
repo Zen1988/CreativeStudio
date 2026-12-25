@@ -69,3 +69,28 @@ p.director={job:'earlier',message:p.waiting};
 vm.runInContext('draw(projectFixture)',context);
 assert.doesNotMatch(get('#production').innerHTML,/Previous planner error/);
 assert.match(vm.runInContext('takePlan(projectFixture.screening,{blocking:{midpoint:"Crosses the mark"}})',context),/Midpoint.*Crosses the mark/s);
+// Shot numbering and Bible scene numbering diverge as soon as a long scene spans shots.
+p.screening.plans.shot_015_ext1={scene_number:'14',scene_label:'Scene 14 Extension 1',extension_index:1,scene_parts:2};
+p.screening.production_bible.joins={shot_015:{next:'shot_015_ext1',mode:'continuous',bridge:'Keep pulling back.'}};
+p.screening.clips.push({id:'shot_015_ext1',attempt:2,decision:'pass',path:'continuation.mp4'});
+p.screening.progress.stage='Film edit · shot_015 → shot_015_ext1';
+p.screening.batch=[{id:'shot_015_ext1',phase:'Review'}];
+p.screening.plan_adaptations=[{kind:'split',shot_id:'shot_015',source_label:'Scene 14',
+  new_ids:['shot_015','shot_015_ext1'],new_labels:['Scene 14','Scene 14 Extension 1']}];
+vm.runInContext('showScreening(projectFixture)',context);
+get('#screeningLatest').onclick();
+assert.match(get('#screeningStatus').innerHTML,/Film edit · Shot 15 → Shot 15 · Continuation 1/);
+assert.match(get('#screeningStatus').innerHTML,/Shot 15 · Continuation 1 · Review/);
+assert.match(get('#screeningTitle').textContent,/Shot 15 · Continuation 1 · Bible scene 14 · Part 2 of 2 · Take 2/);
+assert.match(get('#takePlanTitle').textContent,/Shot 15 · Continuation 1/);
+assert.match(get('#takePlanBody').innerHTML,/Bible scene 14 · Part 2 of 2/);
+assert.match(get('#takePlanBody').innerHTML,/From Shot 15.*Continuous movement · Keep pulling back/);
+assert.match(vm.runInContext("takePlan({production_bible:{joins:{shot_001:{next:'shot_001_ext1',mode:'visual_echo'}}}},{id:'shot_001_ext1'})",context),
+  /From Shot 1.*Cut · visual echo/);
+assert.match(get('#planAdaptationsBody').innerHTML,/Split Shot 15 → Shot 15 \+ Shot 15 · Continuation 1/);
+assert.equal(vm.runInContext("sceneHeading({id:'shot_007',scene_bible:{number:6,part:2,parts:2}})",context),
+  'Shot 7 · Bible scene 6 · Part 2 of 2');
+assert.equal(vm.runInContext("sceneHeading({id:'shot_015_ext2',scene_label:'Scene 14 Extension 2'})",context),
+  'Shot 15 · Continuation 2 · Bible scene 14 · Part 3');
+assert.equal(vm.runInContext("shotText('shot_001_ext1 → shot_002')",context),'Shot 1 · Continuation 1 → Shot 2');
+console.log('Continuation labels, Bible parts, saved splits and live progress verified.');
