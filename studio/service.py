@@ -1208,8 +1208,16 @@ class Studio:
                     label='Location trigger' if kind=='location' else 'Prop trigger' if kind=='prop' else 'Identity trigger'
                     prompt+=f'\n{label}: '+binding['trigger']
                 image_job={**image_job,'image_overrides':overrides}
-            if job.get("director"):
-                image_job={**image_job,"full_scene_caption":True}
+            if job.get("director") and "flux3" in self.engine.config.get("image",{}).get("unet_name","").lower():
+                from . import flux_caption
+                image_job={**image_job,"caption_context":flux_caption.constraints(shot,approved,references)}
+                if job.get("prepare_flux"):
+                    return self.engine.prepare_flux_caption(image_job,prompt,references)
+                profile=job.get("flux_profile")
+                if profile and not bindings:
+                    image_job["image_overrides"]={**image_job.get("image_overrides",{}),
+                        "unet_name":profile["unet_name"],"flux3_steps":profile["steps"],"flux3_cfg":profile["cfg"]}
+                    atomic_write_json(str(self.engine.directory(job)/"flux3_profile.json"),profile)
             result = self._managed(project["id"], self.engine.image(image_job, prompt, references, seed=job["payload"]["options"].get("seed", 42)), "image")
             result["asset_snapshot"] = approved
             result['conditioning']=manifest

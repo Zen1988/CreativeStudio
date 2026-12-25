@@ -699,8 +699,11 @@ def screening(directory, job):
     session.update(saved=True, passed=sum(bool(t.get("video_pass")) for t in takes.values()),
                    total=len(state["shots"] or state["rows"]))
     session["production_bible"] = state.get("production_bible",{})
+    audit=state.get("face_audit") or {}
+    session["face_flags"]={k:v["evidence"] for k,v in audit.get("results",{}).items() if v["status"]=="flag"}
     session["plan_adaptations"] = state.get("plan_adaptations",[])
-    session["batch"] = [{"id":key,"phase":("Planning","Render","Review")[dispatch.phase(takes.get(key,{}))],
+    session["batch"] = [{"id":key,"phase":("Qwen edit" if (takes.get(key,{}).get("image") or {}).get("pending_edit")
+                                          else ("Planning","Render","Review")[dispatch.phase(takes.get(key,{}))]),
                          "repair":bool(takes.get(key,{}).get("recovery") or takes.get(key,{}).get("priority"))}
                         for key in state.get("batch",[])]
     session["plans"] = {}
@@ -742,6 +745,9 @@ def screening(directory, job):
             entry.update(caption=r.get("caption"),starting_image=saved_path(guide,"image"))
             session["clips"].append(entry)
         else:
+            entry.update(caption=r.get("caption",""),flux_profile=r.get("flux_profile"),
+                         qwen_edit=r.get("qwen_edit"),edit_notice=r.get("edit_notice"),
+                         original_image=saved_path((r.get("qwen_edit") or {}).get("source"),"image"))
             session["images"].append(entry)
     session["deferred"] = [key for key,t in takes.items() if t.get("deferred") or t.get("hold")]
     for _,shot in work_order(state):
@@ -768,6 +774,11 @@ def screening(directory, job):
                    attempt=take.get("take_offset",0)+take.get("attempts",{}).get(stage,0)+(4 if take.get("recovery") else 1))
         if stage=="video":
             entry.update(caption=item.get("render_prompt",""),starting_image=(take.get("image") or {}).get("path"))
+        else:
+            entry.update(caption=item.get("render_prompt",""),flux_profile=item.get("flux_profile"),
+                         qwen_edit=item.get("qwen_edit"),edit_notice=item.get("edit_notice"),
+                         editing=bool(item.get("pending_edit")),
+                         original_image=saved_path((item.get("qwen_edit") or {}).get("source"),"image"))
         pending.append((stage,entry))
     pending.sort(key=lambda pair:pair[1]["id"]==session.get("target"))
     for order,(stage,entry) in enumerate(pending,len(state["reviews"])):
@@ -928,6 +939,14 @@ def run(studio, job):
             state.pop("screen_next")
         if getattr(engine,"plans_edits",False) is True:
             edit_continuity.mark_chapters(state)
+        if state.get("face_audit") and not any(t.get("after_step") for t in state["takes"].values()):
+            from . import face_audit
+            audit_key=face_audit.next_check(state)
+            if audit_key:
+                target,family=audit_key,"image"
+                progress(target+" · rechecking approved opening faces and eyes")
+                face_audit.check(engine,child(job,"face-audit-"+target),state,project,target)
+                advance()
         if (getattr(engine,"plans_film_edit",False) is True and not state.get("batch")
                 and not any(t.get("after_step") for t in state["takes"].values())
                 and film_edit.step(engine,child(job,"film-map"),state,project,progress)):
@@ -1022,6 +1041,13 @@ def run(studio, job):
             stage = f"{target} · "+("automatic repair · " if recovery else "")
             number = attempt+1+(3 if recovery else 0)
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
+            if family=="image" and (take.get("image") or {}).get("pending_edit"):
+                from . import qwen_edit
+                progress(stage+"Qwen Image Edit · refining starting image before review")
+                original=take["image"]
+                edit_node=child(job,node["id"]+"-qwen-"+original["sha256"],"shot_image",target)
+                take["image"]=qwen_edit.finish(worker,edit_node,original)
+                advance()
             if (family=="video" and shot["relation"]!="continue" and not take.get("video")
                     and not any(t.get("after_step") for t in state["takes"].values()) and not job.get("remote_id")
                     and not (engine.directory(node)/"graph.json").exists()):
@@ -1062,7 +1088,6 @@ def run(studio, job):
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
             directed["director_opening"]=family=="image"
-            directed["opening_cue"],directed["sequence_cue"] = opening_review.cues(shot,take.get("restage"))
             retake_plan=repair_memory.treatment(state,shot,family)
             if retake_plan:
                 directed["retake"]=retake_plan
@@ -1110,6 +1135,10 @@ def run(studio, job):
             approved = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
             people = shot_conditioning.required_people(shot,approved)
             directed["face_policy"] = face_visibility.resolve(shot,approved,people,scene,project,index)
+            opening = {**shot,"face_policy":directed["face_policy"]}
+            directed["opening_cue"],directed["sequence_cue"] = opening_review.cues(opening,take.get("restage"))
+            directed["precontact"] = opening_review.precontact(opening)
+            directed["exchange_direction"] = opening_review.exchange(opening)
             height=shot_conditioning.relative_height(directed,approved)
             if height:
                 directed["opening_cue"]=(height+" "+directed["opening_cue"]).strip()
@@ -1251,7 +1280,26 @@ def run(studio, job):
                     production = {**project, "shots":list(project["shots"])}
                     production["shots"][index] = directed
                     try:
+                        if (family=="image" and shot["relation"]!="continue"
+                                and hasattr(type(engine),"prepare_flux_caption")
+                                and "flux3" in engine.config.get("image",{}).get("unet_name","").lower()
+                                and not (engine.directory(node)/"graph.json").exists()):
+                            from . import flux3
+                            if grouped and take.get("prepared_flux")!=node["id"]:
+                                progress(stage+"preparing reference-aware FLUX caption")
+                                try:
+                                    worker.render_shot({**node,"prepare_flux":True},production,target,previous)
+                                except Pending as wait:
+                                    progress(stage+"FLUX caption · "+str(wait))
+                                    raise
+                                take["prepared_flux"]=node["id"]
+                                advance()
+                            if not any(project["assets"][k].get("active_lora") for k in shot["asset_ids"]):
+                                node["flux_profile"]=flux3.choose(engine,state,shot,approved)
                         take[family] = worker.render_shot(node, production, target, previous)
+                        if family=="image" and take[family].get("flux_profile"):
+                            from . import qwen_edit
+                            qwen_edit.schedule(engine,directed,approved,take[family],node["payload"]["options"]["seed"])
                     except Pending:
                         # While ComfyUI owns this graph the CPU can cut the next
                         # soundtrack segment. Never submit a second graph or run vision here.
@@ -1273,6 +1321,7 @@ def run(studio, job):
                             atomic_write_json(str(checkpoint),state)
                         raise
                 if family=="image":
+                    take.pop("prepared_flux",None)
                     take["references"] = reference_labels(take["image"], approved)
                 advance()
             white = directed["physical_plan"].get("white_end",False)
@@ -1290,6 +1339,12 @@ def run(studio, job):
             if family=="video" and getattr(engine,"scans_every_frame",False) is True:
                 scan = scan_take(engine,job,project,index,take,previous)
             outcome = review_candidate(engine,review_job,review_shot,project,take,family,previous,scan)
+            if family=="image" and take["image"].get("qwen_edit") and outcome["decision"]!="pass":
+                from . import qwen_edit
+                progress(stage+"checking the original FLUX still before a retake")
+                original_job=child(job,node["id"]+"-review-original-v1")
+                outcome=qwen_edit.compare_source(worker.project_root(project["id"]),take,outcome,
+                    lambda candidate:review_candidate(engine,original_job,review_shot,project,candidate,family,previous,None))
             dispatch.reviewed(state,target)
             second_look = saved_review.needs_second_look(outcome)
             state["reviews"].append({"id":target,"stage":family,
@@ -1298,6 +1353,9 @@ def run(studio, job):
                                      "attempt":number+take.get("take_offset",0),
                                      "blocking":take.get("shooting_plan") or take.get("blocking"),
                                      "caption":take[family].get("render_prompt",""),
+                                     "flux_profile":take[family].get("flux_profile"),
+                                     "qwen_edit":take[family].get("qwen_edit"),
+                                     "edit_notice":take[family].get("edit_notice"),
                                      "render_correction":directed.get("repair_notes",""),
                                      "retake":retake_plan,
                                      "guide_sha256":(take.get("image") or {}).get("sha256"),
@@ -1694,7 +1752,8 @@ def repair_direction(shot, outcome):
 def primary_correction(shot,outcome):
     if outcome.get("checks",{}).get("relative_height") in ("fail","uncertain"):
         return "Maintain the Bible height gap at matching depth. Anchor both performers to the same ground plane and stable set landmarks."
-    if any((k=="opening_pose" or k.startswith("opening_face_")) and v!="pass"
+    still_checks={"opening_pose","opening_hand_scale","opening_turn","opening_attention","opening_grip"}
+    if any((k in still_checks or k.startswith(("opening_face_","opening_eyes_"))) and v!="pass"
            for k,v in outcome.get("checks",{}).items()) and outcome.get("correction"):
         return outcome["correction"]
     if (outcome.get("frame_review") or {}).get("motion_uncertain"):

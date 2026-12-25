@@ -91,7 +91,33 @@ These are the filenames for the example configuration. Put them under the corres
 | video.audio_vae_name | vae | ltx-2.5-audio-vae-bf16.safetensors |
 | video.upscale_model_name | latent_upscale_models | ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors |
 
-For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3vl_4b_bf16.safetensors` and the FLUX 2 VAE. Studio selects the corresponding CLIP type, Euler sampler and 16-step schedule. The built-in video path supports the LTX 2.5 diffusion model with separate video and audio VAEs, two sampling passes and a 2× latent upscaler.
+For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3vl_4b_bf16.safetensors` and the FLUX 2 VAE. The built-in video path supports the LTX 2.5 diffusion model with separate video and audio VAEs, two sampling passes and a 2× latent upscaler.
+
+### Director stills with FLUX 3
+
+The Director expands the opening into a single caption before rendering. With local image review enabled and its model and projector configured, it sees the same ordered references as the image generator. Otherwise it uses the local text planner. The caption is cached by direction, model and reference hashes. Grouped jobs prepare captions together. Once a graph exists, retries of that job reuse it. See **Watch a take → Shooting plan** for the rendered caption and any automatic profile.
+
+For new INT8 shots, the Director ranks Euler/simple schedules separately for environments, solo shots, ensembles and handoffs. Profiles A, B and C use 16, 24 and 32 steps at CFG 1. Optional D uses `flux3-image-klein-base-bf16.safetensors` at 50 steps and CFG 3.5 when ComfyUI lists it. Base can take substantially longer. A is the initial default without observations. Each category learns from up to 20 distinct reviewed stills per profile in this cut. Repairs try an untried setting when available. The normal review and retry limits still apply.
+
+For a local calibration, optionally place `flux3_calibration.json` in the Studio data directory alongside the database. For example, `{"version":1,"scores":{"handoff":{"A":0.4,"C":0.7}}}` supplies one initial observation per listed profile, from 0 to 1. Other category keys are `solo`, `ensemble` and `environment`. A score affects selection only. No score approves a take.
+
+Set `image.auto_flux3` to `false` to use the configured model's default schedule. Explicit `image.flux3_steps` (1–150) or `image.flux3_cfg` (greater than 0 and at most 30), a manual model selection or a custom LoRA also disable automatic switching. For handoffs the Director checks who supports the object, wrist and hand scale, and whether the receiver has turned toward the giver before reaching. Looking down toward an offered object is valid. Authored framing and eyelines take precedence.
+
+### Optional Qwen pass before video
+
+With automatic FLUX profiles, the Director can edit new starting images of visible actors before review. Install [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) and use ComfyUI with the [Qwen Image Edit 2511 nodes](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_qwen_image_edit_2511.json). Check the exact filenames in ComfyUI.
+
+| Loader | File under the ComfyUI model directory |
+|---|---|
+| UnetLoaderGGUF | `diffusion_models/qwen-image-edit-2511-Q5_K_M.gguf` |
+| CLIPLoader, type `qwen_image` | `text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors` |
+| VAELoader | `vae/qwen_image_vae.safetensors` |
+
+Set `image.qwen_edit` to `false` to disable the extra pass. When installed, Qwen takes the actual FLUX frame plus up to two published actor portraits in cast order. It runs a separate 40-step graph at the source dimensions. This can add several minutes per still. Grouped jobs finish FLUX rendering before Qwen edits and then switch to visual review. Inherited frames, supplied starts, empty sets, concealed faces and locked surfaces bypass this pass.
+
+Use **Watch a take → Compare FLUX original** to compare the source with its edit. **Shooting plan** includes both prompts. If the optional components are unavailable or ComfyUI reports an edit failure, Studio records a notice and sends the original through normal review. Neither path can skip the Director's checks.
+
+If the edit fails review, the Director separately checks the unedited FLUX image before spending another render. Only an independent pass can restore the original. For a one-time migration of older cuts, `studio.face_audit.queue(state, after, first)` schedules a saved list of earlier approvals at an idle checkpoint. The audit waits for the lead image to pass or reach its repair limit, skips hidden faces and superseded frames, and flags finished clips without withdrawing them.
 
 ### Optional features
 

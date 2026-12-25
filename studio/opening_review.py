@@ -17,11 +17,40 @@ def precontact(shot):
                           opening+" "+shot["motion_prompt"], re.I))
 
 
+HAND_SCALE = ("Keep both hands in proportion to their owners' wrists, forearms and faces. "
+              "Stage the reach across the frame at torso depth, clear of the lens.")
+TURN = ("Before reaching, the receiver's torso and shoulders are already angled toward the giver, "
+        "elbow relaxed beside the ribs, open hand waiting near the waist. Keep a clear path for the forearm.")
+ATTENTION = ("The receiver turns their head toward the giver and focuses both eyes on the offered object "
+             "or the giver's face. Follow any specified target. Preserve the eye contours through glasses.")
+
+
+def exchange(shot):
+    """Only fill a missing acting beat. Authored gaze and framing outrank generated blocking."""
+    if not precontact(shot) or len(shot.get("incoming",{}).get("cast",[]))<2:
+        return []
+    source=" ".join(shot.get("original_"+field) or shot[field] for field in ("image_prompt","motion_prompt"))
+    if (any(r.get("mode")!="visible" for r in shot.get("face_policy",{}).values())
+            or shot_conditioning.rear_view(shot) or re.search(
+        r"\b(?:backwards?|behind|facing away|over (?:her |his |their )?shoulder|without turning|"
+        r"hidden|unseen|silhouette|insert|pov|hands? only|off[- ]?screen|snatch\w*)\b|"
+        r"背对|背對|身后|身後|背影|剪影|手部特写|画外|畫外|抢走|不转身|不轉身",source,re.I)):
+        return []
+    if re.search(
+        r"\b(?:look\w*|glanc\w*|gaz\w*|star(?:e\w*|ing)|watch\w*|eyes?|eyeline|avoid\w*|distracted|"
+        r"unaware|blind\w*)\b|目光|视线|視線|看|望|注视|注視|低头|低頭|垂眸|眼",source,re.I):
+        return [TURN]
+    return [TURN, ATTENTION]
+
+
 def cues(shot, restage=None):
     opening, motion = [], []
     if precontact(shot):
         opening.append("Before contact, the giver alone supports the object. Leave a small visible gap to the receiver's open fingers.")
-        opening.append("Unless directed elsewhere, both participants watch the exchange point. Let head angle follow their eyes.")
+        opening.append(HAND_SCALE)
+        opening.extend(exchange(shot))
+        if TURN in opening:
+            motion.append("Start angled toward the giver. Maintain that orientation until the object is secure. Only then pivot for any departure.")
         motion.append("Reach, secure the grip, then release the giver's fingers before departure.")
     if restage:
         opening.append("Stagger the subjects in depth within the scripted framing. Separate active contours from foreground edges.")
@@ -148,7 +177,9 @@ def check(engine, job, shot, assets, people, spec, image, result):
             "Describe each visible eye separately, including iris edges, pupil and lid. Report the actual target "
             "from head direction, both irises, eye whites and eyelids BEFORE comparing "
             "with the intended target. Inspect mismatched pupils, doubled glints and vacant or divergent gaze "
-            "even when identity matches. A portrait's eyeline is not an acting instruction. During a handoff "
+            "even when identity matches. Trace the eyelids and eye contours behind each lens separately. "
+            "Report a displaced cheek or warped eye as distorted only if visible beyond plausible refraction, "
+            "frame occlusion or glare. A portrait's eyeline is not an acting instruction. During a handoff "
             "the participants normally attend to the object or each other. Honor explicit distractions and camera "
             "looks. Use wrong_target for a visibly unrelated stare, no_target only for unconstrained actors. "
             "Check for a pasted face: compare direction and softness of light, texture and focus across hairline, "
@@ -162,6 +193,8 @@ def check(engine, job, shot, assets, people, spec, image, result):
             "the role say different. If unreadable say unclear. Where requested give the actor's position counting "
             "people left to right from 1 in the opening only. Bible: "+
             str(spec.get("build_references",{}).get(key,{}))[:450]+" Opening direction: "+shot["image_prompt"][:900])
+        if ATTENTION in exchange(shot) and not spec.get("concealed_face"):
+            prompt+=" "+ATTENTION
         obs = engine.survey_opening(job,prompt,frame_review.obj(fields),
                                     [*pictures,("Opening",image)])
         verdict = "uncertain"
@@ -210,7 +243,13 @@ def check(engine, job, shot, assets, people, spec, image, result):
         grip={}
         if shot_conditioning.handoff(shot):
             # A separate, script-free query prevents the expected pose from becoming the evidence.
-            form=dict(hand_pose=_enum("plausible","unnatural","outside_crop"),grip_evidence=text)
+            form=dict(hand_pose=_enum("plausible","unnatural","outside_crop"),grip_evidence=text,
+                      hand_scale=_enum("proportional","oversized","undersized","outside_crop"),scale_evidence=text)
+            directions=[] if spec.get("concealed_face") else exchange(shot)
+            if TURN in directions:
+                form.update(receiver_body=_enum("oriented","turned_away","arm_only"),body_evidence=text)
+            if ATTENTION in directions:
+                form.update(receiver_attention=_enum("giver_face","object","elsewhere"),attention_evidence=text)
             if precontact(shot):
                 form["possession"]=_enum("shared","receiver_only","giver_only","duplicate")
                 form["receiver_fingers"]=_enum("touching","visible_gap")
@@ -221,7 +260,18 @@ def check(engine, job, shot, assets, people, spec, image, result):
                 "even when somebody else supports the weight. Visible_gap requires a continuous strip of background "
                 "between the closest finger and object. If roles or contact are ambiguous use unclear. "
                 "Check wrist angle, palm orientation, distinct fingers and a feasible closing path. Flag fused "
-                "fingers, a twisted wrist or penetration. Cite precise contact surfaces and digit geometry.")
+                "fingers, a twisted wrist or penetration. Cite precise contact surfaces and digit geometry. "
+                "Compare each hand to its own wrist, forearm and head at comparable depth. Allow perspective, "
+                "foreshortening and natural variation. Report the worst clear scale mismatch, naming the owner "
+                "and comparison in scale_evidence. Never infer size from gender or from the other person's hand.")
+            if TURN in directions:
+                question+=(" Identify the receiver by sleeve and position. Trace the chest, shoulder line and elbow "
+                           "relative to the giver. Oriented includes a natural three-quarter turn. Use arm_only if "
+                           "only the arm reaches sideways while the torso still faces front or toward the exit. "
+                           "Use unclear if the role or angle is ambiguous.")
+            if ATTENTION in directions:
+                question+=(" Trace the receiver's head and pupils. Distinguish a downward look along the offered "
+                           "object from a stare at the floor. Use unclear if the target cannot be resolved.")
             grip=engine.survey_opening(job,question,frame_review.obj(form),[("Observed frame",image)])
         prompt = (
             "Observe the still first. Describe current pose, hand occupancy and physical support, then the available "
@@ -248,6 +298,26 @@ def check(engine, job, shot, assets, people, spec, image, result):
         if verdict!="pass":
             fixes.append((cues(shot)[0]+" Set the initial support, free the acting limb and leave a clear route along the scripted axis.").strip())
         if shot_conditioning.handoff(shot):
+            scale=grip.get("hand_scale")
+            checks["opening_hand_scale"]=("fail" if scale in ("oversized","undersized") else
+                "pass" if scale in ("proportional","outside_crop") and _evidence(grip.get("scale_evidence")) else "uncertain")
+            findings["opening_hand_scale"]=f"{scale} · {grip.get('scale_evidence','')}"
+            if checks["opening_hand_scale"]!="pass":
+                fixes.append(HAND_SCALE)
+            if TURN in directions:
+                body=grip.get("receiver_body")
+                checks["opening_turn"]=("fail" if body in ("turned_away","arm_only") else
+                    "pass" if body=="oriented" and _evidence(grip.get("body_evidence")) else "uncertain")
+                findings["opening_turn"]=f"{body} · {grip.get('body_evidence','')}"
+                if checks["opening_turn"]!="pass":
+                    fixes.append(TURN)
+            if ATTENTION in directions:
+                target=grip.get("receiver_attention")
+                checks["opening_attention"]=("fail" if target=="elsewhere" else
+                    "pass" if target in ("giver_face","object") and _evidence(grip.get("attention_evidence")) else "uncertain")
+                findings["opening_attention"]=f"{target} · {grip.get('attention_evidence','')}"
+                if checks["opening_attention"]!="pass":
+                    fixes.append(ATTENTION)
             hand=obs.get("hand_pose")
             checks["opening_grip"]=("fail" if hand=="unnatural" else "pass" if hand in ("plausible","outside_crop")
                                     and _evidence(obs.get("grip_evidence")) else "uncertain")

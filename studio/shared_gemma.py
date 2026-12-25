@@ -102,6 +102,21 @@ class Weights:
         return self.model
 
 
+def wait_for_release(task):
+    """ComfyUI acknowledges /free before its worker actually releases the previous model."""
+    if task.get("gpu_layers","auto")!="auto":
+        return
+    from studio import review_runtime
+    weights=Path(task["model"]).stat().st_size
+    projector=Path(task["mmproj"]).stat().st_size
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        free=review_runtime.free_vram()
+        if free is None or review_runtime.layer_budget(free,weights,projector,1)==-1:
+            break
+        time.sleep(.5)
+
+
 def serve():
     import contextlib
     import traceback
@@ -119,6 +134,7 @@ def serve():
                 if request["model"]!=task["model"]:
                     raise ValueError("Incompatible model in shared session.")
                 if weights is None:
+                    wait_for_release(task)
                     weights = Weights(Llama,Gemma4ChatHandler,task,review_runtime.gpu_layers(task,Llama))
                 if task["kind"]=="review":
                     image_review_worker.review(weights.acquire(16384,True),request,task["result"])

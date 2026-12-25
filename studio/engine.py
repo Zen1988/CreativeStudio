@@ -18,7 +18,7 @@ from . import media, overlap as motion_overlap
 from . import contracts
 from . import image_quality, frame_review
 from .planning_context import read_reply
-from . import lora_binding, workflows
+from . import lora_binding, workflows, flux_caption
 from .comfy import Client, Pending, Uncertain, outputs_of
 from .shared_gemma import Session
 
@@ -681,8 +681,10 @@ class LiveEngine:
             raise ValueError("Song analysis failed: "+(directory/"song.log").read_text(encoding="utf-8",errors="replace")[-2200:])
         return json.loads(result.read_text(encoding="utf-8"))
 
+    def prepare_flux_caption(self,job,instruction,references):
+        return flux_caption.expand(self,job,instruction,references)
+
     def image(self, job: dict, instruction: str, references: list, seed: int = 42) -> dict:
-        self.session.release()
         directory = self.directory(job)
         graph_path = directory / "graph.json"
         adapter_request={**self.config.get('image',{}),**job.get('image_overrides',{})}
@@ -691,13 +693,8 @@ class LiveEngine:
         else:
             width, height = job.get("image_size", (1024, 576))
             instruction_for_model=instruction
-            if 'flux3' in self.config.get('image',{}).get('unet_name','').lower() and not job.get('full_scene_caption'):
-                child={**job,'id':str(uuid.uuid5(uuid.UUID(job['id']),'flux3_caption')),'llm_output':2000,
-                       'json_schema':{'type':'object','required':['caption'],'additionalProperties':False,'properties':{'caption':{'type':'string'}}}}
-                expanded=self.text(child,'Expand the following image request into one complete, coherent scene caption. Preserve the exact named identities, cast count, camera viewpoint, clothing, expression and flat-shadow instructions. Do not add subjects, smiles, story events, anatomy or text. Return JSON {"caption":"..."}. SOURCE:\n'+instruction)
-                caption=contracts.parse_reply(expanded['text']).get('caption','')
-                if not isinstance(caption,str) or not caption.strip(): raise ValueError('FLUX 3 prompt expansion returned no scene caption.')
-                instruction_for_model=caption+'\nMandatory original constraints:\n'+instruction
+            if 'flux3' in adapter_request.get('unet_name','').lower() and not job.get('full_scene_caption'):
+                instruction_for_model=self.prepare_flux_caption(job,instruction,references)
             request = {**self.config.get("image", {}), **job.get('image_overrides',{}), "prompt": instruction_for_model, "width": width, "height": height,
                        "seed": seed, "image_ingredients": [{"path": media.verify(item)} for item in references]}
             lora_binding.resolve(self.client, request)
@@ -705,6 +702,7 @@ class LiveEngine:
             lora_binding.verify_graph(graph, request)
             atomic_write_json(directory/"lora_bindings.json", [name for name,_ in lora_binding.bindings(request)])
             atomic_write_json(graph_path, graph)
+        self.session.release()
         lora_binding.verify_graph(graph, adapter_request)
         target = directory / "candidate.png"
         if not target.exists():
@@ -714,7 +712,16 @@ class LiveEngine:
                 raise ValueError("Image workflow returned no preview/saved image.")
             self.client.download(images[-1], target)
         bindings=directory/'lora_bindings.json'
-        return {"path": str(target), "graph_path": str(graph_path),'lora_bindings':json.loads(bindings.read_text(encoding='utf-8')) if bindings.exists() else []}
+        output={"path": str(target), "graph_path": str(graph_path),'lora_bindings':json.loads(bindings.read_text(encoding='utf-8')) if bindings.exists() else []}
+        if "flux3" in graph.get("model",{}).get("inputs",{}).get("unet_name","").lower():
+            output["render_prompt"]=graph["caption"]["inputs"]["text"]
+            profile_path=directory/"flux3_profile.json"
+            if profile_path.exists():
+                profile=json.loads(profile_path.read_bytes())
+                if (graph["model"]["inputs"]["unet_name"],graph["schedule"]["inputs"]["steps"],
+                    graph["guide"]["inputs"]["cfg"])==(profile["unet_name"],profile["steps"],profile["cfg"]):
+                    output["flux_profile"]=profile
+        return output
 
     def music_segment(self, job: dict, source: str, start: float, duration: float) -> dict:
         target = self.directory(job) / "music_segment.wav"

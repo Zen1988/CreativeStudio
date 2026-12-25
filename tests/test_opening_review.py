@@ -18,6 +18,9 @@ class OpeningTests(unittest.TestCase):
                          age="consistent",age_evidence="similar skin and contours",alignment="coherent")
         self.pose = dict(readiness="ready",support="Ben holds cup",path="left exit free",possession="giver_only",
                          hand_pose="plausible",grip_evidence="neutral wrist, relaxed fingers",
+                         hand_scale="proportional",scale_evidence="palm in scale with own forearm",
+                         receiver_body="oriented",body_evidence="chest turned three quarters toward Ben",
+                         receiver_attention="object",attention_evidence="chin and eyes angle down to cup",
                          receiver_fingers="visible_gap",other_faces="none_readable",background_detail="empty lane")
 
     def review(self,*replies):
@@ -68,6 +71,29 @@ class OpeningTests(unittest.TestCase):
         result=self.review(dict(self.pose,receiver_fingers="touching"),self.pose)
         self.assertEqual(result["checks"]["opening_pose"],"fail")
         self.assertIn("touching",result["evidence"])
+
+    def test_looking_down_at_the_object_requires_a_coherent_turn_and_proportional_hands(self):
+        self.spec["face_references"]=["Ana"]
+        self.assertEqual(self.review(self.face,self.pose)["decision"],"pass")
+        for field,value,key in [("receiver_body","arm_only","turn"),("hand_scale","oversized","hand_scale"),
+                                ("receiver_attention","elsewhere","attention")]:
+            verdict=self.review(self.face,{**self.pose,field:value},self.pose)
+            self.assertEqual(verdict["checks"]["opening_"+key],"fail")
+            self.assertEqual(verdict["decision"],"repair")
+            self.assertIn(verdict["correction"],director.primary_correction(self.shot,verdict))
+        self.assertEqual(self.review(self.face,dict(self.pose,receiver_body="unclear"))["decision"],"uncertain")
+
+    def test_turn_precedes_grip_but_never_overrides_the_script(self):
+        opening,motion=opening_review.cues(self.shot)
+        self.assertIn("already angled",opening)
+        self.assertIn("Only then pivot",motion)
+        self.shot["original_image_prompt"]="Ana looks at the exit while accepting a cup."
+        self.assertEqual(opening_review.exchange(self.shot),[opening_review.TURN])
+        self.shot["face_policy"]={"a":{"mode":"hidden"}}
+        self.assertEqual(opening_review.exchange(self.shot),[])
+        self.shot["face_policy"]={}
+        self.shot["original_image_prompt"]="Without turning Ana accepts a cup."
+        self.assertEqual(opening_review.exchange(self.shot),[])
 
     def test_readable_customer_is_checked_even_without_a_portrait(self):
         result=self.review(self.face,dict(self.face,position="2"),

@@ -137,3 +137,15 @@ get('#takePreview').onclick();
 assert(!video.hidden&&still.hidden);
 assert.equal(get('#takeCount').textContent,'1 of 6');
 console.log('Take sorting, search, status, images and pinned preview verified.');
+p.screening.images.push({id:'shot_033',path:'edited.png',decision:'pending',attempt:1,order:6,
+  original_image:'raw.png',caption:'Opening',qwen_edit:{model:'Qwen',prompt:'Correct the hand'},
+  flux_profile:{id:'C',steps:32,cfg:1,unet_name:'Klein',category:'handoff',observations:1}});
+updateList();
+get('#takeClear').onclick();
+filter('Search','shot_033');
+assert.match(player.innerHTML,/edited.png/);
+assert.match(get('#takePlanBody').innerHTML,/32 steps.*Correct the hand/);
+get('#takePreview').onclick();
+assert.match(player.innerHTML,/raw.png/);
+get('#takePreview').onclick();
+assert.match(player.innerHTML,/edited.png/);

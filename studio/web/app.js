@@ -115,13 +115,23 @@ function takePlan(session,clip){
     rows.push(['From '+esc(shotLabel(previous)),[edit,join.bridge].filter(Boolean).join(' · ')]);
   }
   if(route)rows.push(['Starting mark',route.origin],['Path',route.path],['End mark',route.destination]);
+  const flux=clip.flux_profile;
+  if(clip.editing)rows.unshift(['Qwen Image Edit','Pending · showing FLUX original']);
+  if(clip.edit_notice)rows.unshift(['Image edit',clip.edit_notice]);
+  if(clip.qwen_edit)rows.unshift(['Qwen Image Edit',clip.qwen_edit.model]);
+  if(flux){
+    rows.unshift(['FLUX 3 · '+esc(flux.id),flux.unet_name+' · '+flux.steps+' steps · CFG '+flux.cfg],
+      ['Selection',flux.category+' · '+flux.observations+' reviewed examples'+
+        (flux.calibration!=null?' · calibrated':'')+(flux.tried?.length?' · tried '+flux.tried.join(', '):'')]);
+  }
   if(clip.preserved?.length){
     const names={camera_move:'camera movement',air:'atmosphere',axis:'screen direction',light:'lighting',opening:'opening pose'};
     rows.unshift(['Keep for retake',clip.preserved.map(k=>names[k]||k).join(', ')]);
   }
   if(!rows.length&&!clip.caption)return '';
   return '<div class="scene-meta-tags">'+rows.map(([label,value])=>'<div><b>'+label+'</b>'+esc(value)+'</div>').join('')+'</div>'+
-    (clip.caption?'<details><summary>Exact LTX prompt</summary><pre>'+esc(clip.caption)+'</pre></details>':'');
+    (clip.caption?'<details><summary>'+(clip.kind==='image'?'Exact image prompt':'Exact LTX prompt')+'</summary><pre>'+esc(clip.caption)+'</pre></details>':'')+
+    (clip.qwen_edit?'<details><summary>Exact Qwen edit prompt</summary><pre>'+esc(clip.qwen_edit.prompt)+'</pre></details>':'');
 }
 function showBibleAddendum(book){
   const panel=$('#bibleAddendum');
@@ -203,6 +213,7 @@ function showScreening(p){
     <span>${esc(shotText(stage).replace(/take (\d+)\/(\d+)/,'take $1 of $2'))}</span>
     <span class="pill">${count}</span>${session.saved?'<span class="muted">Checkpoint saved</span>':''}</div>
     ${session.batch?.length?'<p class="muted">'+session.batch.map(t=>esc(shotLabel(t.id)+(t.repair?' repair':'')+' · '+t.phase)).join(' &nbsp; / &nbsp; ')+'</p>':''}
+    ${Object.entries(session.face_flags||{}).map(([id,reason])=>'<details><summary>'+esc(shotLabel(id))+' · Check opening face · clip retained</summary>'+esc(reason)+'</details>').join('')}
     ${session.deferred?.length?'<p>'+esc(session.deferred.map(shotLabel).join(', '))+' · '+(session.status==='running'?'Set aside for repair. Independent scenes can continue.':'Still needs repair.')+'</p>':''}
     ${!p.paused&&session.status==='running'&&['repair','uncertain'].includes(session.clips.at(-1)?.decision)?'<p>Director is handling the rejected take. No action needed.</p>':''}
     ${interrupted?`<p>${esc(session.error?.startsWith('Submission has no queue')?'ComfyUI lost this render. Studio will check for an existing result before retrying the same take.':session.error)}</p>
@@ -252,13 +263,19 @@ function showScreening(p){
     const refPanel=$('#screeningReferences');
     if(refPanel)refPanel.innerHTML=referencePanel(refs);
     latest.hidden=i===newest;
-    preview.hidden=!r.starting_image;
+    preview.hidden=!(r.starting_image||r.original_image);
     if(panel.path!==r.path){
       player.innerHTML=r.kind==='image'?image(r):`<video controls playsinline preload="metadata" src="${esc(mediaUrl(r.path))}"></video>`;
       panel.path=r.path;
       panel.preview=false;
     }
     function showGuide(show){
+      if(r.kind==='image'&&r.original_image){
+        player.innerHTML=image({path:show?r.original_image:r.path});
+        panel.preview=show;
+        preview.textContent=show?'Back to Qwen edit':'Compare FLUX original';
+        return;
+      }
       const video=player.querySelector('video');
       if(video){
         if(show)video.pause();
@@ -273,7 +290,7 @@ function showScreening(p){
       panel.preview=show;
       preview.textContent=show?'Back to video':'Preview starting image';
     }
-    showGuide(!!(panel.preview&&r.starting_image));
+    showGuide(!!(panel.preview&&(r.starting_image||r.original_image)));
     preview.onclick=()=>showGuide(!panel.preview);
   }
   function renderList(){

@@ -61,7 +61,9 @@ def group(state,project,recover):
                 state["repair_turn"] = bool(priority or lead[0] not in repairs)
     def order(key):
         take = state["takes"].get(key,{})
-        return phase(take),not take.get("priority")
+        # Finish all FLUX renders, then all Qwen edits, then all vision reviews.
+        edit=bool((take.get("image") or {}).get("pending_edit"))
+        return phase(take),bool(take.get("prepared_flux")),not edit,not take.get("priority")
     state["batch"] = sorted(batch,key=order)
     return state["batch"]
 

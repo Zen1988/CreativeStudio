@@ -57,7 +57,7 @@ def image(request):
     decoded = add("decode", "VAEDecode", samples=sampled, vae=vae)
     add("result", "PreviewImage", images=decoded)
     if "flux3" in request["unet_name"].lower():
-        graph = graph_for_flux3(graph)
+        graph = graph_for_flux3(graph,request)
     return graph
 
 
