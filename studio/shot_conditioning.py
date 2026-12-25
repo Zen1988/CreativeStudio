@@ -179,7 +179,7 @@ def locked_projection(shot,assets):
 
 def handoff(shot):
     text = shot["image_prompt"]+" "+shot["motion_prompt"]
-    return bool(re.search(r"hand(?:s|ing)? (?:over|a|the)|hand.?off|receiv(?:e|es|ing)|递给|遞給|接过|接過|手里接|手裡接|接热饮|接熱飲",text,re.I))
+    return physical_logic.transfer(text)
 
 
 def direction_rules(shot,assets):

@@ -104,17 +104,20 @@ def instructions(spec, temporal):
             "late zoom, speed reset or reversal. Honor scripted stops or changes only. "+flow["cue"])
     if spec.get("screen_layout"):
         rules["screen_layout"] = ("Locate each required person and object in the opening. Screen sides are the viewer's. "
-                                  "Fail a reversed placement. Follow the current composition: "+spec["screen_layout"])
+                                  "Use torso center, not gaze direction, a hand or a held prop, to place a person. "
+                                  "Check for a duplicated subject or object separately. Fail a reversed placement. "
+                                  "Follow the current composition: "+spec["screen_layout"])
     if temporal and spec.get("compare_frames"):
         compare = spec["compare_frames"]
         questions = {
+            "physical_contact":"Trace the same object and load-bearing wrist before and after every marked frame. Cite the actor, object, primary grip and any assisting hand. Fail disappearance, unsupported contact, wrong scripted hand or a real switch. Occluded or inconsistent evidence is uncertain.",
             "identity_drift":"Compare visible identity to the Bible through the shot. For concealed faces judge only silhouette, costume and hair. Edge light changes alone are normal.",
             "lighting":"Distinguish a real flash or exposure jump from scripted light or motion. Cite what changes.",
             "freeze":"Check actual progression over the shot. A short hold or locked camera is legitimate. Fail a stalled required action.",
             "unclear":"Verify required details across the shot. A scripted absence, stillness or occlusion is legitimate. Missing required evidence is uncertain.",
             "hand_continuity":"Compare wrists immediately before and at each marked contact. Trace the same actor and object. Distinct resting contacts or intentionally hidden idle hands are fine. Fail an unmotivated switch. Unresolved required contact is uncertain."}
         for key,n in compare["issues"].items():
-            frames = compare["contacts"] if key=="hand_continuity" else [n]
+            frames = compare["contacts"] if key in ("hand_continuity","physical_contact") else [n]
             positions = [compare["source"].index(f)+1 for f in frames]
             rules["confirm_"+key] = (f"Inspect candidate sample(s) {positions} in context. "+questions[key]+
                                     " Cite visible evidence. Pass only if consistent.")

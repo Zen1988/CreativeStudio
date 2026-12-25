@@ -248,6 +248,13 @@ def protect_layout(shot,blocking):
 def shooting_plan(blocking, shot, row, entry, exit_cue):
     """Compile only this take. Keep authored camera, light and atmosphere above inferences."""
     result = protect_layout(shot,blocking)
+    # Refined and preserved staging must obey the same final grip as the edit.
+    for field in ("movement","midpoint","exit","axis","mood"):
+        if physical_logic.conflicts_with_hold(shot,result.get(field,"")):
+            if field=="midpoint":
+                result.pop(field)
+            else:
+                result[field]="Keep the scripted grip and support through the end of the action."
     fields = (row.get("scene_bible") or {}).get("direction") or {}
     authored = scene_blueprint.from_bible_fields({k:v for k,v in fields.items() if k!="image_prompt"})
     for key,field in (("look","light"),("atmosphere","air"),("beat","mood")):

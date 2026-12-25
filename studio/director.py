@@ -158,7 +158,7 @@ def inspect(engine, job, images, description, temporal=False):
                    "Do not repeat the script as evidence. "+json.dumps(rules,ensure_ascii=False))
     policy = description.get("face_policy",{})
     plan = description.get("physical_plan")
-    if plan and not temporal and not (plan.get("wall") or plan.get("props") or plan.get("tether")):
+    if plan and not temporal and not (plan.get("wall") or plan.get("props") or plan.get("tether") or plan.get("worn")):
         plan = None  # A stop or a change of door angle needs motion evidence.
     response = engine.director_review({**job,"checks":checks,"findings":list(rules),
                                       "physical_plan":plan,
@@ -848,30 +848,37 @@ def run(studio, job):
                 if state["screen_next"] in (state["shots"][index]["id"],state["shots"][index+1]["id"]):
                     screen_cut(index,pair)
             state.pop("screen_next")
-        if getattr(engine,"scans_every_frame",False) is True and not job.get("remote_id"):
-            for index,row in saved_review.pending(state):
-                target,family = row["id"],"video"
-                item = state["takes"][target]
-                progress(f"{target} · rechecking saved video take {row['attempt']} before rendering")
-                node = child(job,f"{target}-video-{row['attempt']-1}")
-                try:
-                    candidate = saved_review.restore(engine,worker.project_root(project["id"]),
-                        directory.parent/node["id"],project,index,item,state["reviews"],row)
-                except (ValueError,OSError) as error:
-                    row["recheck"] = {"unavailable":str(error)[:240]}
-                    advance()
-                scan = scan_take(engine,job,project,index,candidate,recheck=True)
-                shot = review_direction(state,index)
-                result = review_candidate(engine,child(job,"recheck-"+target+row["sha256"]),shot,
-                                          project,candidate,"video",None,scan)
-                apply_recheck(state,row,candidate,result,shot)
-                advance()
         if getattr(engine,"plans_edits",False) is True:
             edit_continuity.mark_chapters(state)
         if (getattr(engine,"plans_film_edit",False) is True and not state.get("batch")
                 and not any(t.get("after_step") for t in state["takes"].values())
                 and film_edit.step(engine,child(job,"film-map"),state,project,progress)):
             advance()
+        if (getattr(engine,"scans_every_frame",False) is True and not job.get("remote_id")
+                and not state.get("batch") and not any(t.get("after_step") for t in state["takes"].values())):
+            latest = list(saved_review.current_rejects(state))
+            for index,row in latest or saved_review.pending(state):
+                target,family = row["id"],row["stage"]
+                item = state["takes"][target]
+                progress(f"{target} · rechecking saved {family} take {row['attempt']} before rendering")
+                node = child(job,f"{target}-{family}-{row['attempt']-1}")
+                source = saved_review.original_direction(state,index,row)
+                recorded = {**project,"shots":source["shots"]}
+                try:
+                    candidate = saved_review.restore(engine,worker.project_root(project["id"]),
+                        directory.parent/node["id"],recorded,index,item,state["reviews"],row,latest=bool(latest))
+                except (ValueError,OSError) as error:
+                    row["review_version"] = saved_review.REVIEW_VERSION
+                    row.setdefault("recheck",{})["unavailable"]=str(error)[:240]
+                    advance()
+                scan = scan_take(engine,job,recorded,index,candidate,recheck=True) if family=="video" else None
+                shot = review_direction(source,index)
+                key = f"recheck-v{saved_review.REVIEW_VERSION}-{target}-"+row["sha256"]
+                previous = (state["takes"][state["shots"][index-1]["id"]]["video"]
+                            if shot["relation"]=="cut" and index else None)
+                result = review_candidate(engine,child(job,key),shot,recorded,candidate,family,previous,scan)
+                apply_recheck(state,row,candidate,result,shot)
+                advance()
         grouped = getattr(engine,"maps_production",False) is True and engine.config.get("director_batch",True)
         if grouped and not any(t.get("after_step") for t in state["takes"].values()):
             old_batch = state.get("batch",[])
@@ -1149,7 +1156,11 @@ def run(studio, job):
                 scan = scan_take(engine,job,project,index,take,previous)
             outcome = review_candidate(engine,review_job,review_shot,project,take,family,previous,scan)
             dispatch.reviewed(state,target)
-            state["reviews"].append({"id":target,"stage":family,"attempt":number+take.get("take_offset",0),
+            second_look = saved_review.needs_second_look(outcome)
+            state["reviews"].append({"id":target,"stage":family,
+                                     "review_version":0 if second_look else saved_review.REVIEW_VERSION,
+                                     "render_direction":{k:shot[k] for k in ("image_prompt","motion_prompt")} if second_look else {},
+                                     "attempt":number+take.get("take_offset",0),
                                      "blocking":take.get("shooting_plan") or take.get("blocking"),
                                      "caption":take[family].get("render_prompt",""),
                                      "render_correction":directed.get("repair_notes",""),
@@ -1342,19 +1353,31 @@ def apply_recheck(state,row,candidate,result,shot):
     """Replace a verdict, never count a second look as another generation."""
     key = row["id"]
     item = state["takes"][key]
-    if result["decision"]=="pass" and not frame_review.passed(candidate["video"]):
+    image = row.get("stage")=="image"
+    if result["decision"]=="pass" and not image and not frame_review.passed(candidate["video"]):
         raise ValueError("A saved take requires a verified full scan.")
+    if row.get("recheck"):
+        row.setdefault("earlier_rechecks",[]).append(row["recheck"])
+    row["review_version"] = saved_review.REVIEW_VERSION
     row["recheck"] = {"original":{k:row.pop(k) for k in (*result,"applied_correction","preserved") if k in row}}
     row.update(result)
     if result["decision"]=="pass":
-        candidate["video_pass"] = True
+        candidate["image_pass" if image else "video_pass"] = True
         state["takes"][key] = candidate
-        state["screen_next"] = key
+        if not image:
+            state["screen_next"] = key
         return
     fix = repair_direction(shot,result)
     row["applied_correction"] = fix
     # Older attempts must not overwrite the latest diagnosis or guide.
     if (item.get("rejected") or {}).get("sha256")!=row["sha256"]:
+        return
+    if item.get("hold"):
+        item["hold"]["reason"]=result["evidence"]+" Next step: "+fix
+    if image:
+        item.update(repair=fix,preserve=staging.preserve(candidate,result))
+        if item.get("deferred"):
+            item["deferred"]["reason"]=result["evidence"]+" Next step: "+fix
         return
     item["rejected"] = candidate["video"]
     item.update(motion_fix=fix,motion_checks=result["checks"],preserve=staging.preserve(candidate,result))
@@ -1364,9 +1387,10 @@ def apply_recheck(state,row,candidate,result,shot):
         item["deferred"]["reason"] = result["evidence"]+" Next step: "+fix
     if guide_failure(result) or result["checks"].get("edit_entry")=="fail" or result["checks"].get("screen_layout")=="uncertain":
         rebuild_guide(item,shot,result)
-        item["attempts"]["image"] = item["attempts"].get("image",0)+1
-        if item["attempts"]["image"]>=3 and not item.get("deferred"):
-            item["deferred"] = {"family":"image","reason":result["evidence"]}
+        item["source_revision"]="-recheck-"+row["sha256"][:16]
+    elif candidate.get("image_pass") and not item.get("image"):
+        item.update(image=candidate["image"],image_pass=True,references=candidate.get("references",[]))
+        item.pop("repair",None)
 
 
 def prepare_recovery(item,shot,project,index,state=None):
@@ -1573,6 +1597,9 @@ def check_take(engine, job, shot, project, take, family, previous):
         key = "layout-v2-"+contracts.digest([labels,candidates[0]["sha256"]])
         observed = engine.survey_layout(child(job,key),candidates[0],labels)
         fault = edit_continuity.layout_failure(targets,observed)
+        if fault and hasattr(type(engine),"survey_full_layout"):
+            whole = engine.survey_full_layout(child(job,"full-"+key),candidates[0],labels)
+            fault = edit_continuity.confirm_layout(targets,observed,whole)
         if fault:
             return fault
     absence = ""

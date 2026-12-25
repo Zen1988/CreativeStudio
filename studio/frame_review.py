@@ -197,6 +197,57 @@ def run(scan,ffmpeg,folder,prompt,ask,notify,pose=None):
     return {"windows":windows,"fingerprint":fingerprint}
 
 
+def grip_comparison(plan,hands,windows,issues,hand_faults):
+    """Resolve contradictory wrist and prop labels using exact source frames.
+
+    This path never clears a flag. A missing object, unsupported load or
+    corroborated hand switch still vetoes the take before contextual review.
+    """
+    if not issues or not issues.keys() <= {"physical_contact","hand_continuity"}:
+        return []
+    props = plan.get("props",{})
+    if len(props)!=1 or not hands or plan.get("wall") or plan.get("tether"):
+        return []
+    key,prop = next(iter(props.items()))
+    actor = prop.get("holder")
+    if (prop["mode"]!="hold" or actor not in hands["rules"] or prop.get("canopy")
+            or prop["first"] not in ("hand","left_hand","right_hand")):
+        return []
+    rule = hands["rules"][actor]
+    if rule["switch"] or rule["role"]!="holding":
+        return []
+    for _,detail,_ in hand_faults:
+        if not detail.startswith(hands["actors"][actor]+" holding "):
+            return []
+    required = prop["first"].split("_")[0] if prop["first"]!="hand" else rule.get("side")
+    confirmed = rule.get("prior",{}).get("holding")
+    last_grip = last_wrist = None
+    points = set()
+    ambiguous = False
+    for window in windows:
+        for n in sorted(map(int,window["frames"])):
+            row = window["frames"][str(n)]
+            grip = row["grip_"+key]
+            if row["issue"]!="ok" or grip not in ("left_hand","right_hand","both_hands","unclear"):
+                return []
+            observation = window["hands"]["frames"][str(n)][actor]
+            active = observation["active"]
+            wrist = active.split("_")[0] if active.endswith("_holding") else None
+            side = grip.split("_")[0] if grip in ("left_hand","right_hand") else None
+            if side and wrist==side:
+                if (required and required!=side) or (confirmed in ("left","right") and confirmed!=side):
+                    return []
+                confirmed=side
+            else:
+                ambiguous=True
+            # Include the onset of uncertainty and both sides of each switch.
+            # An absent wrist label cannot overwrite the last observed wrist.
+            if grip!=last_grip or (wrist and wrist!=last_wrist):
+                points.add(n)
+            last_grip,last_wrist=grip,wrist or last_wrist
+    return sorted(points) if ambiguous and len(points)<=6 else []
+
+
 def evaluate(scan,reply,prompt):
     """Require an observation for every frame and enforce authored contacts independently."""
     if reply.get("fingerprint")!=contracts.digest([scan,prompt]):
@@ -263,11 +314,15 @@ def evaluate(scan,reply,prompt):
                   issues=issues,opening_fault=opening_fault,hand_end=carry)
     if not report["flagged"]:
         return report
+    grip_points = grip_comparison(plan,hands,windows,issues,hand_faults)
+    if grip_points:
+        report["contact_frames"] = grip_points
+        report["confirm"] = dict(issues)
     # Some short windows are labelled wholesale, including their baseline
     # frame. These comparisons need longer time separation and Bible references.
     # A local glitch, a broken physical constraint or a definite switch still vetoes.
     contextual = {"identity_drift","freeze","lighting","unclear","hand_continuity"}
-    if (issues.keys() <= contextual
+    if (not grip_points and issues.keys() <= contextual
             and all(w["compare_contact"] for _,_,w in hand_faults)
             and all(all(row["issue"]==reason for row in w["frames"].values())
                     for _,reason,w in defects)):
@@ -297,12 +352,14 @@ def evaluate(scan,reply,prompt):
 def comparison_frames(scan,report):
     """Map ordered, 1-based samples to the exact source frames under review."""
     count = scan["count"]
-    points = {1,count,(count+1)//2}
+    points = {1,count}
     for n in report["contact_frames"]:
         points.update((max(1,n-1),n))
     for issue,n in report["confirm"].items():
         if issue!="hand_continuity":
             points.add(n)
+    if len(points)<8:
+        points.add((count+1)//2)
     for n in (1+count//4,1+count*3//4):
         if len(points)<6:
             points.add(n)

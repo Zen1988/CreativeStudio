@@ -246,6 +246,19 @@ class LiveEngine:
         config = {**self.config["image_quality"],"cut_review":frame_review.obj(fields)}
         return self._vision(job,config,prompt,crops,director=True)
 
+    def survey_full_layout(self,job,image,names):
+        """Re-locate objects in the original frame without exposing the expected sides."""
+        items = {f"item_{i}":name for i,name in enumerate(names)}
+        fields = {"evidence":{"type":"string","minLength":1,"maxLength":330}}
+        fields.update({key:{"type":"string","enum":["A","B","unclear"]} for key in items})
+        prompt = ("Use the viewer's coordinates in this one uncropped image. A is the LEFT half, B the RIGHT. "
+                  "Locate each person's torso center, ignoring their arms, gaze and facing direction. "
+                  "Use the center of each object, not the location of its user. Cite each center relative "
+                  "to the image midpoint. Report unclear for a missing, duplicated or ambiguous target. "
+                  +json.dumps(items,ensure_ascii=False))
+        config = {**self.config["image_quality"],"cut_review":frame_review.obj(fields)}
+        return self._vision(job,config,prompt,[("Full frame",image)],director=True)
+
     def survey_cast(self, job, images, solo=False):
         config = self.config.get("image_quality", {})
         if not config.get("enabled") or not all(Path(config.get(k, "")).is_file() for k in ("model","mmproj")):

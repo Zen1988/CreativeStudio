@@ -5,6 +5,60 @@ from pathlib import Path
 from . import edit_continuity, media, staging
 
 
+REVIEW_VERSION = 3
+
+
+def needs_second_look(result):
+    """An ambiguous contact or placement gets one independent review per render."""
+    return result.get("decision")!="pass" and any(
+        result.get("checks",{}).get(k) in ("fail","uncertain")
+        for k in ("hand_continuity","opening_contact","screen_layout","physical_evidence"))
+
+
+def current_rejects(state):
+    """Review the newest saved candidate under changed rules before paying for a redo."""
+    latest = {r["id"]:r for r in state["reviews"]}
+    candidates = []
+    for i,shot in enumerate(state["shots"]):
+        key = shot["id"]
+        take = state["takes"].get(key,{})
+        rejected = take.get("rejected") or {}
+        row = latest.get(key,{})
+        stage = row.get("stage")
+        # A separately framed cutaway can use the approved prior clip for
+        # comparison. A continuation must keep its exact overlap frames.
+        cutaway = (shot["relation"]=="cut" and stage=="image" and i>0 and
+                   state["takes"].get(state["shots"][i-1]["id"],{}).get("video_pass"))
+        if (row.get("review_version")==REVIEW_VERSION or stage not in ("video","image")
+                or row.get("decision") not in ("uncertain","repair") or not rejected.get("sha256")
+                or row.get("sha256")!=rejected["sha256"] or not rejected.get("graph_path")
+                or any(row.get(k) for k in ("withdrawn","superseded_by_direction","superseded_by_split"))
+                or (shot["relation"]!="new_scene" and not cutaway) or not take.get("audio")
+                or any(take.get(k) for k in ("video_pass","video","after_step","replacement"))
+                or (stage=="image" and (take.get("image") or take.get("image_pass")))
+                or (stage=="video" and (not row.get("guide_sha256") or rejected.get("context_frames")
+                    or (take.get("image") and take["image"]["sha256"]!=row["guide_sha256"])))):
+            continue
+        priority = any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
+                       ("hand_continuity","opening_contact","screen_layout"))
+        candidates.append((not priority,stage!="image",i,row))
+    for _,_,index,row in sorted(candidates):
+        yield index,row
+
+
+def original_direction(state,index,row):
+    """A rewrite after rejection must not impose a new hand or camera on a saved take."""
+    shot = state["shots"][index]
+    if state["takes"][shot["id"]].get("refined_for")!=row.get("sha256"):
+        return state
+    old = dict(shot)
+    for field in ("image_prompt","motion_prompt"):
+        old[field] = (row.get("render_direction") or {}).get(field) or shot.get("original_"+field) or shot[field]
+    shots = list(state["shots"])
+    shots[index] = old
+    return {**state,"shots":shots}
+
+
 def obsolete_layout(shot,take,row):
     """A crop survey rejected an ambiguous subject. Require full-frame review."""
     video = take.get("rejected") or {}
@@ -21,7 +75,7 @@ def pending(state):
     for row in reversed(state["reviews"]):
         scan = row.get("frame_review") or {}
         if (row.get("superseded_by_split") or row.get("superseded_by_direction")
-                or row.get("recheck") or row.get("withdrawn") or row.get("stage")!="video"
+                or row.get("review_version")==REVIEW_VERSION or row.get("recheck") or row.get("withdrawn") or row.get("stage")!="video"
                 or row["id"] not in by_id or row.get("sha256")!=scan.get("sha256")):
             continue
         index = by_id[row["id"]]
@@ -40,16 +94,29 @@ def pending(state):
         yield index,row
 
 
-def restore(engine,root,folder,project,index,take,reviews,row):
+def restore(engine,root,folder,project,index,take,reviews,row,latest=False):
     """An attempt number alone is not proof. Bind the original guide and both
     copies of the clip to the reviewed hashes. No workflow is submitted here."""
     shot = project["shots"][index]
-    layout = obsolete_layout(shot,take,row)
+    layout = latest or obsolete_layout(shot,take,row)
     if layout:
         saved = take["rejected"]
         graph = Path(saved["graph_path"]).resolve()
         if (graph.name!="graph.json" or graph.parent.parent!=(root/"jobs").resolve()
-                or saved.get("context_frames") or not take["audio"].get("sha256")
+                or not graph.is_file() or saved.get("sha256")!=row["sha256"]):
+            raise ValueError("The saved candidate no longer matches its render graph.")
+        if row.get("stage")=="image":
+            media.verify(saved)
+            media.verify(take["audio"])
+            result = {k:take[k] for k in ("audio","attempts","notes","body_restage","composition_reference",
+                      "surface_parent","source_revision","recovery","take_offset") if k in take}
+            result.update(image=copy.deepcopy(saved),references=row.get("references",[]))
+            if row.get("blocking"):
+                result["blocking"]=staging.protect_layout(shot,row["blocking"])
+                if result["blocking"].get("framing"):
+                    result["shooting_plan"]=result["blocking"]
+            return result
+        if (saved.get("context_frames") or not take["audio"].get("sha256")
                 or (saved.get("audio_snapshot") or {}).get("sha256")!=take["audio"]["sha256"]):
             raise ValueError("Saved layout candidate does not match this independent shot.")
         folder = graph.parent

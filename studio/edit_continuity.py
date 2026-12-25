@@ -230,14 +230,18 @@ def layout(shot):
 
 def layout_targets(shot):
     """Only unambiguous absolute positions. Exclude relative positions and body sides."""
+    if shot.get("original_image_prompt"):
+        scripted = layout_targets({"image_prompt":shot["original_image_prompt"]})
+        if scripted:
+            return scripted
     targets = {}
     for clause in re.split(r"[，。；,;.\n]",layout(shot)):
         match = re.fullmatch(r"([\u4e00-\u9fff]{1,16}?)(?:位于|位於|在|居|占|佔)(左|右)(?:半|侧|側|边|邊)?",clause.strip())
         if match:
             side = "left" if match[2]=="左" else "right"
         else:
-            match = re.fullmatch(r"([a-zA-Z '-]{1,50}?) (?:is |are |sits? |stands? )?(?:on |at |screen[ -])(?:the )?(?:far )?(?:screen[ -])?(left|right)(?: half| side)?",clause.strip(),re.I)
-            if not match or re.search(r"\b(looks?|moves?|walks?|turns?|to|from|towards?|facing|camera|pan|pans|on|at|points?|pointing)\b",match[1],re.I):
+            match = re.fullmatch(r"([a-zA-Z '-]{1,50}?) (?:(?:is|are) (?:positioned |placed |located |seated |standing )?|sits? |stands? )?(?:on |at |screen[ -])(?:the )?(?:far )?(?:screen[ -])?(left|right)(?: half| side)?(?: of the (?:frame|image))?",clause.strip(),re.I)
+            if not match or re.search(r"\b(looks?|moves?|walks?|turns?|to|from|towards?|facing|camera|pan|pans|on|at|points?|pointing|is|are|positioned|placed|located)\b",match[1],re.I):
                 continue
             side = match[2].lower()
         for name in re.split(r"和|与|與|及| and ",match[1]):
@@ -279,6 +283,18 @@ def layout_failure(targets,observed):
         return dict(decision="repair" if wrong else "uncertain",checks={"screen_layout":"fail" if wrong else "uncertain"},
                     evidence=evidence+" "+str(observed.get("evidence",""))[:250],
                     correction="Frame the opening with "+", ".join(f"{k} on screen {v}" for k,v in targets.items())+".")
+
+
+def confirm_layout(targets,observed,whole):
+    """A failed crop vote alone cannot reverse the actor's position."""
+    fault = layout_failure(targets,observed)
+    if not fault:
+        return None
+    if not isinstance(whole,dict) or not str(whole.get("evidence") or "").strip():
+        return layout_failure(targets,{})
+    # The full frame preserves the axis. If the crop was wrong, the independent
+    # shot supervisor must still check layout with the Bible references.
+    return layout_failure(targets,whole)
 
 
 def layout_cue(shot,cue):

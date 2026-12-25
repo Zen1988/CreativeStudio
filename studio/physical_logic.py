@@ -18,10 +18,37 @@ def conflicts_with_hold(shot,text):
     held=shot.get("outgoing",{}).get("held_props",{})
     if not any(grip(str(v)) for v in held.values()):
         return False
+    # A generated transition must not infer an impact from an adjacent
+    # moving object. A scripted tap while retaining a grip is legitimate.
+    contact = re.compile(
+        r"\b(?:impact|collision|slams?|strikes?|hits?|thumps?|knocks?)\b|"
+        r"\b(?:meets?|touches?|contacts?|lands? on|comes? to rest on|against)\s+(?:the |a )?"
+        r"(?:wooden |polished )?(?:desk|table|counter|floor|ground|surface)\w*\b|"
+        r"(?:碰到|撞到|撞击|砸在|触及|落在|搁到).{0,6}(?:桌|台面|地面)|撞擊|衝擊",re.I)
+    if contact.search(text) and not contact.search(shot.get("motion_prompt","")):
+        return True
     return bool(re.search(
         r"\b(?:sets?|puts?|places?|lays?|slams?)\b[^.;/]{0,65}\b(?:down|onto|on (?:a |the )?(?:desk|table|floor|ground))\b"
         r"|\b(?:drops?|releases?|lets? go of|hands? over)\s+(?:the |his |her |their |it\b)(?!(?:gaze|eyes|head|chin|voice|focus)\b)"
         r"|放下|放到|搁在|擱在|脱手|脫手|松开手|鬆開手",text,re.I))
+
+
+def transfer(text):
+    """Distinguish a hand moving toward a body part from giving away a prop."""
+    return bool(re.search(
+        r"递给|遞給|接过|接過|转交|轉交|手[里裡]接|接热饮|接熱飲|"
+        r"\b(?:hand[- ]?off|receiv(?:es?|ed|ing)|hands? over (?!the (?:nose|mouth|face))|"
+        r"hand(?:s|ed|ing)? (?:the |an? |his |her |their )?[\w-]+(?: [\w-]+){0,3} to (?!the (?:left|right))|"
+        r"passes? (?:the |an? )[\w-]+(?: [\w-]+){0,3} to )\b",
+        re.sub(r"\bhands? to (?:her |his |their |the )?(?:face|ear|temple|mouth|eyes?|nose|glasses|head)\b",
+               "gesture",text,flags=re.I),re.I))
+
+
+def worn_accessory(name,text):
+    accessory=r"眼鏡|眼镜|墨镜|護目鏡|帽子|耳环|耳環|围巾|圍巾|领带|領帶|手表|手錶|\b(?:glasses|spectacles|eyeglasses|sunglasses|goggles|hat|earrings?|scarf|necktie|watch)\b"
+    return bool(re.search(accessory,name,re.I)
+                and re.search(r"佩戴|戴着|戴著|扶镜|扶鏡|扶.{0,4}眼[镜鏡]|调整|調整|\b(?:wears?|wearing|worn|adjust\w*|straighten\w*|push\w* up)\b",text,re.I)
+                and not re.search(r"摘下|取下|拿下|脱下|脫下|\b(?:remov\w*|takes? off|takes? .{0,24} off|picks? up)\b",text,re.I))
 
 
 def stop_required(action):
@@ -62,7 +89,7 @@ def resolve(shot, assets, scene):
     cast = list(dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"]))
     actors = {k:assets[k]["name"] for k in cast if k in assets and assets[k].get("form")!="shadow"}
     props = {k:a for k,a in assets.items() if a["kind"]=="prop"}
-    rules = {}
+    rules, worn = {}, {}
     for key, asset in props.items():
         name = asset["name"]
         def relevant(text):
@@ -83,7 +110,10 @@ def resolve(shot, assets, scene):
                 return matches[0]
             return next(iter(actors)) if len(actors)==1 else ""
         transition = "hold"
-        if re.search(r"递给|遞給|接过|接過|转交|轉交|\b(?:hands? (?:over|to)|passes? (?:the|a)|receives?|handoff)\b",beat,re.I):
+        if not (start or end) and worn_accessory(name," ".join((image,action,source,design))) and not transfer(beat):
+            worn[key]={"name":name,"wearer":owner(design) or owner(opening) or owner(beat)}
+            continue
+        if transfer(beat):
             transition = "transfer"
         elif re.search(r"拿起|捡起|撿起|拾起|抓起|\b(?:picks? up|lifts? from)\b",beat,re.I):
             transition = "pickup"
@@ -99,6 +129,7 @@ def resolve(shot, assets, scene):
         # Prop descriptions may specify the hand even if the action uses an alias.
         # Do not infer a hold just because a hand and a tabletop prop coexist.
         handling = " ".join((beat,opening,source,design))
+        handling = re.sub(r"\b(?:desk|table|shelf|counter|rack|tray|surface) holds?\b","",handling,flags=re.I)
         if not (start or end) and re.search(r"\b(?:empty[- ]handed|not holding|does not hold)\b|双手空空|不持|不拿",handling,re.I):
             continue
         if transition=="hold" and not (start or end or re.search(
@@ -126,9 +157,11 @@ def resolve(shot, assets, scene):
         r"(?:门|門).{0,5}(?:推开|打开|開|开)|推[开開]?[门門]|(?:opens?|push(?:es|ing)?).{0,18}\bdoor\b|"
         r"\bpress(?:es|ing)?\b.{0,20}\bdoor\b.{0,18}\b(?:inwards?|open|outwards?)\b",action,re.I))
     tether = tether_rule(image+" "+action,assets,actors)
-    if not rules and not stop and not door and not tether:
+    if not rules and not stop and not door and not tether and not worn:
         return {}
     plan = {"props":rules,"actors":actors,"stop":stop,"door":door}
+    if worn:
+        plan["worn"]=worn
     if tether:
         plan["tether"] = tether
     return plan
@@ -148,6 +181,9 @@ def bind_holds(shot, plan):
 
 def direction(plan, temporal):
     parts = []
+    for rule in plan.get("worn",{}).values():
+        who=plan["actors"].get(rule["wearer"],"The wearer")
+        parts.append(f"{who} wears {rule['name']} in its normal position. It stays on the same wearer during any adjustment.")
     if plan.get("tether"):
         tether = plan["tether"]
         parts.append(f"Frame the full length of {tether['name']} side-on. Show the fastener on the collar or harness, "
@@ -218,7 +254,7 @@ def repair(plan, response, temporal):
             changes.append("Begin hinge movement with the first push. Reach the written gap by mid-shot and sustain the light through the opening.")
         if isinstance(report.get("ending"),dict) and report["ending"].get("feet")!="planted":
             changes.append("Shorten the approach. Complete the last step by three quarters of the clip and settle weight on both feet.")
-    if plan.get("props") or plan.get("tether"):
+    if plan.get("props") or plan.get("tether") or plan.get("worn"):
         changes.append(direction(plan,temporal))
     return " ".join(dict.fromkeys(changes)) or str(response.get("correction") or direction(plan,temporal))
 
@@ -280,6 +316,12 @@ def survey(plan, count, temporal):
         "For ending compare feet, stride and position relative to the ground across the final samples. "
         "A lifted foot or ongoing step means moving. Require a settled stance for planted. "
         "For a door compare the actual gap between its edges from first to last. Report final sharpness of foreground hand and wood. ")
+    for key,rule in plan.get("worn",{}).items():
+        fields[key]=obj({"evidence":evidence,"wearer":choice(*plan["actors"],"none","unclear"),
+                         "support":choice("worn","removed","transferred","missing","unclear")})
+        question += (f" For {key} ({rule['name']}) identify the wearer and trace support on the body. "
+                     "A brief adjustment is still worn. Judge only while the wearer is in view. "
+                     "Look for a real removal or change of wearer. Cite visual evidence.")
     if plan.get("wall"):
         question = (f"Study these {count} candidate images in order. " + (question if targets or plan.get("door") or plan.get("stop") else "") +
         "For wall imagery track the dark shape against fixed cracks or stains. Inspect texture inside it and where its base meets "
@@ -313,6 +355,16 @@ def verify(plan, report, count, temporal):
     report = report if isinstance(report,dict) else {}
     def detail(value):
         return isinstance(value,str) and value.strip().lower() not in {"","none","pass","n/a","unclear"}
+    for key,rule in plan.get("worn",{}).items():
+        info=report.get(key) or {}
+        if (not isinstance(info,dict) or not detail(info.get("evidence"))
+                or info.get("support") in (None,"unclear") or info.get("wearer") in (None,"unclear")):
+            unknown.append("Unverified wearer of "+rule["name"])
+        elif (info["support"]!="worn" or info["wearer"] not in plan["actors"]
+              or (rule["wearer"] and info["wearer"]!=rule["wearer"])):
+            failures.append(rule["name"]+" "+info["evidence"])
+        else:
+            notes.append(rule["name"]+" "+info["evidence"])
     if plan.get("tether"):
         item = report.get("tether")
         rule = plan["tether"]
@@ -386,6 +438,12 @@ def verify(plan, report, count, temporal):
             elif who and who!=holder:
                 failures.append(note)
             elif mode=="hold":
+                # Two hands may briefly share the load. A later single hand
+                # must still be the original one unless a switch was scripted.
+                if support=="both_hands" and expected=="hand":
+                    if previous_contact and previous_contact[0]!=holder:
+                        failures.append("Unexpected change of holder. "+note)
+                    continue
                 if previous_contact and previous_contact!=(holder,support):
                     failures.append("Unscripted change of grip. "+note)
                 previous_contact = (holder,support)
