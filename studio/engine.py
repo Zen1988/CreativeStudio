@@ -229,10 +229,16 @@ class LiveEngine:
         return report
 
     def survey_hands(self,job,prompt,fields,images):
+        return self._survey(job,prompt,fields,images,"owner-")
+
+    def survey_opening(self,job,prompt,fields,images):
+        return self._survey(job,prompt,fields,images,"opening-")
+
+    def _survey(self,job,prompt,fields,images,prefix):
         config=self.config["image_quality"]
         digest=contracts.digest([prompt,fields,config.get("model"),config.get("mmproj"),
                                  [(label,x["sha256"]) for label,x in images]])
-        node={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),"owner-"+digest))}
+        node={**job,"id":str(uuid.uuid5(uuid.UUID(job["id"]),prefix+digest))}
         return self._vision(node,{**config,"cut_review":fields},prompt,images,director=True)
 
     def survey_face_motion(self,job,key,name,portrait,frames,targets,followup=False):

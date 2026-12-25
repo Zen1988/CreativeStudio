@@ -14,6 +14,7 @@ from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review, repair_memory
 from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender, ost_score
+from . import opening_review
 
 
 def basis(project):
@@ -998,13 +999,16 @@ def run(studio, job):
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
             if (family=="video" and shot["relation"]!="continue" and not take.get("video")
                     and not any(t.get("after_step") for t in state["takes"].values()) and not job.get("remote_id")
-                    and (previous_failure:=repair_memory.failed_guide(state,target,(take.get("image") or {}).get("sha256")))
                     and not (engine.directory(node)/"graph.json").exists()):
+                digest = (take.get("image") or {}).get("sha256")
+                if restage_repeated(state,shot,take,digest):
+                    advance()
                 # Older saved rechecks could put the failed opening straight back.
-                rebuild_guide(take,shot,previous_failure)
-                take["motion_fix"]=take["repair"]
-                take["source_revision"]="-restage-"+previous_failure["sha256"][:16]
-                advance()
+                if previous_failure:=repair_memory.failed_guide(state,target,digest):
+                    rebuild_guide(take,shot,previous_failure)
+                    take["motion_fix"]=take["repair"]
+                    take["source_revision"]="-restage-"+previous_failure["sha256"][:16]
+                    advance()
             if (getattr(engine,"plans_edits",False) is True and not take.get(family)
                     and not (engine.directory(node)/"graph.json").exists()):
                 plans = state.setdefault("edit_plans",{})
@@ -1032,6 +1036,7 @@ def run(studio, job):
                         advance()
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
+            directed["opening_cue"],directed["sequence_cue"] = opening_review.cues(shot,take.get("restage"))
             retake_plan=repair_memory.treatment(state,shot,family)
             if retake_plan:
                 directed["retake"]=retake_plan
@@ -1180,6 +1185,11 @@ def run(studio, job):
                 if family=="image":
                     directed["image_prompt"]=cue+"\n"+directed["image_prompt"]
                 directed["repair_notes"]=(cue+" "+directed["repair_notes"]).strip()
+            if family=="image" and directed["opening_cue"]:
+                directed["image_prompt"]=directed["opening_cue"]+"\n"+directed["image_prompt"]
+            if family=="video" and directed["sequence_cue"]:
+                field = "caption" if directed.get("caption") else "motion_prompt"
+                directed[field]=directed["sequence_cue"]+"\n"+directed[field]
             shot_conditioning.check_framing(directed, approved)
             if family=="video" and (projection or shot_conditioning.handoff(shot) or shot_conditioning.required_people(shot,approved)
                                     or shot_conditioning.camera_approach(shot["motion_prompt"]) or directed["physical_plan"].get("door")
@@ -1282,7 +1292,9 @@ def run(studio, job):
             bad_frame = (shot_conditioning.surface_insert(shot) and outcome["checks"].get("framing")=="fail")
             bad_cast = guide_failure(outcome) and not shot_conditioning.empty_cast(shot)
             bad_opening = repair_memory.rejected_opening(outcome)
-            if family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast or bad_opening):
+            if family=="video" and not second_look and restage_repeated(state,shot,take,state["reviews"][-1]["guide_sha256"]):
+                state["reviews"][-1]["preserved"] = list(take["preserve"])
+            elif family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast or bad_opening):
                 take["preserve"].pop("opening",None)
                 state["reviews"][-1]["preserved"] = list(take["preserve"])
                 rebuild_guide(take,shot,outcome)
@@ -1468,6 +1480,8 @@ def apply_recheck(state,row,candidate,result,shot):
         item.pop(k,None)
     if item.get("deferred"):
         item["deferred"]["reason"] = result["evidence"]+" Next step: "+fix
+    if restage_repeated(state,shot,item,row.get("guide_sha256")):
+        return
     if (guide_failure(result) or repair_memory.rejected_opening(result)
             or result["checks"].get("screen_layout")=="uncertain"):
         rebuild_guide(item,shot,result)
@@ -1502,7 +1516,7 @@ def prepare_recovery(item,shot,project,index,state=None):
         item.pop("references",None)
     if str(item.get("repair","")).lower()=="none":
         item.pop("repair",None)
-    if scene.get("use")=="start" and scene.get("image") and not item.get("image") and not item.get("body_restage"):
+    if scene.get("use")=="start" and scene.get("image") and not item.get("image") and not item.get("body_restage") and not item.get("restage"):
         digest = scene["image"].get("sha256")
         if repair_memory.rejected_opening({"checks":item.get("motion_checks",{})}) or (state and digest and (
                 repair_memory.failed_guide(state,shot["id"],digest) or
@@ -1570,6 +1584,29 @@ def retry_strategy(family, number, checks):
     return timing
 
 
+def restage_repeated(state,shot,take,digest):
+    if (shot.get("relation")=="continue" or take.get("video_pass") or take.get("video")
+            or (take.get("image") and take["image"].get("sha256")!=digest)):
+        return False
+    pattern = repair_memory.repeated_setup(state,shot["id"],digest)
+    if not pattern:
+        return False
+    reason = "Rebuild the starting image after repeated " + ", ".join(pattern["faults"]) + " failures."
+    for row in state["reviews"]:
+        if row["id"]!=shot["id"]:
+            continue
+        if row.get("stage")=="image" and row.get("sha256")==digest and row.get("decision")=="pass":
+            row.setdefault("withdrawn",reason)
+        if row.get("sha256")==pattern["renders"][-1]:
+            row["applied_correction"]=reason+" "+" ".join(opening_review.cues(shot,pattern))
+    rebuild_guide(take,shot,{"checks":{},"correction":reason})
+    take.update(restage=pattern, source_revision="-restage-"+str(uuid.uuid4()),
+                preserve={k:v for k,v in take.get("preserve",{}).items() if k in ("light","air","mood")})
+    for field in ("motion_fix","repair"):
+        take.pop(field,None)
+    return True
+
+
 def rebuild_guide(take, shot, outcome):
     old = take.pop("image",{})
     refs = old.get("conditioning",{}).get("references",[])
@@ -1595,6 +1632,9 @@ def ending_direction(shot):
 
 
 def repair_direction(shot, outcome):
+    if any((k=="opening_pose" or k.startswith("opening_face_")) and v!="pass"
+           for k,v in outcome.get("checks",{}).items()) and outcome.get("correction"):
+        return outcome["correction"]
     if (outcome.get("frame_review") or {}).get("motion_uncertain"):
         return outcome["correction"]
     if (outcome.get("checks",{}).get("hand_continuity")=="fail" and outcome.get("correction")
@@ -1679,6 +1719,10 @@ def dark_transition(frames, direction):
 
 
 def check_take(engine, job, shot, project, take, family, previous):
+    if (family=="image" and take.get("restage") and take["image"]["sha256"]==take["restage"]["guide"]):
+        return {"decision":"repair","checks":{"opening_pose":"fail"},
+                "evidence":"This is the same starting image withdrawn after repeated failures.",
+                "correction":opening_review.cues(shot,take["restage"])[0]}
     candidates = take["video"]["review_frames"] if family=="video" else [take["image"]]
     scan = take["video"].get("frame_review",{}) if family=="video" else {}
     if scan and getattr(engine,"scans_every_frame",False) is True:
@@ -1857,6 +1901,8 @@ def check_take(engine, job, shot, project, take, family, previous):
         if comparison and comparison["decision"]!="pass":
             return comparison
     result = inspect(engine,job,images,spec,temporal)
+    if not temporal and result["decision"]=="pass" and hasattr(type(engine),"survey_opening"):
+        opening_review.check(engine,job,shot,assets,people,spec,take["image"],result)
     if comparison:
         result["checks"].update(comparison["checks"])
         result["findings"].update(comparison["findings"])

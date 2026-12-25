@@ -1,0 +1,87 @@
+import unittest
+from unittest.mock import Mock
+
+from studio import director, opening_review, repair_memory
+
+
+class OpeningTests(unittest.TestCase):
+    def setUp(self):
+        self.shot = dict(id="s", relation="new_scene", asset_ids=["a","b"],
+                         image_prompt="Ana reaches for the cup. Ben hands the cup to Ana.",
+                         motion_prompt="Ana reaches, then walks left.",
+                         incoming={"cast":["a","b"]},outgoing={"cast":["a","b"]})
+        self.assets = {k:dict(name=name,images=[dict(role="identity_photo",sha256=k)])
+                       for k,name in zip("ab",["Ana","Ben"])}
+        self.spec = {"face_references":["Ana","Ben"]}
+        self.face = dict(identity="same",geometry="natural",eyes="wide set",contour="oval chin",position="1")
+        self.pose = dict(readiness="ready",support="Ben holds cup",path="left exit free",possession="giver_only")
+
+    def review(self,*replies):
+        engine = Mock()
+        engine.survey_opening.side_effect = replies
+        result = dict(decision="pass",checks={"face_match":"pass"})
+        opening_review.check(engine,{},self.shot,self.assets,list(self.assets),self.spec,{},result)
+        self.calls = engine.survey_opening.call_args_list
+        return result
+
+    def test_each_person_has_a_separate_comparison(self):
+        result = self.review(self.face,dict(self.face,position="2",identity="different"),self.pose)
+        self.assertEqual([c.args[3][0][1]["sha256"] for c in self.calls[:2]],["a","b"])
+        self.assertEqual(result["decision"],"repair")
+        self.assertEqual(result["checks"]["opening_face_a"],"pass")
+        self.assertEqual(result["checks"]["opening_face_b"],"fail")
+        self.assertIn("Ben",director.repair_direction(self.shot,result))
+
+    def test_no_double_counting_or_missing_evidence(self):
+        for other in (self.face, dict(self.face,position="2",eyes="none")):
+            self.assertEqual(self.review(self.face,other,self.pose)["decision"],"uncertain")
+        self.assertEqual(self.review(self.face,dict(self.face,position="2"),self.pose)["decision"],"pass")
+
+    def test_visibility_and_pose(self):
+        self.spec["face_references"]=["Ana"]
+        for fault in (dict(readiness="blocked"),dict(possession="shared"),dict(possession="duplicate")):
+            result = self.review(self.face,dict(self.pose,**fault))
+            self.assertEqual(len(self.calls),2)
+            self.assertEqual(result["checks"]["opening_pose"],"fail")
+        self.spec["concealed_face"]=True
+        self.assertEqual(self.review(dict(self.pose,possession="unclear"))["decision"],"uncertain")
+        self.assertEqual(len(self.calls),1)
+
+    def test_intentional_shared_grip_and_overlap(self):
+        self.shot["image_prompt"]+=" Both already hold it."
+        self.assertFalse(opening_review.precontact(self.shot))
+        self.shot["relation"]="continue"
+        self.spec["concealed_face"]=True
+        self.assertEqual(self.review()["decision"],"pass")
+        self.assertFalse(self.calls)
+
+    def row(self,digest,issue="face_continuity",guide="still"):
+        return dict(id="s",stage="video",decision="repair",sha256=digest,guide_sha256=guide,checks={issue:"fail"})
+
+    def test_distinct_failures_on_exact_source(self):
+        first=self.row("a")
+        for other in (first, self.row("b",guide="other"), dict(self.row("b"),id="other"),
+                      dict(self.row("b"),decision="uncertain"), self.row("b","hand_continuity"),
+                      dict(self.row("b"),decision="pass"), self.row("b","camera_motion")):
+            self.assertFalse(repair_memory.repeated_setup({"reviews":[first,other]},"s","still"))
+        mixed = [first,self.row("b","hand_continuity"),self.row("c","action_completion")]
+        self.assertEqual(repair_memory.repeated_setup({"reviews":mixed},"s","still")["renders"],["a","b","c"])
+
+    def test_retire_on_recheck_without_resurrecting_the_guide(self):
+        rows = [dict(id="s",stage="image",sha256="still",decision="pass"), self.row("a"), self.row("b")]
+        take = dict(image_pass=True,image={"sha256":"still"},rejected={"sha256":"b"},audio="song",
+                    shooting_plan={"light":"soft","opening":"bad"},attempts={"video":2})
+        state = dict(reviews=rows,takes={"s":take})
+        self.assertFalse(director.restage_repeated(state,dict(self.shot,relation="continue"),take,"still"))
+        candidate=dict(take,video=take["rejected"])
+        director.apply_recheck(state,rows[-1],candidate,dict(decision="repair",checks={"face_continuity":"fail"},
+                               evidence="warped",correction="shift"),self.shot)
+        self.assertIn("withdrawn",rows[0])
+        self.assertNotIn("image_pass",take)
+        self.assertNotIn("image",take)
+        self.assertEqual(take["preserve"],{"light":"soft"})
+        self.assertEqual(take["attempts"]["video"],2)
+        self.assertEqual(take["audio"],"song")
+        self.assertIn("Ease head turns",opening_review.cues(self.shot,take["restage"])[1])
+        duplicate = dict(take,image={"sha256":"still"})
+        self.assertEqual(director.check_take(None,{},self.shot,{},duplicate,"image",None)["decision"],"repair")

@@ -116,6 +116,10 @@ Checkpoints and media live under the selected library. Keep the whole directory 
 
 Select **Preview starting image** on a linked video to inspect its guide, then **Back to video** to return at the same playback position. For older videos without a recorded link, search for the shot and select **Starting images** to browse the saved candidates.
 
+Before animation, the local Director compares each expected visible face in the opening with its own Bible reference. It checks the starting pose, prop ownership and space for the planned movement. Scripted concealment and continuous overlap frames retain their framing. An unclear comparison blocks approval. These are visual model judgments and can miss defects.
+
+Two confirmed failures of the same kind, or three across faces, contact and action, can retire a starting image. Only distinct video files made from that image count. The Director then separates gestures, replans the midpoint and keeps the shot timing. Linked continuations keep their actual overlap frames. Earlier clips and reviews stay available for comparison.
+
 During production, select a video in **Watch a take** and expand **Shooting plan**. The story and emotional beat come from the shot plan. Before rendering, the director uses the film look, scene reference, music timing, neighboring cuts and previous review to choose the camera angle and movement, screen direction, lighting, atmosphere, opening pose, performance and exit. A retake can change those choices. An authored starting image still supplies the first frame.
 
 Open **Production Bible addendum** to review the inferred set layout, discovered names and routes from starting mark to destination. These records live in this cut's checkpoint. They guide later shots and retries while the published cast and assets stay unchanged. An inferred position or description can be wrong. New character notes do not authorize changes to the cast.

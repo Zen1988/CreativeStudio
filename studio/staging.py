@@ -134,6 +134,10 @@ def context(state, index, directed, assets, take):
             data["prior_result"] = str(prior.get("evidence",""))[:300]
             for key in ("movement","exit"):
                 data["preserve"].pop(key,None)
+    if directed.get("opening_cue") or directed.get("sequence_cue"):
+        data["repair"] = " ".join(filter(None, [directed.get("opening_cue"),directed.get("sequence_cue"),data["repair"]]))
+    if take.get("restage"):
+        data["restage_motion"] = True
     data["production_bible"] = production_bible.context(state,index)
     if flow:
         data["single_take"] = flow

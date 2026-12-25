@@ -45,6 +45,30 @@ def rejected_opening(row):
     return any(checks.get(k)=="fail" for k in ("opening_contact","edit_entry"))
 
 
+def repeated_setup(state, key, digest):
+    """Count confirmed failures of distinct renders conditioned on this exact still."""
+    if not digest:
+        return None
+    groups = {"face":{"face_continuity","facial_naturalness","face_distortion","face_match","identity_drift"},
+              "contact":{"hand_continuity","hand_and_limb_integrity","opening_contact","grip"},
+              "action":{"action_completion","blocking","physical_logic"}}
+    strikes = []
+    for row in failures(state,key,"video"):
+        if (row.get("guide_sha256")!=digest or not row.get("sha256") or row.get("withdrawn")
+                or row.get("decision")!="repair"):
+            continue
+        failed = {k for k,v in row.get("checks",{}).items() if v=="fail"}
+        issues = {name for name,keys in groups.items() if failed & keys}
+        if issues:
+            strikes.append((row["sha256"],issues))
+    if len(strikes)<2:
+        return None
+    faults = set.union(*(issues for _,issues in strikes))
+    if len(strikes)==2 and not strikes[0][1].intersection(strikes[1][1]):
+        return None
+    return {"guide":digest, "faults":sorted(faults), "renders":[sha for sha,_ in strikes]}
+
+
 def failed_guide(state,key,digest):
     if not digest:
         return None
