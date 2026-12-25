@@ -1,7 +1,7 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from studio import director, opening_review, repair_memory
+from studio import director, opening_review, repair_memory, shot_conditioning, visual_review
 
 
 class OpeningTests(unittest.TestCase):
@@ -14,8 +14,10 @@ class OpeningTests(unittest.TestCase):
                        for k,name in zip("ab",["Ana","Ben"])}
         self.spec = {"face_references":["Ana","Ben"]}
         self.face = dict(identity="same",geometry="natural",eyes="wide set",contour="oval chin",position="1",
+                         gaze="motivated",target_evidence="eyes down at cup",integration="natural",light_evidence="soft left light on neck and cheek",
                          age="consistent",age_evidence="similar skin and contours",alignment="coherent")
         self.pose = dict(readiness="ready",support="Ben holds cup",path="left exit free",possession="giver_only",
+                         hand_pose="plausible",grip_evidence="neutral wrist, relaxed fingers",
                          receiver_fingers="visible_gap",other_faces="none_readable",background_detail="empty lane")
 
     def review(self,*replies):
@@ -43,7 +45,8 @@ class OpeningTests(unittest.TestCase):
         self.assets["a"]["images"].append(dict(role="full_body_front",sha256="body"))
         self.spec["face_references"]=["Ana"]
         face=dict(self.face,build="consistent",build_evidence="shoulders proportionate")
-        for fault in (dict(age="older"),dict(alignment="misaligned"),dict(build="different")):
+        for fault in (dict(age="older"),dict(alignment="misaligned"),dict(build="different"),
+                      dict(gaze="wrong_target"),dict(integration="composited")):
             self.assertEqual(self.review(dict(face,**fault),self.pose)["decision"],"repair")
             self.assertEqual(self.calls[0].args[3][1][1]["sha256"],"body")
         self.assertEqual(self.review(face,self.pose)["decision"],"pass")
@@ -64,10 +67,30 @@ class OpeningTests(unittest.TestCase):
         self.assertEqual(result["checks"]["incidental_face"],"fail")
         self.assertIn("customer",result["evidence"])
 
+    def test_bad_right_eye_and_impossible_hand_both_recorded(self):
+        self.spec["face_references"]=["Ana"]
+        eyes={"1":dict(left="natural",right="malformed",evidence="iris fused into eyelid")}
+        with patch.object(opening_review,"eye_details",return_value=[("Detail 1",{})]):
+            result=self.review(self.face,eyes,dict(self.pose,hand_pose="unnatural",grip_evidence="twisted wrist"))
+        self.assertEqual(result["checks"]["opening_eyes_1"],"fail")
+        self.assertEqual(result["checks"]["opening_grip"],"fail")
+        self.assertIn("right malformed",result["evidence"])
+        self.assertIn("twisted wrist",result["evidence"])
+
     def test_customer_rejection_survives_an_identical_rerender(self):
         take=dict(image={"sha256":"old"},rejected_portraits=["old"])
         result=director.check_take(None,{},self.shot,{},take,"image",None)
         self.assertEqual(result["checks"]["face_match"],"fail")
+
+    def test_height_gap_from_bible_and_unmeasurable_crops(self):
+        self.assets["a"].update(kind="character",description="成年助理，约 164 厘米。")
+        self.assets["b"].update(kind="character",description="Detective",design_spec={"height":"1.73 m"})
+        cue=shot_conditioning.relative_height(self.shot,self.assets)
+        self.assertIn("Ana 164 cm, Ben 173 cm (difference 9 cm)",cue)
+        self.assertTrue(visual_review.build_problem({"relative_height":"fail"}))
+        self.assertFalse(visual_review.build_problem({"relative_height":"not_applicable"}))
+        self.assets["b"].update(description="Holds a 110 cm umbrella",design_spec={})
+        self.assertFalse(shot_conditioning.relative_height(self.shot,self.assets))
 
     def test_intentional_shared_grip_and_overlap(self):
         self.shot["image_prompt"]+=" Both already hold it."

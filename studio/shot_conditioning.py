@@ -121,6 +121,47 @@ def build_profiles(shot, assets):
     return profiles
 
 
+def height_cm(asset):
+    """Use published stature only. Do not turn a prop measurement into a height."""
+    design=asset.get("design_spec") or {}
+    fields=[design.get("height_cm"),design.get("height"),design.get("body"),
+            asset.get("design_notes"),asset.get("description","").split(" Visible reference details")[0]]
+    for i,source in enumerate(fields):
+        text=str(source or "").strip()
+        if i<2 and re.fullmatch(r"\d{2,3}",text):
+            text+=" cm"
+        for part in re.split(r"[,，。;\n；]",text):
+            part=part.strip().rstrip(".")
+            value=re.search(r"(?<![\d.])(\d{2,3}(?:\.\d+)?|[012]\.\d+)\s*(cm\b|厘米|公分|米|m\b)",part,re.I)
+            if not value:
+                continue
+            if not (re.search(r"身高|\bheight\b|\btall\b",part,re.I) or
+                    re.fullmatch(r"(?:约|約|about|approximately|~|≈)?\s*",part[:value.start()],re.I)
+                    and not part[value.end():].strip()):
+                continue
+            cm=float(value[1])*(100 if value[2].lower() in ("m","米") else 1)
+            if 30<=cm<=270:
+                return round(cm,1)
+
+
+def relative_height(shot,assets):
+    cast=[]
+    for k in required_people(shot,assets):
+        if shot.get("face_policy",{}).get(k,{}).get("mode") in ("insert","mouth","out"):
+            continue
+        height=height_cm(assets[k])
+        if height:
+            cast.append((height,assets[k]["name"]))
+    if len(cast)<2:
+        return ""
+    cast.sort()
+    line=", ".join(f"{name} {height:g} cm" for height,name in cast)
+    if len(cast)==2:
+        line+=f" (difference {cast[1][0]-cast[0][0]:g} cm)"
+    return ("Bible standing heights at equal depth on level ground: "+line+". Maintain relative scale "
+            "through movement. Allow perspective, pose, footwear and elevation. Keep the scripted crop.")
+
+
 def build_direction(shot, assets):
     profiles = build_profiles(shot,assets)
     if not profiles:

@@ -82,7 +82,12 @@ def instruction(scan, legacy=False):
                      "mouth and jaw in EVERY frame, especially on emergence from behind a foreground object. "
                      "Use visible for readable features including profile, obscured for hidden, back or absent, "
                      "distorted for sliding eyes, stretched jaw, melting or altered geometry, unclear for doubtful "
-                     "visible features. A blink or a turn alone is normal. Cite the actor and frame of any distortion. ")
+                     "visible features. Inspect both pupils for divergent gaze and edges for facial layers sliding "
+                     "over the jaw, hairline or neck. A blink or a turn alone is normal. Cite the actor and frame of any distortion. ")
+    if spec.get("relative_height"):
+        guidance += ("Track relative standing height in every comparable frame. Use issue=anatomy for "
+                     "visible scale jumps or a reversed standing-height gap at the same depth and stance. "
+                     "Cite the ground and a stable landmark. A cropped or nearer head alone is insufficient. ")
     if spec.get("incidental_faces"):
         guidance += ("For other_faces inspect ALL remaining people, including customers, walk-ons and the distant "
                      "background. Report the worst visible face in each frame. Size alone never excuses a visible "

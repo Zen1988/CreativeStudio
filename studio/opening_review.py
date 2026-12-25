@@ -1,7 +1,9 @@
 """Check the actual starting still before investing in motion."""
+import io
+import math
 import re
 
-from . import frame_review, shot_conditioning
+from . import frame_review, media, shot_conditioning, wrist_pose
 
 
 def precontact(shot):
@@ -19,12 +21,14 @@ def cues(shot, restage=None):
     opening, motion = [], []
     if precontact(shot):
         opening.append("Before contact, the giver alone supports the object. Leave a small visible gap to the receiver's open fingers.")
+        opening.append("Unless directed elsewhere, both participants watch the exchange point. Let head angle follow their eyes.")
         motion.append("Reach, secure the grip, then release the giver's fingers before departure.")
     if restage:
         opening.append("Stagger the subjects in depth within the scripted framing. Separate active contours from foreground edges.")
         motion.append("Time the main action first. Stagger gestures and turns, keeping the same screen direction and exit timing.")
         if "face" in restage["faults"]:
             opening.append("Keep each permitted facial outline clear of other heads and moving obstructions.")
+            opening.append("Use the portrait for likeness only. Relight the face with the neck and hair. Aim both pupils at the scene target.")
             motion.append("Ease head turns separately from foreground crossings.")
         if "contact" in restage["faults"]:
             opening.append("Show distinct supporting hands connected to their own sleeves within the crop.")
@@ -49,6 +53,65 @@ def _portrait(asset):
     return next((r for r in pictures if r.get("role") not in ("full_body_back", "silhouette_profile")), None)
 
 
+def eye_details(engine,job,image):
+    """Optional local landmarks locate crops only. Never infer a defect from a missed detection."""
+    from PIL import Image
+    if not hasattr(type(engine),"directory") or not image.get("path"):
+        return []
+    try:
+        detect=wrist_pose.load_people()
+    except (ImportError,OSError,RuntimeError):
+        return []
+    if not detect:
+        return []
+    with Image.open(media.verify(image)) as source:
+        frame=source.convert("RGB")
+    boxes=[]
+    for body in detect(dict(width=frame.width,height=frame.height),frame.tobytes()):
+        a,b=body["points"][1:3]
+        distance=math.dist(a,b)
+        if min(body["scores"][1:3])<3 or distance<12:
+            continue
+        x,y=(a[0]+b[0])/2,(a[1]+b[1])/2
+        radius=distance*1.65
+        boxes.append((max(0,int(x-radius)),max(0,int(y-radius*.6)),
+                      min(frame.width,int(x+radius)),min(frame.height,int(y+radius*.6))))
+    details=[]
+    for i,box in enumerate(sorted(boxes),1):
+        detail=frame.crop(box)
+        scale=min(4,max(1,560//detail.width))
+        buf=io.BytesIO()
+        detail.resize((detail.width*scale,detail.height*scale),Image.Resampling.BICUBIC).save(buf,"PNG")
+        details.append((f"Detail {i} at x={box[0]}..{box[2]}",media.save_bytes(engine.directory(job),buf.getvalue(),".png",f"eyes_{i}.png")))
+    return details
+
+
+def check_eyes(engine,job,image,result,fixes):
+    details=eye_details(engine,job,image)
+    if not details:
+        return
+    pair=frame_review.obj(dict(left=_enum("natural","malformed","obscured"),
+                               right=_enum("natural","malformed","obscured"),
+                               evidence={"type":"string","minLength":1,"maxLength":200}))
+    fields={str(i):pair for i in range(1,len(details)+1)}
+    prompt=("Inspect each numbered eye detail independently, left and right as seen on screen. "
+            "Trace iris rim, pupil, sclera boundary and lid for each eye. Look for a split or missing pupil, "
+            "an iris fused into a corner or an opaque artificial patch. Allow normal side gaze, reflections, "
+            "profile, eyelid cover and soft focus. Obscured means no readable eye. Cite the individual features. "
+            "Details are magnified from the same opening. Do not judge scale or sharpness from zoom alone.")
+    observations=engine.survey_opening(job,prompt,frame_review.obj(fields),details)
+    for i,obs in observations.items():
+        label="opening_eyes_"+i
+        states=(obs.get("left"),obs.get("right"))
+        verdict="fail" if "malformed" in states else "pass"
+        if verdict=="pass" and ("unclear" in states or not _evidence(obs.get("evidence"))):
+            verdict="uncertain"
+        result["checks"][label]=verdict
+        result["findings"][label]=f"{details[int(i)-1][0]} · left {states[0]}, right {states[1]}. {obs.get('evidence')}"
+        if verdict!="pass":
+            fixes.append("Keep a clean iris boundary and single pupil in each visible eye. Turn the head toward the target with a relaxed gaze.")
+
+
 def check(engine, job, shot, assets, people, spec, image, result):
     """Each comparison has just one reference. A group verdict cannot mask a mismatch."""
     incoming = set(shot["incoming"]["cast"])
@@ -71,6 +134,8 @@ def check(engine, job, shot, assets, people, spec, image, result):
         pictures=[("Bible portrait of "+name,portrait)]
         fields = dict(identity=_enum("same","different"), geometry=_enum("natural","distorted"),
                       alignment=_enum("coherent","misaligned","one_visible"),
+                      gaze=_enum("motivated","wrong_target","no_target"),target_evidence=text,
+                      integration=_enum("natural","composited"),light_evidence=text,
                       age=_enum("consistent","older","younger"),eyes=text,contour=text,age_evidence=text)
         if body:
             pictures.append(("Bible build of the same performer",body))
@@ -80,7 +145,15 @@ def check(engine, job, shot, assets, people, spec, image, result):
         prompt = (
             f"Find {name} in the opening by their scripted position and clothing, then compare only that person "
             "to the separate Bible portrait. Report candidate eye spacing and shape, jaw and cheek contour. "
-            "Check the pupils together, gaze alignment and eyelid symmetry through glasses. One_visible is for "
+            "Describe each visible eye separately, including iris edges, pupil and lid. Report the actual target "
+            "from head direction, both irises, eye whites and eyelids BEFORE comparing "
+            "with the intended target. Inspect mismatched pupils, doubled glints and vacant or divergent gaze "
+            "even when identity matches. A portrait's eyeline is not an acting instruction. During a handoff "
+            "the participants normally attend to the object or each other. Honor explicit distractions and camera "
+            "looks. Use wrong_target for a visibly unrelated stare, no_target only for unconstrained actors. "
+            "Check for a pasted face: compare direction and softness of light, texture and focus across hairline, "
+            "jaw, ear and neck. Cite a visible seam or inconsistent shading before calling it composited. "
+            "Allow glasses, shadows and intentional stylization. One_visible is for "
             "a true profile or occlusion. Compare apparent age to the portrait and script using several features, "
             "allowing side light, expression and stubble. Where a body reference is supplied compare visible shoulder "
             "width, neck, upper arm and torso relative to head size. Account for foreshortening, reaching and loose "
@@ -93,17 +166,20 @@ def check(engine, job, shot, assets, people, spec, image, result):
                                     [*pictures,("Opening",image)])
         verdict = "uncertain"
         if (obs.get("identity")=="different" or obs.get("geometry")=="distorted"
+                or obs.get("integration")=="composited" or obs.get("gaze")=="wrong_target"
                 or obs.get("alignment")=="misaligned" or obs.get("age") in ("older","younger")
                 or obs.get("build")=="different"):
             verdict = "fail"
         elif (obs.get("identity")=="same" and obs.get("geometry")=="natural"
               and obs.get("alignment") in ("coherent","one_visible") and obs.get("age")=="consistent"
-              and all(_evidence(obs.get(k)) for k in ("eyes","contour","age_evidence"))
+              and obs.get("integration")=="natural" and obs.get("gaze") in ("motivated","no_target")
+              and all(_evidence(obs.get(k)) for k in ("eyes","contour","age_evidence","target_evidence","light_evidence"))
               and (not body or (obs.get("build") in ("consistent","outside_crop") and _evidence(obs.get("build_evidence"))))):
             verdict = "pass"
         label = "opening_face_"+key
         findings[label] = f"{name} · {obs.get('identity')}, {obs.get('geometry')}. {obs.get('eyes')} {obs.get('contour')}"
         findings[label] += f" Gaze {obs.get('alignment')}. Age {obs.get('age')}. {obs.get('age_evidence')}"
+        findings[label] += f" Target {obs.get('gaze')}: {obs.get('target_evidence')}. Lighting {obs.get('integration')}: {obs.get('light_evidence')}."
         if body:
             findings[label] += f" Build {obs.get('build')}. {obs.get('build_evidence')}"
         if len(actors)>1:
@@ -118,11 +194,15 @@ def check(engine, job, shot, assets, people, spec, image, result):
                 slots[slot] = label
         checks[label] = verdict
         if verdict!="pass":
-            fixes.append(f"Match {name}'s Bible age, eyes, cheeks and jaw. Align the pupils on one gaze target.")
+            fixes.append(f"Match {name}'s Bible age, eyes, cheeks and jaw. Aim both pupils together along the scripted eyeline.")
+            if obs.get("integration")!="natural":
+                fixes.append(f"Relight {name}'s face, ears and neck together, with continuous texture and focus across the jaw.")
             if body and obs.get("build") not in ("consistent","outside_crop"):
                 fixes.append(f"Restore {name}'s shoulder width and torso proportions from the full-body reference.")
     if fixes:
         checks["face_match"] = "fail" if any(checks.get("opening_face_"+k)=="fail" for k in actors) else "uncertain"
+    if actors:
+        check_eyes(engine,job,image,result,fixes)
 
     if shot.get("relation")!="continue" and shot.get("motion_prompt","").strip():
         fields = dict(readiness=_enum("ready","blocked"), support=text, path=text,
@@ -130,12 +210,18 @@ def check(engine, job, shot, assets, people, spec, image, result):
         if precontact(shot):
             fields["possession"] = _enum("giver_only","shared","receiver_only","duplicate")
             fields["receiver_fingers"] = _enum("visible_gap","touching")
+        if shot_conditioning.handoff(shot):
+            fields["hand_pose"] = _enum("plausible","unnatural","outside_crop")
+            fields["grip_evidence"] = text
         prompt = (
             "Observe the still first. Describe current pose, hand occupancy and physical support, then the available "
             "path and actual screen-facing direction relative to the planned movement. If asked, classify possession "
             "at this instant and inspect the receiver's fingertips separately. Touching includes contact with a handle "
             "even when the giver alone bears the weight. Visible_gap requires open space between fingers and object. "
-            "Judge whether the opening permits the scripted action without a reset, teleport, duplicate prop or "
+            "For a transfer trace sleeve, wrist, palm, thumb and individual fingers to the rim, handle or base. "
+            "Check wrist angle, palm orientation, distinct digits and a feasible closing path for a secure grip. "
+            "Reject fused fingertips, a twisted wrist or fingers passing through the object. An open hand before "
+            "contact is valid. Judge whether the opening permits the scripted action without a reset, teleport, duplicate prop or "
             "unplanned reversal. Allow scripted pivots, static poses and offscreen destinations. Do not require "
             "future movement or parts outside the crop. Inspect background people separately. For other_faces "
             "report the worst readable face outside the main cast, even a small one. Cite its location and "
@@ -156,6 +242,13 @@ def check(engine, job, shot, assets, people, spec, image, result):
         findings["opening_pose"] = " ".join(str(obs[k]) for k in ("readiness","support","path","possession","receiver_fingers") if k in obs)
         if verdict!="pass":
             fixes.append((cues(shot)[0]+" Set the initial support, free the acting limb and leave a clear route along the scripted axis.").strip())
+        if "hand_pose" in fields:
+            hand=obs.get("hand_pose")
+            checks["opening_grip"]=("fail" if hand=="unnatural" else "pass" if hand in ("plausible","outside_crop")
+                                    and _evidence(obs.get("grip_evidence")) else "uncertain")
+            findings["opening_grip"]=str(obs.get("grip_evidence") or "Unable to verify the receiving hand.")
+            if checks["opening_grip"]!="pass":
+                fixes.append("Keep the reaching wrist neutral in line with the forearm, thumb opposed to gently curved separate fingers.")
         background = obs.get("other_faces")
         if background not in ("natural","none_readable") or (background=="natural" and not _evidence(obs.get("background_detail"))):
             from .face_tracking import EXTRA_FIX

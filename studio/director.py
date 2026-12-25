@@ -174,6 +174,9 @@ def inspect(engine, job, images, description, temporal=False):
     values = dict(values)
     evidence = str(response["evidence"])
     for key in rules:
+        if (key=="relative_height" and values[key]=="not_applicable"
+                and str(findings.get(key) or "").strip().lower() not in ("","none","n/a","not_applicable")):
+            continue
         if key=="face_match" and description.get("concealed_face") and values[key]=="not_applicable":
             continue
         critical.append(key)
@@ -564,6 +567,9 @@ def scan_take(engine,job,project,index,take,previous=None,recheck=False):
             "cast":[assets[k]["name"] for k in dict.fromkeys(shot["incoming"]["cast"]+shot["outgoing"]["cast"])],
             "visibility":face_visibility.direction(policy,True),"physical":physical,
             "hands":hand_plan(shot,assets,physical,previous),"incidental_faces":True}
+    height=shot_conditioning.relative_height({**shot,"face_policy":policy},assets)
+    if height:
+        spec["relative_height"]=height
     tracks={k:assets[k]["name"] for k in people if assets[k].get("images")
             and assets[k].get("form")!="shadow"
             and not (k in policy and face_visibility.stage(policy[k],True) in face_visibility.CONCEALED)}
@@ -1103,6 +1109,10 @@ def run(studio, job):
             approved = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
             people = shot_conditioning.required_people(shot,approved)
             directed["face_policy"] = face_visibility.resolve(shot,approved,people,scene,project,index)
+            height=shot_conditioning.relative_height(directed,approved)
+            if height:
+                directed["opening_cue"]=(height+" "+directed["opening_cue"]).strip()
+                directed["sequence_cue"]=(height+" "+directed["sequence_cue"]).strip()
             if family=="image" and (take.get("rejected_portraits") or "face" in (take.get("restage") or {}).get("faults",[])):
                 profiles=shot_conditioning.build_profiles(shot,approved)
                 cast=[]
@@ -1681,6 +1691,8 @@ def repair_direction(shot, outcome):
 
 
 def primary_correction(shot,outcome):
+    if outcome.get("checks",{}).get("relative_height") in ("fail","uncertain"):
+        return "Maintain the Bible height gap at matching depth. Anchor both performers to the same ground plane and stable set landmarks."
     if any((k=="opening_pose" or k.startswith("opening_face_")) and v!="pass"
            for k,v in outcome.get("checks",{}).items()) and outcome.get("correction"):
         return outcome["correction"]
@@ -1915,6 +1927,9 @@ def check_take(engine, job, shot, project, take, family, previous):
     spec["body_restage"] = shot_conditioning.restage_body(shot,assets)
     spec["concealed_face"] = not spec["face_references"] if policy else visual_review.hidden_face(shot)
     spec["build_references"] = shot_conditioning.build_profiles(shot,assets)
+    height=shot_conditioning.relative_height(shot,assets)
+    if height:
+        spec["relative_height"]=height
     spec["required_animals"] = [assets[key]["name"] for key in subjects if key not in people]
     if spec["required_animals"]:
         spec["animal_profiles"] = visual_review.animal_profiles(shot, assets)

@@ -192,6 +192,12 @@ def instructions(spec, temporal):
                 "(unless justified by a scripted special angle), or any conflicting build. "
                 "Compare heights only at matching depth and stance. Never infer height in cm from a crop. "
                 "For an intentional insert assess visible anatomy only.")
+        if spec.get("relative_height"):
+            rules["relative_height"]=(
+                spec["relative_height"]+" Compare the named people in comparable views. "
+                "Cite feet, ground plane, stance and a shared landmark. Reject clear equalization of a substantial "
+                "height gap, reversal or growth during motion at unchanged depth. Never measure cm from pixels. "
+                "When depth, cropping or pose precludes comparison, report not_applicable and explain why.")
         if spec.get("face_references"):
             rules["face_match"] = (
                 "Compare EACH visible face directly to its named original Bible portrait/reference, never just the "
@@ -257,8 +263,9 @@ def instructions(spec, temporal):
 
 
 def build_problem(checks):
-    return any(value!="pass" for key,value in checks.items()
-               if key in ("proportions","build_match","set_scale") or key.startswith("build_match_"))
+    return checks.get("relative_height") in ("fail","uncertain") or any(
+        value!="pass" for key,value in checks.items()
+        if key in ("proportions","build_match","set_scale") or key.startswith("build_match_"))
 
 
 def ground_cues(text):

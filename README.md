@@ -122,6 +122,8 @@ Two confirmed failures of the same kind, or three across faces, contact and acti
 
 Video review scans every frame for readable background faces, including small ones. It revisits suspected defects with adjacent frames at source resolution. For named performers, separate portrait comparisons use selected frames around motion, obstructions and detected problems. They continue after another actor or a hand movement fails review, so the next repair can address multiple defects together.
 
+For recurring performers, supply a portrait, a full-body view and a height such as `height: 173 cm` in each character Bible. The Director compares apparent age, gaze and visible build. When multiple heights are available, it carries the scale relationship into the staging, image and video prompts. Height comparisons need comparable depth, footing and posture. A cropped view alone cannot establish a height mismatch.
+
 During production, select a video in **Watch a take** and expand **Shooting plan**. The story and emotional beat come from the shot plan. Before rendering, the director uses the film look, scene reference, music timing, neighboring cuts and previous review to choose the camera angle and movement, screen direction, lighting, atmosphere, opening pose, performance and exit. A retake can change those choices. An authored starting image still supplies the first frame.
 
 Open **Production Bible addendum** to review the inferred set layout, discovered names and routes from starting mark to destination. These records live in this cut's checkpoint. They guide later shots and retries while the published cast and assets stay unchanged. An inferred position or description can be wrong. New character notes do not authorize changes to the cast.
