@@ -48,6 +48,8 @@ class ContinuityRechecks(unittest.TestCase):
         self.assertIn("white shirt",question)
         self.assertIn("separate similar items",question)
         self.assertIn("last visible moment",question)
+        self.assertNotIn("load-bearing",question)
+        self.assertNotIn("black suit",question)
         self.assertIn("wearer",schema["properties"]["g"]["properties"])
         report={"g":dict(wearer="a",support="worn",evidence="Frames stay on Lin's nose.")}
         self.assertEqual(logic.verify(plan,report,2,True)[0],"pass")
@@ -72,6 +74,7 @@ class ContinuityRechecks(unittest.TestCase):
         whole=dict(item_0="A",item_1="B",evidence="Torso left, cup right.")
         self.assertIsNone(cuts.confirm_layout(targets,crop,whole))
         self.assertEqual(cuts.confirm_layout(targets,crop,dict(whole,item_0="B"))["decision"],"repair")
+        self.assertEqual(cuts.confirm_layout(targets,crop,dict(whole,item_1="A"))["decision"],"uncertain")
         self.assertEqual(cuts.confirm_layout(targets,crop,{})["decision"],"uncertain")
 
     def test_invented_impact_invalidates_cached_join(self):

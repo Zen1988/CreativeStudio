@@ -295,7 +295,18 @@ def confirm_layout(targets,observed,whole):
         return layout_failure(targets,{})
     # The full frame preserves the axis. If the crop was wrong, the independent
     # shot supervisor must still check layout with the Bible references.
-    return layout_failure(targets,whole)
+    result = layout_failure(targets,whole)
+    if result and result["decision"]=="repair":
+        # A second reading can fix the actor but introduce a new, conflicting
+        # prop location. Do not feed a reversal into the next prompt on one vote.
+        names = [name for i,(name,side) in enumerate(targets.items())
+                 if whole.get(f"item_{i}")==("B" if side=="left" else "A")]
+        if not any(observed.get(f"item_{i}")==whole.get(f"item_{i}")
+                   for i,name in enumerate(targets) if name in names):
+            result.update(decision="uncertain",checks={"screen_layout":"uncertain"},
+                          evidence="Conflicting crop and full-frame positions for "+", ".join(names)+
+                                   ". Check for extra copies. "+str(whole["evidence"])[:250])
+    return result
 
 
 def layout_cue(shot,cue):

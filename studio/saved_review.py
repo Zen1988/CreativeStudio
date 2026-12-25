@@ -5,11 +5,14 @@ from pathlib import Path
 from . import edit_continuity, media, staging
 
 
-REVIEW_VERSION = 4
+REVIEW_VERSION = 5
 
 
 def reviewed(row):
     version = row.get("review_version",0)
+    if version==4:
+        return not ("Unverified wearer of " in (row.get("evidence") or "")
+                    or row.get("checks",{}).get("screen_layout")=="fail")
     if version==3:
         # Revisit only the old ambiguous wearer, grip or position findings.
         checks = row.get("checks",{})
@@ -51,7 +54,7 @@ def current_rejects(state):
                 or (stage=="video" and (not row.get("guide_sha256") or rejected.get("context_frames")
                     or (take.get("image") and take["image"]["sha256"]!=row["guide_sha256"])))):
             continue
-        priority = row.get("review_version")==3 or any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
+        priority = row.get("review_version") in (3,4) or any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
                        ("hand_continuity","opening_contact","screen_layout"))
         candidates.append((not priority,stage!="image",i,row))
     for _,_,index,row in sorted(candidates):

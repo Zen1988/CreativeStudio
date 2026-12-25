@@ -319,14 +319,23 @@ def survey(plan, count, temporal):
         "For ending compare feet, stride and position relative to the ground across the final samples. "
         "A lifted foot or ongoing step means moving. Require a settled stance for planted. "
         "For a door compare the actual gap between its edges from first to last. Report final sharpness of foreground hand and wood. ")
+    if not targets:
+        question = f"Inspect these {count} images in order. "
+        if temporal and plan["stop"]:
+            question += "Compare feet and ground landmarks. Require a settled stance for planted. "
+        if temporal and plan.get("door"):
+            question += "Compare the actual door gap and report final foreground sharpness. "
     for key,rule in plan.get("worn",{}).items():
         actor = rule["wearer"]
+        question += f" Inspect the wearable {rule['name']} ({key}). "
         if actor:
-            question += (f" Track only {actor} ({plan['actors'].get(actor,'')}) for {key}, "
-                         f"using hair and outfit to distinguish the cast: {plan.get('appearance',{})}. "
+            question += (f" Track only {actor} ({plan['actors'].get(actor,'')}) "
+                         f"by hair and outfit: {plan.get('appearance',{}).get(actor,{})}. "
                          "Other actors may already wear separate similar items. Their own items provide no "
                          "evidence of a handoff. If this person exits, judge through the last visible moment. "
                          "Cite the visible wearer, appearance and contact. Mark missing if the target lacks the item.")
+        else:
+            question += f" Identify the wearer in this cast: {plan['actors']}. "
         fields[key]=obj({"evidence":evidence,"wearer":choice(*plan["actors"],"none","unclear"),
                          "support":choice("worn","removed","transferred","missing","unclear")})
         question += (f" For {key} ({rule['name']}) identify the wearer and trace support on the body. "
@@ -350,7 +359,7 @@ def survey(plan, count, temporal):
                          "If asked about edge motion identify a fixed feature that becomes shaded or lit as the contour "
                          "changes before the flash. Global fading is static.")
     if plan.get("tether"):
-        question = (question if targets or plan.get("door") or plan.get("wall") or plan.get("stop") else "")
+        question = (question if targets or plan.get("worn") or plan.get("door") or plan.get("wall") or plan.get("stop") else "")
         question += (" Trace the chain or leash in each candidate separately. Name the visible fastener at the animal, "
                      "follow every link across the gap and locate the final link and its support. Give both screen positions. "
                      "A line crossing a post or trailing offscreen is not attached. Use offscreen if it leaves the frame. "
