@@ -44,6 +44,56 @@ class RetakeTests(unittest.TestCase):
         self.assertTrue(item["fresh"])
         self.assertNotIn("image",item)
 
+    def test_recheck_does_not_restore_an_opening_that_still_fails(self):
+        self.shot["image_prompt"]="POV close-up of the right hand."
+        row=dict(id="a",stage="video",sha256="take",guide_sha256="guide",decision="repair")
+        self.state["reviews"]=[row]
+        item=self.state["takes"]["a"]
+        item.update(rejected={"sha256":"take"},blocking={"opening":"old"})
+        scene={"use":"start","image":{"path":"a","sha256":"guide"}}
+        candidate=dict(image=scene["image"],image_pass=True,video=item["rejected"])
+        outcome=dict(decision="repair",checks=dict(opening_contact="fail",hand_continuity="fail"),
+                     evidence="Wrong wrist at frame one.",
+                     correction="Right hand. Show the connected wrist, elbow and shoulder through the motion.")
+        director.apply_recheck(self.state,row,candidate,outcome,self.shot)
+        self.assertTrue(item["fresh"])
+        self.assertNotIn("image",item)
+        self.assertNotIn("blocking",item)
+        self.assertNotIn("shoulder",item["repair"])
+        project={"bible":{"scenes":{"1":scene}},"assets":{"role":{"approved":{}}}}
+        director.prepare_recovery(item,self.shot,project,0,self.state)
+        self.assertNotIn("image",item)
+        self.assertEqual(scene["image"]["sha256"],"guide")
+        self.assertEqual(repair_memory.treatment(self.state,self.shot,"image")["focus"],"hands")
+        scene["image"]={"path":"b","sha256":"other"}
+        director.prepare_recovery(item,self.shot,project,0,self.state)
+        self.assertNotIn("image",item)
+
+    def test_old_guide_link_ends_at_script_change(self):
+        self.state["reviews"]=[dict(id="a",stage="image",sha256="guide",decision="pass"),
+                               dict(id="a",stage="video",sha256="take",decision="repair",
+                                    checks=dict(opening_contact="fail"))]
+        self.assertTrue(repair_memory.failed_guide(self.state,"a","guide"))
+        self.state["reviews"][-1]["superseded_by_split"]=True
+        self.assertFalse(repair_memory.failed_guide(self.state,"a","guide"))
+
+    def test_late_switch_keeps_opening_and_preserves_face_safeguard(self):
+        row=dict(id="a",stage="video",sha256="one",guide_sha256="guide",decision="repair",
+                 checks=dict(hand_continuity="fail"))
+        self.state["reviews"]=[row]
+        first=repair_memory.treatment(self.state,self.shot,"video")
+        self.state["reviews"] += [dict(row,sha256="two",checks=dict(face_continuity="fail")),
+                                  dict(row,sha256="three")]
+        second=repair_memory.treatment(self.state,self.shot,"video")
+        self.assertNotEqual(first["cue"],second["cue"])
+        self.assertEqual(second["occurrences"],2)
+        self.assertIn("facial",second["cue"])
+        self.assertNotIn("transfer",second["cue"])
+        self.assertFalse(repair_memory.failed_guide(self.state,"a","guide"))
+        self.assertFalse(repair_memory.treatment(self.state,self.shot,"image"))
+        self.state["reviews"].append(dict(row,decision="pass"))
+        self.assertFalse(repair_memory.treatment(self.state,self.shot,"video"))
+
     def test_batch_adapts_saved_rejections_before_render(self):
         with tempfile.TemporaryDirectory() as root:
             engine = RefiningDirectorEngine(root)

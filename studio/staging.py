@@ -126,6 +126,8 @@ def context(state, index, directed, assets, take):
     flow = take_flow.direction(state,index)
     if prior:
         bad = repair_memory.faults(prior)
+        if directed.get("retake"):
+            data["repair"]=(directed["retake"]["cue"]+" "+data["repair"]).strip()
         if bad & {"action_completion","action","edit_exit","blocking","continuity","physical_logic"}:
             data["restage_motion"] = True
             data["prior_motion"] = (prior.get("blocking") or {}).get("movement","")[:240]

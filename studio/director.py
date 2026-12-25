@@ -916,6 +916,18 @@ def run(studio, job):
                 advance()
             if take.get("pending_recovery"):
                 family = "planner"
+                # A previous release may already have queued the Bible still for re-use.
+                # Leave it in the Bible as a reference, and render a corrected opening.
+                bible_still=bible.scene_for(project,index).get("image") or {}
+                if (shot["relation"]!="continue" and not take.get("image_pass") and not take.get("video")
+                        and bible_still.get("sha256") and bible_still["sha256"]==(take.get("image") or {}).get("sha256")
+                        and repair_memory.rejected_opening({"checks":take.get("motion_checks",{})})):
+                    failed=repair_memory.failures(state,target,"video")
+                    if failed and repair_memory.rejected_opening(failed[-1]):
+                        rebuild_guide(take,shot,failed[-1])
+                        take["motion_fix"]=take["repair"]
+                        take["source_revision"]="-restage-"+failed[-1]["sha256"][:16]
+                        advance()
                 assets = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]
                           if project["assets"].get(k,{}).get("approved")}
                 diagnosis = plan_doctor.diagnose_failures(state,index,assets,take["pending_recovery"])
@@ -948,6 +960,15 @@ def run(studio, job):
             stage = f"{target} · "+("automatic repair · " if recovery else "")
             number = attempt+1+(3 if recovery else 0)
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
+            if (family=="video" and shot["relation"]!="continue" and not take.get("video")
+                    and not any(t.get("after_step") for t in state["takes"].values()) and not job.get("remote_id")
+                    and (previous_failure:=repair_memory.failed_guide(state,target,(take.get("image") or {}).get("sha256")))
+                    and not (engine.directory(node)/"graph.json").exists()):
+                # Older saved rechecks could put the failed opening straight back.
+                rebuild_guide(take,shot,previous_failure)
+                take["motion_fix"]=take["repair"]
+                take["source_revision"]="-restage-"+previous_failure["sha256"][:16]
+                advance()
             if (getattr(engine,"plans_edits",False) is True and not take.get(family)
                     and not (engine.directory(node)/"graph.json").exists()):
                 plans = state.setdefault("edit_plans",{})
@@ -975,6 +996,9 @@ def run(studio, job):
                         advance()
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
+            retake_plan=repair_memory.treatment(state,shot,family)
+            if retake_plan:
+                directed["retake"]=retake_plan
             flow = take_flow.direction(state,index)
             if flow:
                 directed["motion_prompt"] = directed["motion_prompt"].replace(take_flow.OLD,take_flow.CARRY)
@@ -1115,6 +1139,11 @@ def run(studio, job):
                 route = production_bible.cue(production_bible.context(state,index),True)
                 if route:
                     directed["caption"] += " "+route
+            if retake_plan:
+                cue=retake_plan["cue"]
+                if family=="image":
+                    directed["image_prompt"]=cue+"\n"+directed["image_prompt"]
+                directed["repair_notes"]=(cue+" "+directed["repair_notes"]).strip()
             shot_conditioning.check_framing(directed, approved)
             if family=="video" and (projection or shot_conditioning.handoff(shot) or shot_conditioning.required_people(shot,approved)
                                     or shot_conditioning.camera_approach(shot["motion_prompt"]) or directed["physical_plan"].get("door")
@@ -1181,6 +1210,7 @@ def run(studio, job):
                                      "blocking":take.get("shooting_plan") or take.get("blocking"),
                                      "caption":take[family].get("render_prompt",""),
                                      "render_correction":directed.get("repair_notes",""),
+                                     "retake":retake_plan,
                                      "guide_sha256":(take.get("image") or {}).get("sha256"),
                                      "references":take.get("references",[]),
                                      "sha256":take[family]["sha256"], **outcome})
@@ -1215,7 +1245,7 @@ def run(studio, job):
             take["fresh"] = True
             bad_frame = (shot_conditioning.surface_insert(shot) and outcome["checks"].get("framing")=="fail")
             bad_cast = guide_failure(outcome) and not shot_conditioning.empty_cast(shot)
-            bad_opening = any(outcome["checks"].get(k)=="fail" for k in ("opening_contact","edit_entry"))
+            bad_opening = repair_memory.rejected_opening(outcome)
             if family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast or bad_opening):
                 take["preserve"].pop("opening",None)
                 state["reviews"][-1]["preserved"] = list(take["preserve"])
@@ -1402,8 +1432,10 @@ def apply_recheck(state,row,candidate,result,shot):
         item.pop(k,None)
     if item.get("deferred"):
         item["deferred"]["reason"] = result["evidence"]+" Next step: "+fix
-    if guide_failure(result) or result["checks"].get("edit_entry")=="fail" or result["checks"].get("screen_layout")=="uncertain":
+    if (guide_failure(result) or repair_memory.rejected_opening(result)
+            or result["checks"].get("screen_layout")=="uncertain"):
         rebuild_guide(item,shot,result)
+        row["applied_correction"]="Rebuild the starting image. "+item["repair"]
         item["source_revision"]="-recheck-"+row["sha256"][:16]
     elif candidate.get("image_pass") and not item.get("image"):
         item.update(image=candidate["image"],image_pass=True,references=candidate.get("references",[]))
@@ -1436,7 +1468,9 @@ def prepare_recovery(item,shot,project,index,state=None):
         item.pop("repair",None)
     if scene.get("use")=="start" and scene.get("image") and not item.get("image") and not item.get("body_restage"):
         digest = scene["image"].get("sha256")
-        if state and digest and any(r.get("sha256")==digest for r in repair_memory.failures(state,shot["id"],"image")):
+        if repair_memory.rejected_opening({"checks":item.get("motion_checks",{})}) or (state and digest and (
+                repair_memory.failed_guide(state,shot["id"],digest) or
+                any(r.get("sha256")==digest for r in repair_memory.failures(state,shot["id"],"image")))):
             item["fresh"] = True
             return
         # Re-check the supplied opening under the current rules. A reference
@@ -1505,8 +1539,9 @@ def rebuild_guide(take, shot, outcome):
     refs = old.get("conditioning",{}).get("references",[])
     take["simplify_cast"] = (outcome.get("checks",{}).get("cast")=="fail"
                              and (take.get("simplify_cast") or len(refs)>len(shot["asset_ids"])))
-    for field in ("image_pass","video_pass","video","references"):
+    for field in ("image_pass","video_pass","video","references","blocking","shooting_plan"):
         take.pop(field,None)
+    take.get("preserve",{}).pop("opening",None)
     take["fresh"] = True
     take["repair"] = repair_direction(shot,outcome)
 
@@ -1526,6 +1561,11 @@ def ending_direction(shot):
 def repair_direction(shot, outcome):
     if (outcome.get("frame_review") or {}).get("motion_uncertain"):
         return outcome["correction"]
+    if (outcome.get("checks",{}).get("hand_continuity")=="fail" and outcome.get("correction")
+            and re.search(r"close.up|macro|insert|POV|特写|特寫|第一人",shot.get("image_prompt",""),re.I)):
+        return outcome.get("correction","").replace(
+            "Show the connected wrist, elbow and shoulder through the motion.",
+            "Keep the wrist and thumb orientation readable within the prescribed crop.")
     if (outcome.get("checks",{}).get("face_continuity") in ("fail","uncertain")
             or "face_distortion" in outcome.get("frame_review",{}).get("issues",{})):
         from . import face_tracking
