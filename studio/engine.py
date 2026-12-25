@@ -251,10 +251,11 @@ class LiveEngine:
         items = {f"item_{i}":name for i,name in enumerate(names)}
         fields = {"evidence":{"type":"string","minLength":1,"maxLength":330}}
         fields.update({key:{"type":"string","enum":["A","B","unclear"]} for key in items})
-        prompt = ("Use the viewer's coordinates in this one uncropped image. A is the LEFT half, B the RIGHT. "
-                  "Locate each person's torso center, ignoring their arms, gaze and facing direction. "
-                  "Use the center of each object, not the location of its user. Cite each center relative "
-                  "to the image midpoint. Report unclear for a missing, duplicated or ambiguous target. "
+        prompt = ("Describe the LEFT half (A), then the RIGHT half (B) in words. Count each target. "
+                  "For a person use the torso, ignoring arms, gaze and facing direction. "
+                  "For objects locate the object itself. Do not give numerical coordinates. "
+                  "Assign each target separately. A means viewer left, B means viewer right. "
+                  "If one target is missing, duplicated or ambiguous, use unclear for that item only. "
                   +json.dumps(items,ensure_ascii=False))
         config = {**self.config["image_quality"],"cut_review":frame_review.obj(fields)}
         return self._vision(job,config,prompt,[("Full frame",image)],director=True)

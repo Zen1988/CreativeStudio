@@ -197,9 +197,11 @@ def direction(plan, temporal):
         if mode=="pickup":
             parts.append(f"Begin with {name} resting on its support before pickup.")
         else:
-            parts.append(f"From the opening frame {who} already supports {name} with the anatomical "
-                         f"{rule['first'].replace('_',' ')}. Show the contact point and supporting limb clearly. "
-                         "Keep one connected object. Use the written side even if the picture differs. "
+            limb = ("one consistent hand" if rule["first"]=="hand"
+                    else "the anatomical "+rule["first"].replace("_"," "))
+            parts.append(f"From the opening frame {who} already supports {name} with {limb}. "
+                         "Show the contact point and supporting limb clearly. Keep one connected object. "
+                         "Use any written side even if the picture differs. "
                          "Frame slightly off axis if needed, respecting the requested viewpoint. Keep unused hands empty.")
             if rule.get("canopy"):
                 parts.append("Open canopy overhead from frame one. Show the bent elbow, fingers wrapped around the handle "
@@ -308,7 +310,8 @@ def survey(plan, count, temporal):
     question = (
         f"Examine only these {count} chronological images. Track these objects {targets}. Actor labels {plan['actors']}. "
         "For every image report what each hand is doing, tracing the object to actual load-bearing contact. "
-        "Use anatomical left/right. In rear view the subject's left is screen left. Identify holder by label. "
+        "Use anatomical left/right. In rear view the subject's left is screen left. Identify holder by actor ID. "
+        "For any hand or arm support, identify its owner or mark unclear. Use none only for no holder. "
         "An object overhead or touching a silhouette does not prove grip. If hands hang free or hold other things "
         "and an object floats use unsupported. If missing use absent. Never invent an unseen grip. "
         "Use occluded only for a contact point temporarily hidden by something. Describe changes in support "
@@ -317,13 +320,20 @@ def survey(plan, count, temporal):
         "A lifted foot or ongoing step means moving. Require a settled stance for planted. "
         "For a door compare the actual gap between its edges from first to last. Report final sharpness of foreground hand and wood. ")
     for key,rule in plan.get("worn",{}).items():
+        actor = rule["wearer"]
+        if actor:
+            question += (f" Track only {actor} ({plan['actors'].get(actor,'')}) for {key}, "
+                         f"using hair and outfit to distinguish the cast: {plan.get('appearance',{})}. "
+                         "Other actors may already wear separate similar items. Their own items provide no "
+                         "evidence of a handoff. If this person exits, judge through the last visible moment. "
+                         "Cite the visible wearer, appearance and contact. Mark missing if the target lacks the item.")
         fields[key]=obj({"evidence":evidence,"wearer":choice(*plan["actors"],"none","unclear"),
                          "support":choice("worn","removed","transferred","missing","unclear")})
         question += (f" For {key} ({rule['name']}) identify the wearer and trace support on the body. "
                      "A brief adjustment is still worn. Judge only while the wearer is in view. "
                      "Look for a real removal or change of wearer. Cite visual evidence.")
     if plan.get("wall"):
-        question = (f"Study these {count} candidate images in order. " + (question if targets or plan.get("door") or plan.get("stop") else "") +
+        question = (f"Study these {count} candidate images in order. " + (question if targets or plan.get("worn") or plan.get("door") or plan.get("stop") else "") +
         "For wall imagery track the dark shape against fixed cracks or stains. Inspect texture inside it and where its base meets "
         "the wall. Cite one landmark. A flat pattern of light or pigment on a wall is flat_on_wall. Only a three-dimensional "
         "object with its own volume is solid. A shape separated from the wall is detached. "
@@ -430,7 +440,7 @@ def verify(plan, report, count, temporal):
                 continue
             expected = rule["last" if final else "first"]
             who = rule["recipient" if final else "holder"]
-            if support=="resting" or holder=="none" or (support!=expected and not (
+            if support=="resting" or (support!=expected and not (
                     expected=="hand" and support in ("left_hand","right_hand","both_hands"))):
                 failures.append(note)
             elif not isinstance(holder,str) or holder not in plan["actors"]:

@@ -38,6 +38,23 @@ def physical_survey(model,plan,images,temporal):
         return review_json(model,[{"type":"text","text":text},*images],
                            {"type":"json_object","schema":schema},min(3600,700+count*110*(len(plan["props"])+int(bool(plan.get("tether"))))))
     report = ask(question)
+    # A hand supporting an object and "no holder" cannot both be true. Ask
+    # once, without supplying the intended side. Never overwrite a lost grip,
+    # changed side, wrong actor, or a path verdict from the first survey.
+    conflicts = []
+    for key in plan.get("props",{}):
+        for i in range(count):
+            frame = f"frame_{i+1}"
+            sample = report.get(key,{}).get(frame,{})
+            if sample.get("holder")=="none" and sample.get("support","").endswith(("_hand","_hands","_arm","_arms")):
+                conflicts.append((key,frame,sample))
+    if conflicts:
+        second = ask("Independently identify who supports each object. Trace each gripping limb to its owner. "
+                     "Use the actor ID for holder, unclear if the owner cannot be identified. "+question)
+        for key,frame,sample in conflicts:
+            observed = second.get(key,{}).get(frame,{})
+            if observed.get("support")==sample["support"] and observed.get("holder") in plan["actors"]:
+                report[key][frame] = observed
     wall = report.get("wall") or {}
     # Paint can preserve texture. Require a fresh comparison of competing explanations.
     if wall.get("texture")=="continuous" and (wall.get("light")!="cast_light" or wall.get("surface")!="flat_on_wall"):

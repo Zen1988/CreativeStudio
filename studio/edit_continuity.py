@@ -264,7 +264,8 @@ def layout_labels(shot,assets,targets):
         elif key in cast:
             labels.append(name+" "+str((approved[key].get("design_spec") or {}).get("outfit",""))[:80])
         elif key and approved[key]["kind"]=="prop":
-            labels.append(name+" "+(approved[key].get("description") or "")[:80])
+            detail = (approved[key].get("description") or "").split("Visible reference details")[0].strip()
+            labels.append((name+" "+detail[:80]).strip())
         else:
             labels.append(name)
     return labels

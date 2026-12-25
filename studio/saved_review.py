@@ -5,7 +5,19 @@ from pathlib import Path
 from . import edit_continuity, media, staging
 
 
-REVIEW_VERSION = 3
+REVIEW_VERSION = 4
+
+
+def reviewed(row):
+    version = row.get("review_version",0)
+    if version==3:
+        # Revisit only the old ambiguous wearer, grip or position findings.
+        checks = row.get("checks",{})
+        evidence = row.get("evidence") or ""
+        return not (checks.get("screen_layout")=="uncertain"
+                    or "Unverified wearer of " in evidence
+                    or (checks.get("physical_evidence")=="fail" and "(none)" in evidence))
+    return version==REVIEW_VERSION
 
 
 def needs_second_look(result):
@@ -29,7 +41,7 @@ def current_rejects(state):
         # comparison. A continuation must keep its exact overlap frames.
         cutaway = (shot["relation"]=="cut" and stage=="image" and i>0 and
                    state["takes"].get(state["shots"][i-1]["id"],{}).get("video_pass"))
-        if (row.get("review_version")==REVIEW_VERSION or stage not in ("video","image")
+        if (reviewed(row) or stage not in ("video","image")
                 or row.get("decision") not in ("uncertain","repair") or not rejected.get("sha256")
                 or row.get("sha256")!=rejected["sha256"] or not rejected.get("graph_path")
                 or any(row.get(k) for k in ("withdrawn","superseded_by_direction","superseded_by_split"))
@@ -39,7 +51,7 @@ def current_rejects(state):
                 or (stage=="video" and (not row.get("guide_sha256") or rejected.get("context_frames")
                     or (take.get("image") and take["image"]["sha256"]!=row["guide_sha256"])))):
             continue
-        priority = any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
+        priority = row.get("review_version")==3 or any(row.get("checks",{}).get(k) in ("fail","uncertain") for k in
                        ("hand_continuity","opening_contact","screen_layout"))
         candidates.append((not priority,stage!="image",i,row))
     for _,_,index,row in sorted(candidates):
@@ -75,7 +87,7 @@ def pending(state):
     for row in reversed(state["reviews"]):
         scan = row.get("frame_review") or {}
         if (row.get("superseded_by_split") or row.get("superseded_by_direction")
-                or row.get("review_version")==REVIEW_VERSION or row.get("recheck") or row.get("withdrawn") or row.get("stage")!="video"
+                or reviewed(row) or row.get("recheck") or row.get("withdrawn") or row.get("stage")!="video"
                 or row["id"] not in by_id or row.get("sha256")!=scan.get("sha256")):
             continue
         index = by_id[row["id"]]

@@ -179,12 +179,13 @@ def inspect(engine, job, images, description, temporal=False):
         detail = findings.get(key) if isinstance(findings,dict) else None
         if values[key]=="pass" and (not isinstance(detail,str) or detail.strip().lower() in {"","none","pass","n/a","not_applicable"}):
             values[key] = "uncertain"
+    ending_issue = ""
     if temporal:
         verdict, reason = visual_review.verify_ending(description,response.get("observation"))
         if verdict!="pass":
             if values["action_completion"]!="fail":
                 values["action_completion"] = verdict
-            evidence = reason+" "+evidence
+            ending_issue = reason
     if "visible_cast" in description:
         critical.append("cast")
     if description.get("match_photo"):
@@ -228,6 +229,8 @@ def inspect(engine, job, images, description, temporal=False):
         correction = physical_logic.repair(plan,response,temporal) or correction
     if correction.casefold().strip(".") in {"none","n/a","not applicable","null"}:
         correction = ""
+    if ending_issue:
+        evidence = ending_issue+" "+evidence
     return {"decision":decision, "checks":values, "evidence":evidence[:900],
             "findings":findings, "observation":response.get("observation"), "correction":correction[:600]}
 
@@ -1494,6 +1497,18 @@ def rebuild_guide(take, shot, outcome):
     take["repair"] = repair_direction(shot,outcome)
 
 
+def ending_direction(shot):
+    steps = ["Complete the scripted action early enough to hold the final pose and camera focus through the last frame."]
+    text = shot.get("original_motion_prompt") or shot.get("motion_prompt","")
+    gaze, focus = visual_review.ground_cues(text)
+    if gaze:
+        steps.append("Chin and gaze lower toward the ground and stay down.")
+    if focus:
+        target = "the footprints on the ground" if re.search(r"脚印|腳印|鞋印|足迹|足跡|footprints?",text,re.I) else "the ground"
+        steps.append(f"Tilt down and rack focus to {target}. Hold its surface sharp at the end.")
+    return " ".join(steps)
+
+
 def repair_direction(shot, outcome):
     if outcome.get("checks",{}).get("performer_match") in ("fail","uncertain"):
         return ("Restage the visible silhouette against the linked body reference. Separate the hair outline "
@@ -1511,6 +1526,8 @@ def repair_direction(shot, outcome):
                 "and elbow height relative to the surface, restore adult-size furniture and hand-sized props, "
                 "and move the camera back to reduce foreground distortion. Preserve the prescribed body and angle.")
     if any(outcome.get("checks",{}).get(k) in {"fail","uncertain"} for k in ("physical_evidence","physical_logic","opening_contact")) and outcome.get("correction"):
+        if outcome["checks"].get("action_completion") in {"fail","uncertain"}:
+            return ending_direction(shot)+" "+outcome["correction"]
         return outcome["correction"]
     if outcome.get("checks",{}).get("face_visibility") in {"fail","uncertain"}:
         return outcome["correction"]
@@ -1550,12 +1567,7 @@ def repair_direction(shot, outcome):
     if checks.get("face_match") in {"fail","uncertain"}:
         steps.append("Preserve the exact named character's original Bible portrait — bone structure, eye shape, nose bridge, skin tone, hairline and heritage — never substitute a stranger or foreign face across angles or turns.")
     if checks.get("action_completion") in {"fail","uncertain"}:
-        steps.append("Complete the scripted action early enough to hold the final pose and camera focus through the last frame.")
-        gaze, focus = visual_review.ground_cues(shot["motion_prompt"])
-        if gaze:
-            steps.append("Chin and gaze lower toward the ground and stay down.")
-        if focus:
-            steps.append("Tilt down and rack focus to the ground. Hold its surface sharp at the end.")
+        steps.append(ending_direction(shot))
     return " ".join(steps) or outcome["correction"] or "Preserve the approved cast and framing throughout the action."
 
 
@@ -1693,6 +1705,12 @@ def check_take(engine, job, shot, project, take, family, previous):
     if take.get("blocking"):
         spec["staging"] = staging.direction(take.get("shooting_plan") or take["blocking"],temporal)
     if plan:
+        if plan.get("worn"):
+            # Identify the wearer without revealing the answer through a face
+            # description that may itself name the accessory.
+            plan = {**plan,"appearance":{
+                key:{field:str((assets[key].get("design_spec") or {}).get(field,""))[:120]
+                     for field in ("hair","outfit")} for key in plan["actors"]}}
         spec["physical_plan"] = plan
         spec["physical_direction"] = physical_logic.direction(plan,temporal)
     concealed = {r["name"] for r in policy.values() if face_visibility.stage(r,temporal) in face_visibility.CONCEALED}
