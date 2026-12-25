@@ -13,7 +13,8 @@ class OpeningTests(unittest.TestCase):
         self.assets = {k:dict(name=name,images=[dict(role="identity_photo",sha256=k)])
                        for k,name in zip("ab",["Ana","Ben"])}
         self.spec = {"face_references":["Ana","Ben"]}
-        self.face = dict(identity="same",geometry="natural",eyes="wide set",contour="oval chin",position="1")
+        self.face = dict(identity="same",geometry="natural",eyes="wide set",contour="oval chin",position="1",
+                         age="consistent",age_evidence="similar skin and contours",alignment="coherent")
         self.pose = dict(readiness="ready",support="Ben holds cup",path="left exit free",possession="giver_only",
                          receiver_fingers="visible_gap",other_faces="none_readable",background_detail="empty lane")
 
@@ -37,6 +38,15 @@ class OpeningTests(unittest.TestCase):
         for other in (self.face, dict(self.face,position="2",eyes="none")):
             self.assertEqual(self.review(self.face,other,self.pose)["decision"],"uncertain")
         self.assertEqual(self.review(self.face,dict(self.face,position="2"),self.pose)["decision"],"pass")
+
+    def test_portrait_match_cannot_override_eyes_age_or_build(self):
+        self.assets["a"]["images"].append(dict(role="full_body_front",sha256="body"))
+        self.spec["face_references"]=["Ana"]
+        face=dict(self.face,build="consistent",build_evidence="shoulders proportionate")
+        for fault in (dict(age="older"),dict(alignment="misaligned"),dict(build="different")):
+            self.assertEqual(self.review(dict(face,**fault),self.pose)["decision"],"repair")
+            self.assertEqual(self.calls[0].args[3][1][1]["sha256"],"body")
+        self.assertEqual(self.review(face,self.pose)["decision"],"pass")
 
     def test_visibility_and_pose(self):
         self.spec["face_references"]=["Ana"]

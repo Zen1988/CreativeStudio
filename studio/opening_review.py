@@ -60,32 +60,52 @@ def check(engine, job, shot, assets, people, spec, image, result):
     findings = result.setdefault("findings", {})
     checks = result["checks"]
     fixes, slots = [], {}
-    text = {"type":"string", "minLength":1}
+    text = {"type":"string", "minLength":1, "maxLength":200}
     for key in actors:
         name = assets[key]["name"]
         portrait = _portrait(assets[key])
         if not portrait:
             continue
+        body = next((r for role in ("full_body_front","full_body_three_quarter","full_body_profile")
+                     for r in assets[key]["images"] if r.get("role")==role and r!=portrait),None)
+        pictures=[("Bible portrait of "+name,portrait)]
         fields = dict(identity=_enum("same","different"), geometry=_enum("natural","distorted"),
-                      eyes=text, contour=text)
+                      alignment=_enum("coherent","misaligned","one_visible"),
+                      age=_enum("consistent","older","younger"),eyes=text,contour=text,age_evidence=text)
+        if body:
+            pictures.append(("Bible build of the same performer",body))
+            fields.update(build=_enum("consistent","different","outside_crop"),build_evidence=text)
         if len(actors)>1:
             fields["position"] = _enum(*(str(i+1) for i in range(len(incoming))))
         prompt = (
             f"Find {name} in the opening by their scripted position and clothing, then compare only that person "
             "to the separate Bible portrait. Report candidate eye spacing and shape, jaw and cheek contour. "
-            "Allow perspective, gaze and expression. A similar outfit is insufficient. If the wrong person occupies "
+            "Check the pupils together, gaze alignment and eyelid symmetry through glasses. One_visible is for "
+            "a true profile or occlusion. Compare apparent age to the portrait and script using several features, "
+            "allowing side light, expression and stubble. Where a body reference is supplied compare visible shoulder "
+            "width, neck, upper arm and torso relative to head size. Account for foreshortening, reaching and loose "
+            "clothes. Outside_crop only if no build is visible. Honor scripted aging and physical changes. "
+            "A similar outfit is insufficient. If the wrong person occupies "
             "the role say different. If unreadable say unclear. Where requested give the actor's position counting "
-            "people left to right from 1 in the opening only. Opening direction: "+shot["image_prompt"][:900])
+            "people left to right from 1 in the opening only. Bible: "+
+            str(spec.get("build_references",{}).get(key,{}))[:450]+" Opening direction: "+shot["image_prompt"][:900])
         obs = engine.survey_opening(job,prompt,frame_review.obj(fields),
-                                    [("Bible portrait of "+name,portrait),("Opening",image)])
+                                    [*pictures,("Opening",image)])
         verdict = "uncertain"
-        if obs.get("identity")=="different" or obs.get("geometry")=="distorted":
+        if (obs.get("identity")=="different" or obs.get("geometry")=="distorted"
+                or obs.get("alignment")=="misaligned" or obs.get("age") in ("older","younger")
+                or obs.get("build")=="different"):
             verdict = "fail"
         elif (obs.get("identity")=="same" and obs.get("geometry")=="natural"
-              and all(_evidence(obs.get(k)) for k in ("eyes","contour"))):
+              and obs.get("alignment") in ("coherent","one_visible") and obs.get("age")=="consistent"
+              and all(_evidence(obs.get(k)) for k in ("eyes","contour","age_evidence"))
+              and (not body or (obs.get("build") in ("consistent","outside_crop") and _evidence(obs.get("build_evidence"))))):
             verdict = "pass"
         label = "opening_face_"+key
         findings[label] = f"{name} · {obs.get('identity')}, {obs.get('geometry')}. {obs.get('eyes')} {obs.get('contour')}"
+        findings[label] += f" Gaze {obs.get('alignment')}. Age {obs.get('age')}. {obs.get('age_evidence')}"
+        if body:
+            findings[label] += f" Build {obs.get('build')}. {obs.get('build_evidence')}"
         if len(actors)>1:
             slot = obs.get("position")
             findings[label] += f" Position {slot}."
@@ -98,7 +118,9 @@ def check(engine, job, shot, assets, people, spec, image, result):
                 slots[slot] = label
         checks[label] = verdict
         if verdict!="pass":
-            fixes.append(f"Separate {name} clearly in the scripted position and match the Bible eyes, cheeks and jaw.")
+            fixes.append(f"Match {name}'s Bible age, eyes, cheeks and jaw. Align the pupils on one gaze target.")
+            if body and obs.get("build") not in ("consistent","outside_crop"):
+                fixes.append(f"Restore {name}'s shoulder width and torso proportions from the full-body reference.")
     if fixes:
         checks["face_match"] = "fail" if any(checks.get("opening_face_"+k)=="fail" for k in actors) else "uncertain"
 

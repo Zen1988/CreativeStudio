@@ -1103,6 +1103,19 @@ def run(studio, job):
             approved = {k:project["assets"][k]["approved"] for k in shot["asset_ids"]}
             people = shot_conditioning.required_people(shot,approved)
             directed["face_policy"] = face_visibility.resolve(shot,approved,people,scene,project,index)
+            if family=="image" and (take.get("rejected_portraits") or "face" in (take.get("restage") or {}).get("faults",[])):
+                profiles=shot_conditioning.build_profiles(shot,approved)
+                cast=[]
+                for actor,profile in profiles.items():
+                    rule=directed["face_policy"].get(actor)
+                    if rule and face_visibility.stage(rule,False) in face_visibility.CONCEALED:
+                        continue
+                    traits=(approved[actor].get("design_spec") or {}).get("face","")
+                    cast.append(" ".join([profile["name"],profile["body"][:100],
+                                         re.split("[。.!?]",profile["description"])[0][:90],str(traits)[:100]]))
+                if cast:
+                    directed["opening_cue"]=("Match the age, build and facial proportions in each person's own reference. "
+                                             "Keep both eyes focused together. "+" | ".join(cast)+". "+directed["opening_cue"])
             directed["physical_plan"] = edit_continuity.physical_plan(project,index,approved,scene)
             directed["hand_direction"] = hand_continuity.direction(hand_plan(shot,approved,directed["physical_plan"],previous))
             physical_logic.bind_holds(directed,directed["physical_plan"])
