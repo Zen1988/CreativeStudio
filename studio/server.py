@@ -18,7 +18,7 @@ from .instance import InstanceLock
 from .media import run
 from .service import Studio
 from .store import Conflict, Store
-from .startup import data_id, comfy_available
+from .startup import DEFAULT_PORT, data_id, comfy_available
 
 
 def make_handler(studio: Studio, token: str):
@@ -207,7 +207,7 @@ def main():
     parser = argparse.ArgumentParser(description="Creative Studio internal-test prototype")
     parser.add_argument("--config", required=True)
     parser.add_argument("--data", default="studio_data")
-    parser.add_argument("--port", type=int, default=8767)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args()
     with InstanceLock(args.data):
         serve(args)

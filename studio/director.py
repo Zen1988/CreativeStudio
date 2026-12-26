@@ -745,7 +745,7 @@ def screening(directory, job):
         entry={k:r.get(k) for k in ("id","attempt","decision","evidence","correction","applied_correction","references","blocking","preserved")}
         entry.update(path=path,order=order,earlier=bool(r.get("superseded_by_split") or r.get("superseded_by_direction")))
         if r.get("withdrawn"):
-            entry.update(decision="repair",evidence=r["withdrawn"])
+            entry.update(earlier=True,decision="repair",evidence=r["withdrawn"])
         if stage=="video":
             # Never substitute a newer retake's guide for an older clip.
             take=takes.get(r["id"],{})
@@ -808,6 +808,27 @@ def screening(directory, job):
     for order,(stage,entry) in enumerate(pending,len(state["reviews"])):
         entry["order"]=order
         session["clips" if stage=="video" else "images"].append(entry)
+    # A review records the verdict at the time. The selected media in the cut
+    # determines which verdict is current, even after rolling back a repair.
+    for stage,entries in (("image",session["images"]),("video",session["clips"])):
+        seen=set()
+        for entry in reversed(entries):
+            if entry.get("earlier"):
+                continue
+            key=entry["id"]
+            take=takes.get(key,{})
+            selected=take.get(stage) or {}
+            if entry["order"]<len(state["reviews"]):
+                review=state["reviews"][entry["order"]]
+                if selected and review["sha256"]!=selected.get("sha256"):
+                    entry["earlier"]=True
+                    continue
+                # With no selection, show the latest failure only while its guide is still relevant.
+                guide=review.get("guide_sha256") if stage=="video" and not selected else None
+                outdated=guide and take.get("image") and guide!=take["image"].get("sha256")
+                stale_pass=entry["decision"]=="pass" and not (selected and take.get(stage+"_pass"))
+                entry["earlier"]=bool(key in seen or outdated or stale_pass)
+            seen.add(key)
     for clip in session["clips"]:
         if clip.get("references") is None:
             clip["references"] = takes.get(clip["id"],{}).get("references",[])
@@ -1970,7 +1991,7 @@ def dark_transition(frames, direction):
 def check_take(engine, job, shot, project, take, family, previous):
     if family=="image" and take["image"].get("sha256") in take.get("rejected_portraits",[]):
         return {"decision":"repair","checks":{"face_match":"fail"},
-                "evidence":"This starting image was withdrawn for a character mismatch.",
+                "evidence":"This starting image was withdrawn for a facial defect or character mismatch.",
                 "correction":"Rebuild the cast from the individual Bible portraits."}
     if (family=="image" and take.get("restage") and take["image"]["sha256"]==take["restage"]["guide"]):
         return {"decision":"repair","checks":{"opening_pose":"fail"},

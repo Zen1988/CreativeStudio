@@ -11,6 +11,8 @@ import urllib.error
 import urllib.request
 import webbrowser
 
+DEFAULT_PORT = 8768
+
 
 def data_id(path):
     return hashlib.sha256(os.path.normcase(str(Path(path).resolve())).encode()).hexdigest()[:20]
@@ -33,7 +35,7 @@ def comfy_available(url):
         return False
 
 
-def ensure_studio(repo, config_path, data_path, port=8767):
+def ensure_studio(repo, config_path, data_path, port=DEFAULT_PORT):
     repo, config_path, data_path = Path(repo).resolve(), Path(config_path).resolve(), Path(data_path).resolve()
     url = f"http://127.0.0.1:{port}"
     existing = health(url)
@@ -77,7 +79,7 @@ def start_bridge(repo, settings, web_dir):
     local = root / "studio" / "launch.local.json"
     if local.is_file():
         settings = {**settings, **json.loads(local.read_text(encoding="utf-8-sig"))}
-    port = settings.get("port", 8767)
+    port = settings.get("port", DEFAULT_PORT)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid Studio launcher port")
     config_path = (root / settings.get("config", "studio/config.local.json")).resolve()
@@ -102,7 +104,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--data", required=True)
-    parser.add_argument("--port", type=int, default=8767)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--start-comfy", action="store_true")
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()

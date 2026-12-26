@@ -115,28 +115,61 @@ def eye_details(engine,job,image):
     return details
 
 
+def eye_views(engine,job,detail):
+    """Keep the pair for context and show each side at a readable scale."""
+    from PIL import Image
+    views=[detail]
+    if not detail[1].get("path"):
+        return views
+    with Image.open(media.verify(detail[1])) as pair:
+        w,h=pair.size
+        for side,left,right in (("left",0,w//2),("right",w//2,w)):
+            crop=pair.crop((left,h//4,right,h*3//4))
+            buf=io.BytesIO()
+            crop.resize((crop.width*2,crop.height*2),Image.Resampling.BICUBIC).save(buf,"PNG")
+            views.append(("Screen "+side,media.save_bytes(engine.directory(job),buf.getvalue(),".png",side+".png")))
+    return views
+
+
+def eye_verdict(obs):
+    states=[obs.get(side) for side in ("left","right")]
+    if "malformed" in states:
+        return "fail"
+    if "natural" not in states:
+        return "uncertain"
+    for side,state in zip(("left","right"),states):
+        detail=obs.get(side+"_detail")
+        if state not in ("natural","obscured") or not _evidence(detail) or evidence_review.conflict("pass",detail):
+            return "uncertain"
+        if state=="natural" and re.search(
+                r"\b(?:missing|split|absent|no visible|indistinct|obscured) pupil|pupil (?:is )?(?:missing|split|absent|obscured)|"
+                r"\b(?:opaque patch|cloudy (?:grey|gray)|(?:grey|gray) smear|fused iris)\b",detail,re.I):
+            return "uncertain"
+    return "pass"
+
+
 def check_eyes(engine,job,image,result,fixes):
     details=eye_details(engine,job,image)
     if not details:
         return
-    pair=frame_review.obj(dict(left=_enum("natural","malformed","obscured"),
-                               right=_enum("natural","malformed","obscured"),
-                               evidence={"type":"string","minLength":1,"maxLength":200}))
-    fields={str(i):pair for i in range(1,len(details)+1)}
-    prompt=("Inspect each numbered eye detail independently, left and right as seen on screen. "
-            "Trace iris rim, pupil, sclera boundary and lid for each eye. Look for a split or missing pupil, "
-            "an iris fused into a corner or an opaque artificial patch. Allow normal side gaze, reflections, "
-            "profile, eyelid cover and soft focus. Obscured means no readable eye. Cite the individual features. "
-            "Details are magnified from the same opening. Do not judge scale or sharpness from zoom alone.")
-    observations=engine.survey_opening(job,prompt,frame_review.obj(fields),details)
-    for i,obs in observations.items():
+    evidence={"type":"string","minLength":6,"maxLength":125}
+    grade=_enum("natural","malformed","obscured")
+    pair=frame_review.obj(dict(left_detail=evidence,left=grade,right_detail=evidence,right=grade))
+    prompt=("One face. Inspect screen left then screen right independently. Describe what occupies the center "
+            "of that eye and where the pupil ends. Give one short sentence per side before grading that side. "
+            "A missing or split pupil, a cloudy grey smear replacing "
+            "a pupil or a fused iris and lid is malformed. A naturally light iris with a defined pupil is natural. "
+            "Allow reflections, soft focus and side gaze. Use obscured for actual occlusion by profile, lid, "
+            "glare or frames. Use unclear if you cannot distinguish damage from occlusion.")
+    # Keep actors separate. In a batch the reviewer can repeat the first pair's finding for every face.
+    for index,detail in enumerate(details,1):
+        i=str(index)
+        obs=engine.survey_opening(job,prompt,frame_review.obj({i:pair}),eye_views(engine,job,detail)).get(i,{})
         label="opening_eyes_"+i
-        states=(obs.get("left"),obs.get("right"))
-        verdict="fail" if "malformed" in states else "pass"
-        if verdict=="pass" and ("unclear" in states or not _evidence(obs.get("evidence"))):
-            verdict="uncertain"
+        verdict=eye_verdict(obs)
         result["checks"][label]=verdict
-        result["findings"][label]=f"{details[int(i)-1][0]} · left {states[0]}, right {states[1]}. {obs.get('evidence')}"
+        result["findings"][label]=detail[0]+" · "+" ".join(
+            f"{side} {obs.get(side,'unclear')}. {obs.get(side+'_detail','')}" for side in ("left","right"))
         if verdict!="pass":
             fixes.append("Keep a clean iris boundary and single pupil in each visible eye. Turn the head toward the target with a relaxed gaze.")
 

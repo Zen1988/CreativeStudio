@@ -21,7 +21,7 @@ class StartupTests(unittest.TestCase):
 
     def test_running_studio_is_reused_without_another_worker(self):
         with patch.object(startup, "health", return_value=self.ready), patch.object(startup.subprocess, "Popen") as spawn:
-            self.assertEqual(startup.ensure_studio(self.repo, self.config, self.data), "http://127.0.0.1:8767")
+            self.assertEqual(startup.ensure_studio(self.repo, self.config, self.data), "http://127.0.0.1:8768")
         spawn.assert_not_called()
 
     def test_bridge_uses_shared_external_library_and_only_publishes_port(self):
@@ -30,11 +30,11 @@ class StartupTests(unittest.TestCase):
         web = self.root / "web"
         web.mkdir()
         (studio/"launch.local.json").write_text(json.dumps({
-            "config":"config.json", "data":"../my library", "port":8768}), encoding="utf-8")
+            "config":"config.json", "data":"../my library", "port":8877}), encoding="utf-8")
         with patch.object(startup,"comfy_available",return_value=True), patch.object(startup,"ensure_studio") as ensure:
-            startup.start_bridge(self.repo,{"port":8767},web)
-            ensure.assert_called_once_with(self.repo,self.config,self.root/"my library",8768)
-        self.assertEqual(json.loads((web/"launcher.json").read_text()),{"port":8768})
+            startup.start_bridge(self.repo,{"port":8768},web)
+            ensure.assert_called_once_with(self.repo,self.config,self.root/"my library",8877)
+        self.assertEqual(json.loads((web/"launcher.json").read_text()),{"port":8877})
 
     def test_bridge_defaults_and_port_validation(self):
         studio = self.repo / "studio"
@@ -42,7 +42,7 @@ class StartupTests(unittest.TestCase):
         (studio/"config.local.json").write_text("{}", encoding="utf-8")
         with patch.object(startup,"comfy_available",return_value=True), patch.object(startup,"ensure_studio") as ensure:
             startup.start_bridge(self.repo,{},self.root)
-            ensure.assert_called_once_with(self.repo,studio/"config.local.json",self.data,8767)
+            ensure.assert_called_once_with(self.repo,studio/"config.local.json",self.data,8768)
             for bad in [True,0,65536,"8768/other"]:
                 with self.assertRaises(ValueError):
                     startup.start_bridge(self.repo,{"port":bad},self.root)

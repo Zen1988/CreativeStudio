@@ -57,7 +57,7 @@ PY
   if [[ -z "$PORT" ]]; then PORT="$(read_local port)"; fi
 fi
 
-PORT="${PORT:-8767}"
+PORT="${PORT:-8768}"
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   echo "Invalid Studio launcher port: $PORT" >&2
   exit 1

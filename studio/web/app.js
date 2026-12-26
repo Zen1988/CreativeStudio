@@ -208,7 +208,8 @@ function takeMatches(row,plan,query){
 }
 function takeResults(rows,plans,view){
   const results=rows.filter(r=>(view.media==='all'||r.kind===view.media)&&
-    (view.status==='all'||r.decision===view.status)&&takeMatches(r,plans?.[r.id]||{},view.query));
+    (r.earlier?view.status==='earlier':view.status==='all'||r.decision===view.status)&&
+    takeMatches(r,plans?.[r.id]||{},view.query));
   if(view.sort==='latest')return results;
   const direction=view.sort==='desc'?-1:1;
   return results.sort((a,b)=>{
@@ -236,7 +237,7 @@ function showScreening(p){
     ${session.batch?.length?'<p class="muted">'+session.batch.map(t=>esc(shotLabel(t.id)+(t.repair?' repair':'')+' · '+t.phase)).join(' &nbsp; / &nbsp; ')+'</p>':''}
     ${Object.entries(session.face_flags||{}).map(([id,reason])=>'<details><summary>'+esc(shotLabel(id))+' · Check opening face · clip retained</summary>'+esc(reason)+'</details>').join('')}
     ${session.deferred?.length?'<p>'+esc(session.deferred.map(shotLabel).join(', '))+' · '+(session.status==='running'?'Set aside for repair. Independent scenes can continue.':'Still needs repair.')+'</p>':''}
-    ${!p.paused&&session.status==='running'&&['repair','uncertain'].includes(session.clips.at(-1)?.decision)?'<p>Director is handling the rejected take. No action needed.</p>':''}
+    ${!p.paused&&session.status==='running'&&['repair','uncertain'].includes(session.clips.filter(r=>!r.earlier).at(-1)?.decision)?'<p>Director is handling the rejected take. No action needed.</p>':''}
     ${interrupted?`<p>${esc(session.error?.startsWith('Submission has no queue')?'ComfyUI lost this render. Studio will check for an existing result before retrying the same take.':session.error)}</p>
       ${button('resume_director','Resume saved take',session.id,'class="primary"')}` : ''}`;
   if(panel.lastBanner!==banner){$('#screeningStatus').innerHTML=banner;panel.lastBanner=banner;}
@@ -267,7 +268,7 @@ function showScreening(p){
     const source=!compact&&!r.earlier&&plan?.scene_parts>1?' · '+biblePart(plan):'';
     const name=r.kind==='image'?'Starting image'+(r.attempt?' '+r.attempt:''):'Take '+r.attempt;
     const decision=r.decision==='repair'&&compact?'Rejected':running&&r.decision==='repair'?'Rejected by director':verdict(r);
-    return `${shotLabel(r.id)}${source} · ${name} · ${decision}${r.earlier?' · Earlier version':''}`;
+    return `${shotLabel(r.id)}${source} · ${name} · ${r.earlier?'Earlier version':decision}`;
   };
   const identity=r=>JSON.stringify([r.id,r.kind,r.attempt,r.path]);
   let clips,newest;
@@ -322,7 +323,7 @@ function showScreening(p){
     $('#takeCount').textContent=clips.length+' of '+rows.length;
     if(!clips.length){
       select.innerHTML='';
-      player.innerHTML=rows.length?'<p>No matches. Change or clear the filters.</p>':'<p class="muted">The first starting image or video will appear here.</p>';
+      player.innerHTML=rows.length?'<p>No matches. Change the filters or select Earlier versions under Review.</p>':'<p class="muted">The first starting image or video will appear here.</p>';
       panel.path=null;
       return;
     }
@@ -330,7 +331,7 @@ function showScreening(p){
     select.innerHTML=clips.map((r,i)=>`<option value="${i}">${esc(label(r,true))}${i===newest?' · Latest':''}</option>`).join('');
     const previous=clips.findIndex(r=>identity(r)===view.selected);
     const playing=player.querySelector('video');
-    const passed=clips.reduce((best,r,i)=>r.kind==='video'&&r.decision==='pass'&&
+    const passed=clips.reduce((best,r,i)=>!r.earlier&&r.kind==='video'&&r.decision==='pass'&&
       (best<0||r.order>clips[best].order)?i:best,-1);
     const preferred=running&&!view.pinned&&passed>=0&&['repair','uncertain'].includes(clips[newest].decision)?passed:newest;
     choose(previous>=0&&(view.pinned||panel.preview||(playing&&!playing.paused&&!playing.ended))?previous:preferred);
@@ -411,7 +412,7 @@ function directorPanel(p){
         <label>Search<input id="takeSearch" type="search" placeholder="Shot number, scene or keyword" autocomplete="off"></label>
         <label>Sort by<select id="takeSort"><option value="asc">Shot number ↑</option><option value="desc">Shot number ↓</option><option value="latest">Newest first</option></select></label>
         <label>Media<select id="takeMedia"><option value="all">All media</option><option value="video">Videos</option><option value="image">Starting images</option></select></label>
-        <label>Review<select id="takeStatus"><option value="all">All results</option><option value="pass">Passed</option><option value="repair">Rejected</option><option value="uncertain">Needs review</option><option value="pending">Awaiting review</option></select></label>
+        <label>Review<select id="takeStatus"><option value="all">Current results</option><option value="pass">Passed</option><option value="repair">Rejected</option><option value="uncertain">Needs review</option><option value="pending">Awaiting review</option><option value="earlier">Earlier versions</option></select></label>
         <div class="row"><span id="takeCount" class="muted" role="status"></span><button type="button" id="takeClear">Clear filters</button></div>
       </div>
       <div class="screeningGrid"><div id="screeningPlayer"></div>

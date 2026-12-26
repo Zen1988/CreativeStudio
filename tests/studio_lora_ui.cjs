@@ -144,6 +144,20 @@ updateList();
 get('#takeClear').onclick();
 filter('Search','shot_033');
 assert.match(player.innerHTML,/edited.png/);
+p.screening.images.push({id:'shot_008',path:'old.png',decision:'pass',attempt:4,order:7,earlier:true},
+  {id:'shot_008',path:'held.png',decision:'repair',attempt:17,order:8});
+updateList();
+filter('Search','8');
+assert.doesNotMatch(options(),/Starting image 4/);
+assert.match(options(),/Starting image 17/);
+filter('Status','pass');
+assert.equal(options(),'');
+filter('Status','earlier');
+assert.match(options(),/Starting image 4 · Earlier version/);
+assert.doesNotMatch(options(),/Passed|Starting image 17/);
+assert.match(player.innerHTML,/old.png/);
+filter('Status','all');
+filter('Search','shot_033');
 assert.match(get('#takePlanBody').innerHTML,/32 steps.*Correct the hand/);
 assert.match(context.takePlan({},{still_profile:{name:'FLUX 2 Klein',rejections:2,faults:['face_match']}}),
   /2 rejected starting images.*face match.*FLUX 2 Klein/);

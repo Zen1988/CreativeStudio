@@ -41,6 +41,7 @@ class ScreeningLibraryTests(unittest.TestCase):
         self.assertEqual(result["images"][1]["evidence"],"Different wall")
         self.assertEqual(result["clips"][0]["starting_image"],old["path"])
         self.assertTrue(result["clips"][0]["earlier"])
+        self.assertTrue(result["images"][0]["earlier"])
         self.assertFalse(result["images"][1]["earlier"])
         self.state["reviews"][1].pop("guide_sha256")
         self.assertIsNone(self.screen()["clips"][0]["starting_image"])
@@ -50,6 +51,32 @@ class ScreeningLibraryTests(unittest.TestCase):
         self.state["takes"]["s"]=dict(image=image,hold={"family":"image"})
         self.state["reviews"]=[dict(id="s",stage="image",sha256=image["sha256"],attempt=2,decision="repair")]
         self.assertEqual([r["decision"] for r in self.screen()["images"]],["repair"])
+
+    def test_pass_follows_selected_digest_across_replacement_rollback_and_withdrawal(self):
+        old,current=self.media("a"),self.media("b")
+        take=self.state["takes"]["s"]=dict(image=current,hold={"family":"image"})
+        row=dict(id="s",stage="image",attempt=4,decision="pass",sha256=old["sha256"])
+        self.state["reviews"]=[row,dict(row,attempt=17,decision="repair",sha256=current["sha256"]),
+                               dict(row,stage="video",guide_sha256=old["sha256"],sha256=self.media("c",".mp4")["sha256"],decision="repair")]
+        screen=self.screen()
+        self.assertEqual([x["earlier"] for x in screen["images"]],[True,False])
+        self.assertTrue(screen["clips"][0]["earlier"])
+        take.clear()
+        take.update(image=old,image_pass=True)
+        self.assertEqual([x["earlier"] for x in self.screen()["images"]],[False,True])
+        row["withdrawn"]="Eye defect"
+        self.assertTrue(all(x["earlier"] for x in self.screen()["images"]))
+        take.clear()
+        self.assertEqual([x["earlier"] for x in self.screen()["images"]],[True,False])
+
+    def test_pending_replacement_and_duplicate_reviews_only_surface_once(self):
+        image=self.media("a")
+        take=self.state["takes"]["s"]=dict(image=image)
+        row=dict(id="s",stage="image",attempt=1,decision="pass",sha256=image["sha256"])
+        self.state["reviews"]=[row,row]
+        self.assertEqual([x.get("decision") for x in self.screen()["images"] if not x.get("earlier")],["pending"])
+        take["image_pass"]=True
+        self.assertEqual([x["earlier"] for x in self.screen()["images"]],[True,False])
 
     def test_include_other_pending_batch_members(self):
         guide=self.media("a")

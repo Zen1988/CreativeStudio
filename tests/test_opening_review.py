@@ -144,6 +144,28 @@ class OpeningTests(unittest.TestCase):
         self.assertIn("right malformed",result["evidence"])
         self.assertIn("twisted wrist",result["evidence"])
 
+    def test_separate_evidence_required_for_each_eye(self):
+        pair=dict(left="natural",right="natural",left_detail="Grey iris, dark defined pupil.")
+        self.assertEqual(opening_review.eye_verdict(pair),"uncertain")
+        pair.update(right_detail="Dark iris, distinct pupil.")
+        self.assertEqual(opening_review.eye_verdict(pair),"pass")
+        pair.update(left_detail="A grey smear replaces a missing pupil.")
+        self.assertEqual(opening_review.eye_verdict(pair),"uncertain")
+        pair.update(left="malformed")
+        self.assertEqual(opening_review.eye_verdict(pair),"fail")
+        pair.update(left="obscured",left_detail="Hidden by a profile turn.")
+        self.assertEqual(opening_review.eye_verdict(pair),"pass")
+
+    def test_eye_review_cannot_repeat_one_actors_result_for_the_cast(self):
+        engine=Mock()
+        pair=dict(left="natural",right="natural",left_detail="Dark pupil.",right_detail="Defined iris.")
+        engine.survey_opening.side_effect=[{"1":pair},{"2":dict(pair,right="malformed")}]
+        result=dict(checks={},findings={})
+        with patch.object(opening_review,"eye_details",return_value=[("Detail 1",{}),("Detail 2",{})]):
+            opening_review.check_eyes(engine,{}, {},result,[])
+        self.assertEqual(result["checks"],dict(opening_eyes_1="pass",opening_eyes_2="fail"))
+        self.assertEqual([c.args[3][0][0] for c in engine.survey_opening.call_args_list],["Detail 1","Detail 2"])
+
     def test_customer_rejection_survives_an_identical_rerender(self):
         take=dict(image={"sha256":"old"},rejected_portraits=["old"])
         result=director.check_take(None,{},self.shot,{},take,"image",None)

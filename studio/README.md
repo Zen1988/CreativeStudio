@@ -1,6 +1,7 @@
 # Production guide
 
 See [installation, models and testing](../README.md) to set up the standalone application.
+The default [Studio address](http://127.0.0.1:8768/) uses port **8768**. ComfyUI usually uses **8188**.
 
 ## Film director
 
@@ -8,9 +9,16 @@ Open a production with published bibles and a locked song map or voice auditions
 where applicable. In **Film director**, enter a brief and choose **Direct and
 render full film**. A separate draft uses the existing shot plan where available.
 For new sequences Studio builds a treatment, timeline and detailed shots. A local
-vision model checks stills and three samples per clip against the published
-references. The director retries quality failures twice and pauses on persistent
-problems. Use **Find installed models** to choose a replacement for that cut.
+vision model checks starting images against published references. The Director
+can repair a localized defect and review the result while preserving the rest
+of the frame. It scans every video frame and can keep a verified prefix when
+only the later part needs another take. Independent scenes can continue while
+a shot is held. See the [repair workflow](../README.md#director-repair-workflow)
+and [model folders](../README.md#model-and-folder-checklist).
+
+**Watch a take** defaults to current results. Choose **Review → Earlier versions**
+to inspect replaced or withdrawn media, including a previously passed opening.
+Use **Find installed models** to choose a replacement for that cut.
 Review the assembled MP4, request a retake or sign off on that exact file.
 The manual shot approval workflow has its own release checks.
 
@@ -67,9 +75,10 @@ check it and resume the remaining angles.
 - **Run automatically until review** advances through eligible jobs. It stops
   for unanswered questions, asset/voice approval, keyframe approval, clip review,
   uncertain submissions, or failed jobs. Review cannot be bypassed accidentally.
-- Real duration/audio checks and start/middle/end review frames. An optional
-  vision workflow can request bounded shot regeneration with issue descriptions;
-  it cannot rewrite canonical character identity or accept its own result.
+- The manual shot workflow checks duration and audio and provides start,
+  middle and end review frames. Its optional vision workflow can request
+  bounded retries. Published character identities and final approval remain
+  under your control.
 - Export of accepted clips and a production manifest. The manifest references
   managed local assets/jobs; it is not yet a portable project archive.
 

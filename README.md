@@ -36,14 +36,16 @@ The local text planner counts the formatted prompt with the GGUF vocabulary befo
 
 When a whole-film treatment cannot fit, the director plans consecutive shot ranges separately and combines their direction in order. Storyline and detailed shot batches also shrink automatically. Each completed part is saved in the current job. A single indivisible input that still exceeds capacity may require a larger context or a shorter brief.
 
-Start ComfyUI, then double-click **Start Creative Studio.cmd** or run the following commands.
+Start ComfyUI, then double-click **Start Creative Studio.cmd**. For a manual launch with the example configuration and a new local library, run the following commands instead.
 
 ```powershell
 .\.venv\Scripts\python.exe -m studio.preflight --config studio/config.local.json
-.\.venv\Scripts\python.exe -m studio --config studio/config.local.json --data studio_data --port 8767
+.\.venv\Scripts\python.exe -m studio --config studio/config.local.json --data studio_data --port 8768
 ```
 
-Open [Studio on localhost](http://127.0.0.1:8767/). The stock launcher can start Comfy Desktop if installed. For a different local API port change `comfy_url`. If another Studio already uses 8767, select a separate port and library. Keep only one production active on a shared GPU.
+Open [Creative Studio at http://127.0.0.1:8768/](http://127.0.0.1:8768/). **8768** is the default Studio port for the desktop launchers, Python server and ComfyUI bridge. The ComfyUI API uses **8188** by default. Change `comfy_url` only when the ComfyUI address changes. The desktop launcher can start Comfy Desktop if installed.
+
+For an existing production, use the launcher with your [local settings](#optional-comfyui-launcher). A direct `python -m studio` command needs your actual `--config` and `--data` paths. Pointing it at an empty library will hide your existing projects from that instance. Keep one Studio process per library and one active production per shared GPU.
 
 ### macOS (Apple Silicon M-series)
 
@@ -70,7 +72,17 @@ Key macOS differences handled automatically by Creative Studio:
 
 Copy the contents of `studio/comfy_bridge` into `ComfyUI/custom_nodes/comfyui-creative-studio`. In that installed folder, create `bridge.json` containing `{"repo":"C:/Projects/CreativeStudio"}` with the actual standalone checkout path. Keep this file outside the `web` subfolder. The bridge runs Studio with ComfyUI's Python, which needs the Studio prerequisites.
 
-The Windows shortcut and ComfyUI can share an external library. To override the defaults, create `studio/launch.local.json` in the standalone checkout. For example, use `{"config":"../CreativeStudio-local/config.local.json","data":"../CreativeStudio-local/library","port":8768}`. Paths are relative to the repository root or absolute. These local values override legacy bridge settings. Explicit Windows launcher arguments take priority.
+The Windows and macOS launchers and ComfyUI bridge can share an external library. Create `studio/launch.local.json` in the checkout to override the defaults. This example uses a sibling folder and keeps the default port.
+
+```json
+{
+  "config": "../CreativeStudio-local/config.local.json",
+  "data": "../CreativeStudio-local/library",
+  "port": 8768
+}
+```
+
+Use absolute paths or paths relative to the repository root. Local settings override legacy bridge settings. Explicit launcher arguments take priority. To keep a previously configured port, set `port` to that number here.
 
 Restart ComfyUI when idle and refresh its page. The bridge publishes the selected port in `web/launcher.json` for the Creative Studio button. It reuses a running Studio with the same library. Keep the private config and production data outside the web directory.
 
@@ -112,7 +124,7 @@ The Director tries to keep a good composition. For example, if an actor looks at
 
 This path supports up to three continuation attempts on generated 1024 × 576, 24 fps LTX 2.5 clips with the original 24 kHz mono WAV. An unclear boundary, a defect in the first nine frames, a finished exit effect or an incompatible source uses the existing review and retake logic. No additional video model is needed. Install ComfyUI-VideoHelperSuite for `VHS_LoadVideoPath` and make FFmpeg with libx264 and FFprobe available to Studio.
 
-In **Watch a take → Shooting plan**, look for the repair sequence, conflicting observations and retained frame numbers. Use **Compare before repair** to inspect the previous image. The viewer keeps earlier takes. Repairs never grant approval by themselves.
+In **Watch a take → Shooting plan**, look for the repair sequence, the checks repeated and retained frame numbers. Use **Compare before repair** to inspect the previous image. The Director checks each detected eye pair separately. A sideways glance can be intentional. A cloudy patch replacing a pupil needs inspection even when the gaze points at the right target. Repairs never grant approval by themselves.
 
 ### Model and folder checklist
 
@@ -174,13 +186,13 @@ The automatic Director reads the written project style for anime, fantasy, Asian
 
 To specify the initial choice, set a map such as `"style_models": {"asian_live_action": "flux3", "realism": "flux2", "anime": "qwen", "fantasy": {"environment":"sdxl","solo":"qwen","ensemble":"flux2","handoff":"zimage"}}` under `image` in your local configuration. These are examples. An unavailable preference falls back to the configured workflow. Unlike a manual model lock, a preference still allows switching.
 
-SDXL can start an empty setting from one location view. For an eligible face repair it uses the rejected composition as an image guide and separate left-to-right portrait masks based on the actual review. It needs `Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors` in checkpoints. Cast repairs also require IPAdapter Plus, `ip-adapter-plus-face_sdxl_vit-h.safetensors` in ipadapter and `CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors` in clip_vision. Missing or ambiguous actor positions, a cast count failure, or changed references prevent that repair. Models are checked locally before use.
+**SDXL Base 1.0** handles masked local repairs. **Juggernaut XL v9** provides a separate full-frame option when a new composition is needed. It can start an empty setting from one location view or use an earlier composition with separate portrait guidance for each actor. The latter can change pixels throughout the frame. It requires the face adapter bundle and unambiguous actor positions, a matching cast count and unchanged references. See the [model and folder checklist](#model-and-folder-checklist).
 
 For a localized issue, see the [repair workflow](#director-repair-workflow). The model changes below apply when the Director needs a fresh composition.
 
 After repeated defects, if the preceding Qwen edit passed cast and anatomy checks, the Director can try one fresh FLUX 3 still followed by a three-step low-noise FLUX 2 texture pass and a Qwen edit. Each stage uses its own saved image and job ID. The final edit covers the whole frame. If it fails review, the Director checks the immediate source independently. The shooting plan shows the original and the texture pass. Set `image.flux2_touch` to `false` to skip the middle stage.
 
-Between batches the Director can reopen an older image hold once for up to two more attempts when it has a confirmed rejection and an untried model available. Uncertain reviews, protected sources and video holds are left for review.
+Between batches the Director can reopen an older image hold once for up to two more attempts when it has a confirmed rejection and an untried model available. A composition explicitly retained for local repair stays on hold. Uncertain reviews, protected sources and video holds are left for review.
 
 With automatic FLUX 3 enabled, two distinct rejected stills in the same shot with confirmed identity, face, proportion, hand or anatomy failures trigger a model change on the next fresh attempt. A passing still or superseded direction resets the count. Duplicate reviews, uncertain findings and video failures do not count. When the original and its edit were both reviewed, only the original contributes to the count.
 
@@ -233,7 +245,9 @@ Checkpoints and media live under the selected library. Keep the whole directory 
 
 ## Reading a take’s shooting plan
 
-**Watch a take** groups videos and starting images by shot number, with continuations beside their parent. Switch to descending order or **Newest first** to follow production activity. Search for `29`, `Shot 29`, `Scene 25` or a keyword. Combine **Media** and **Review** filters to find items such as rejected starting images. **Show latest match** respects your filters. Earlier versions remain available after a split or change of direction.
+**Watch a take** groups videos and starting images by shot number, with continuations beside their parent. Switch to descending order or **Newest first** to follow production activity. Search for `29`, `Shot 29`, `Scene 25` or a keyword. Combine **Media** and **Review** filters to find items such as rejected starting images. **Show latest match** respects your filters.
+
+**Current results** shows the selected opening and video, or the latest failure while a retry is pending. **Passed** includes only media still approved in the current cut. Choose **Review → Earlier versions** to inspect replaced and withdrawn takes, including versions from before a split or change of direction. Each video keeps its own starting image.
 
 Select **Preview starting image** on a linked video to inspect its guide, then **Back to video** to return at the same playback position. For older videos without a recorded link, search for the shot and select **Starting images** to browse the saved candidates.
 

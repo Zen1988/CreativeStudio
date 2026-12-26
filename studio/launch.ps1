@@ -1,4 +1,4 @@
-param([string]$ConfigPath = '', [string]$DataPath = '', [int]$Port = 8767)
+param([string]$ConfigPath = '', [string]$DataPath = '', [int]$Port = 8768)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $localPath = Join-Path $PSScriptRoot 'launch.local.json'

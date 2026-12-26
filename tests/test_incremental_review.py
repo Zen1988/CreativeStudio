@@ -18,6 +18,28 @@ class Reviewer:
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_gaze_target_and_pupil_alignment_are_independent(self):
+        first=dict(identity="same",contour="Oval chin.",alignment="misaligned",gaze="motivated",
+                   target_evidence="Both pupils look left toward the path.")
+        def check(second):
+            return er.face(Reviewer(second),{},{},"a","Ana","pass",first,dict.fromkeys(first,{}),[],
+                           dict(image_prompt="Look left."))
+        self.assertEqual(check(first)["alignment"],"unclear")
+        self.assertEqual(check(dict(first,alignment="coherent"))["alignment"],"coherent")
+        divergent=dict(first,target_evidence="The pupils diverge sharply despite facing the path.")
+        self.assertEqual(check(divergent)["alignment"],"misaligned")
+        hidden=dict(first,target_evidence="Only one visible eye. The other eye is hidden.")
+        self.assertEqual(check(hidden)["alignment"],"unclear")
+        coherent=dict(first,target_evidence="The left eye and right eye point in the same direction, no divergence.")
+        self.assertEqual(check(coherent)["alignment"],"unclear")
+
+    def test_perspective_alone_cannot_request_a_face_replacement(self):
+        first=dict(identity="different",geometry="distorted",contour="Broad jaw.",gaze="motivated",
+                   target_evidence="Looks down to cup.",eyes="Spacing looks compressed due to the perspective shift.")
+        result=er.face(Reviewer(first),{},{},"a","Ana","pass",first,dict.fromkeys(first,{}),[],
+                       dict(image_prompt="Ana"))
+        self.assertEqual((result["identity"],result["geometry"]),("unclear","unclear"))
+
     def test_recheck_is_blind_and_preserves_evidence(self):
         first=dict(contour="No conflicting landmarks found.",identity="different",gaze="wrong_target",
                    target_evidence="Directed at the cup, matching the script.",position="2")
