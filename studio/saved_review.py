@@ -5,11 +5,15 @@ from pathlib import Path
 from . import edit_continuity, media, staging
 
 
-REVIEW_VERSION = 12
+REVIEW_VERSION = 13
 
 
 def reviewed(row):
     version = row.get("review_version",0)
+    if version==12:
+        scan=row.get("frame_review") or {}
+        return not (row.get("decision") in ("repair","uncertain") and scan.get("contact_uncertain")
+                    and "face_exposed" in scan.get("issues",{}) and not scan.get("rear_recheck"))
     if version==11:
         # Revisit only disputed silhouettes and light paths. Preserve settled
         # approvals and unrelated failures, including real contact breaks.

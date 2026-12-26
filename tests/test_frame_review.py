@@ -24,6 +24,35 @@ def packet(scan,modify=None):
 
 
 class FrameTests(unittest.TestCase):
+    def test_rear_recheck_requires_agreement_and_keeps_real_disconnections(self):
+        from unittest.mock import Mock
+        prop=dict(mode="hold",name="umbrella",first="left_hand",last="left_hand",holder="a",canopy=True)
+        scan=candidate(dict(props={"p":prop},actors={"a":"Actor"}),3)
+        scan["spec"].update(cast=["Actor"],rear_only=["a"],face_tracks={"a":"Actor"})
+        def change(rows):
+            for row in rows.values():
+                row.update(face_a="visible",grip_p="unclear",canopy_p="unclear")
+            rows["3"]["canopy_p"]="detached"
+        reply=packet(scan,change)
+        reply["windows"][0]["hands"]=dict(frames={str(n):{"a":dict(active="left_holding")} for n in range(1,4)})
+        before=review.evaluate(scan,reply,"p")
+        model=Mock()
+        model.survey_opening.return_value=dict(evidence="Frame 1 shows the man's back and attached handle.",
+            frames={"1":dict(view="back_of_head",support="left_hand"),
+                    "2":dict(view="facial_features",support="right_hand"),
+                    "3":dict(view="back_of_head",support="left_hand")})
+        with patch.object(review,"comparison_images",return_value=([1,2,3],[{}, {}, {}])):
+            updated,report=review.recheck_rear(model,{}, {},scan,reply,"p",before)
+        self.assertEqual(report["flagged"],[2,3])
+        self.assertEqual(report["issues"]["face_exposed"],2)
+        self.assertFalse(report["opening_fault"])
+        self.assertEqual(updated["windows"][0]["frames"]["3"]["canopy_p"],"detached")
+        self.assertEqual(reply["windows"][0]["frames"]["1"]["grip_p"],"unclear")
+        model.survey_opening.return_value=dict(evidence="Missing frames in the answer.",frames={})
+        with patch.object(review,"comparison_images",return_value=([1,2,3],[{}, {}, {}])):
+            _,report=review.recheck_rear(model,{}, {},scan,reply,"p",before)
+        self.assertEqual(report["flagged"],[1,2,3])
+
     def test_rear_view_grip_failure_does_not_hide_identity_drift(self):
         prop=dict(mode="hold",name="umbrella",first="left_hand",last="left_hand",holder="a",canopy=True)
         scan=candidate(dict(props={"p":prop},actors={"a":"Actor"}),16)

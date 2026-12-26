@@ -218,12 +218,16 @@ class LiveEngine:
         reply,ownership=hand_ownership.resolve(self,job,scan,reply,report)
         if ownership:
             report=frame_review.evaluate(scan,reply,prompt)
+        reply,report=frame_review.recheck_rear(self,job,video,scan,reply,prompt,report)
+        rear=report.get("rear_recheck")
         if "hand_continuity" in report.get("issues",{}):
             verified = wrist_pose.verify_conflicts(scan,reply["windows"],lambda:frame_review.decode(scan,self.ffmpeg))
             if verified:
                 report = frame_review.evaluate(scan,reply,prompt)
                 report["wrist_cross_check"] = verified
         report=face_tracking.resolve_motion(self,job,video,scan,reply,prompt,report)
+        if rear:
+            report["rear_recheck"]=rear
         face_tracking.review_extras(self,job,video,reply,report)
         if ownership:
             report["hand_ownership"]=ownership

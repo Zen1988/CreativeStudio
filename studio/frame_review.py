@@ -1,5 +1,6 @@
 """Inspect every decoded frame in overlapping, restartable vision windows."""
 import base64
+import copy
 import io
 import json
 import subprocess
@@ -421,6 +422,82 @@ def evaluate(scan,reply,prompt):
     report.update(evidence=" ".join(evidence),correction=" ".join(corrections).strip()[:750]
                   or "Maintain visible support, stable geometry and continuous movement through the entire take.")
     return report
+
+
+def recheck_rear(engine,job,video,scan,reply,prompt,report):
+    """Resolve a visible-head label or obscured grip in a solo rear view against the same source frames."""
+    spec=scan["spec"]
+    rear=spec.get("rear_only") or []
+    if len(rear)!=1 or len(spec.get("cast",[]))!=1 or not report.get("flagged"):
+        return reply,report
+    actor=rear[0]
+    props=spec["physical"].get("props",{})
+    held=[k for k,v in props.items() if v.get("holder")==actor and v.get("mode")=="hold" and v.get("canopy")]
+    prop=held[0] if len(held)==1 else None
+    targets={}
+    for n in report["flagged"]:
+        window=reply["windows"][(n-1)//BATCH]
+        row=window["frames"][str(n)]
+        if row["issue"]!="ok":
+            continue
+        face=row["face_"+actor]=="visible"
+        wrists=window.get("hands",{}).get("frames",{}).get(str(n),{}).get(actor,{})
+        holding={v for v in wrists.values() if v in ("left_holding","right_holding")}
+        hand=next(iter(holding)).replace("_holding","_hand") if len(holding)==1 else None
+        grip=bool(prop and hand and props[prop]["first"] in ("hand",hand)
+                  and row["grip_"+prop] in ("unclear",hand)
+                  and row["canopy_"+prop] in ("unclear","attached")
+                  and "unclear" in (row["grip_"+prop],row["canopy_"+prop]))
+        if face or grip:
+            targets[n]=(face,hand if grip else None)
+    if not targets:
+        return reply,report
+    numbers=sorted(targets)
+    _,images=comparison_images(engine,job,video,report,numbers)
+    revised=copy.deepcopy(reply)
+    observations=[]
+    for start in range(0,len(numbers),BATCH):
+        group=numbers[start:start+BATCH]
+        def choice(*values):
+            return {"type":"string","enum":[*values,"unclear"]}
+        fields={}
+        for n in group:
+            face,hand=targets[n]
+            item={}
+            if face:
+                item["view"]=choice("back_of_head","facial_features")
+            if hand:
+                item["support"]=choice("left_hand","right_hand","detached","absent")
+            fields[str(n)]=obj(item)
+        question=("Judge only the labelled source frames. For view, distinguish the BACK of a head from "
+                  "visible facial skin, eyes, nose or a readable side profile. Hair and a coat collar alone "
+                  "do not show a face. For support trace the umbrella rim, shaft, bent arm and hook. "
+                  "Name the anatomical supporting hand only if the shaft enters the grasp and the hook "
+                  "continues below it as one object, moving together. Fingers can be behind a sleeve. "
+                  "A gap, free handle, duplicated hook or floating canopy means detached. Use unclear for "
+                  "ambiguous evidence. Cite frame numbers, visible landmarks and any exception in evidence.")
+        form=obj(dict(frames=obj(fields),evidence={"type":"string","minLength":12,"maxLength":300}))
+        pictures=[(f"Source frame {n}",image) for n,image in zip(group,images[start:start+BATCH],strict=True)]
+        observed=engine.survey_opening(job,question,form,pictures)
+        observations.append(observed)
+        frames=observed.get("frames")
+        if (not isinstance(frames,dict) or set(frames)!=set(fields)
+                or not isinstance(observed.get("evidence"),str) or len(observed["evidence"].strip())<12):
+            continue
+        for n in group:
+            face,hand=targets[n]
+            check=frames[str(n)]
+            if not isinstance(check,dict):
+                continue
+            row=revised["windows"][(n-1)//BATCH]["frames"][str(n)]
+            if face and check.get("view")=="back_of_head":
+                row["face_"+actor]="obscured"
+            if hand and check.get("support")==hand:
+                row["grip_"+prop]=hand
+                row["canopy_"+prop]="attached"
+    result=evaluate(scan,revised,prompt)
+    result["rear_recheck"]=dict(initial=report["issues"],observations=observations)
+    return revised,result
 
 
 def comparison_frames(scan,report):
