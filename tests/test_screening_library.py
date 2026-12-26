@@ -45,6 +45,12 @@ class ScreeningLibraryTests(unittest.TestCase):
         self.state["reviews"][1].pop("guide_sha256")
         self.assertIsNone(self.screen()["clips"][0]["starting_image"])
 
+    def test_held_source_is_not_also_pending(self):
+        image=self.media("e")
+        self.state["takes"]["s"]=dict(image=image,hold={"family":"image"})
+        self.state["reviews"]=[dict(id="s",stage="image",sha256=image["sha256"],attempt=2,decision="repair")]
+        self.assertEqual([r["decision"] for r in self.screen()["images"]],["repair"])
+
     def test_include_other_pending_batch_members(self):
         guide=self.media("a")
         self.state["takes"]={

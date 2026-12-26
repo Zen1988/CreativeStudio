@@ -5,7 +5,7 @@ import unittest
 import uuid
 from unittest.mock import Mock, patch
 
-from studio import dispatch, flux3, flux_caption, workflows, qwen_edit, face_audit
+from studio import dispatch, flux3, flux_caption, workflows, qwen_edit, face_audit, still_models
 from studio.comfy import Pending
 from studio.engine import LiveEngine
 from studio.media import save_bytes
@@ -140,6 +140,172 @@ class FluxDirectorTests(unittest.TestCase):
         state["takes"]["b"]["prepared_flux"]="next"
         self.assertEqual(dispatch.group(state,{},None),["a","b"])
 
+    def test_switch_after_distinct_confirmed_opening_faults_only(self):
+        row=dict(id=self.shot["id"],stage="image",decision="repair",sha256="a",checks={"face_match":"fail"})
+        other=dict(row,sha256="b",checks={"opening_hand_scale":"fail"})
+        def choice(*rows,**shot):
+            return still_models.choose(self.engine,{"reviews":rows},{**self.shot,**shot})
+        with patch.object(still_models,"installed",return_value=True) as probe:
+            for ignored in (row, dict(other,stage="video"), dict(other,withdrawn=True),
+                            dict(other,decision="uncertain"), dict(other,id="other"),
+                            dict(other,checks={"framing":"fail","face_match":"uncertain"}),
+                            dict(other,original_review={"checks":{"framing":"fail"}})):
+                self.assertIsNone(choice(row,ignored))
+            for boundary in (dict(other,decision="pass"),dict(other,superseded_by_direction=True)):
+                self.assertIsNone(choice(row,boundary,dict(other,sha256="c")))
+            self.assertIsNone(choice(row,dict(other,qwen_edit={"source":"a"})))
+            for override in (dict(wall_plate=True),dict(surface_parent="s"),dict(relation="continue")):
+                self.assertIsNone(choice(row,other,**override))
+            probe.assert_not_called()
+            first=choice(row,other)
+            self.assertEqual(first["id"],"flux2")
+            failed=dict(row,sha256="c",still_profile=first)
+            second=choice(row,other,failed)
+            self.assertEqual(second["id"],"zimage")
+            self.assertEqual(choice(row,other,failed,dict(row,sha256="d",still_profile=second))["id"],"qwen")
+            self.engine.config["image"]["qwen_edit"]=False
+            self.assertEqual(choice(row,other,failed)["id"],"zimage")
+            probe.return_value=False
+            self.assertIsNone(choice(row,other))
+            probe.reset_mock()
+            self.engine.config["image"]["auto_still_models"]=False
+            self.assertIsNone(choice(row,other))
+            probe.assert_not_called()
+
+    def test_style_preference_starts_then_rotates_and_does_not_guess_from_people(self):
+        config=self.engine.config["image"]
+        config["style_models"]={"asian_live_action":"qwen","anime":"flux2","realism":"zimage"}
+        def start(style,rows=()):
+            base=dict(category="handoff")
+            selected=still_models.choose(self.engine,dict(reviews=rows),self.shot,style,base)
+            return selected["id"] if selected else "flux3"
+        with patch.object(still_models,"installed",return_value=True) as probe:
+            self.assertEqual(start("2000 年中国乡村心理悬疑片。35 mm 胶片"),"qwen")
+            self.assertEqual(start("Chinese anime"),"flux2")
+            self.assertEqual(start("Photorealistic street"),"zimage")
+            self.assertEqual(start("雨天"),"flux3")
+            row=dict(id=self.shot["id"],stage="image",decision="repair",checks={"identity":"fail"},
+                     still_profile=dict(id="qwen"),sha256="old")
+            self.assertEqual(start("Asian live action",[row]),"qwen")
+            self.assertEqual(start("Asian live action",[row,dict(row,sha256="other")]),"flux3")
+            probe.return_value=False
+            self.assertEqual(start("anime"),"flux3")
+            del config["style_models"]
+            probe.return_value=True
+            self.assertEqual(start("anime"),"flux2")
+            row=dict(id="another",stage="image",decision="pass",sha256="hash",
+                     still_profile=dict(id="flux2",style="anime",category="handoff"))
+            self.assertEqual(start("anime",[row,row]),"flux3")
+            rows=[row,dict(row,sha256="other",id="another2")]
+            self.assertEqual(start("anime",rows),"flux2")
+            self.assertEqual(start("realism",rows),"flux2")
+            self.assertEqual(start("Chinese live action",rows),"flux3")
+            rows[1]["withdrawn"]="identity error"
+            self.assertEqual(start("anime",rows),"flux3")
+
+    def test_switch_graphs_retain_references_and_resume_exact_model(self):
+        refs=self.refs+[save_bytes(self.root,b,".png","test") for b in (b"three",b"four")]
+        for ref in refs[1:]:
+            ref["role"]="identity_photo"
+        for key in still_models.NAMES:
+            job=dict(self.job,id=str(uuid.uuid4()),still_profile=dict(id=key),full_scene_caption=True)
+            engine=self.engine
+            engine.client.graph.side_effect=Pending("render")
+            with self.assertRaises(Pending):
+                engine.image(job,"Reference 1: street. Reference 4: giver.",refs,77)
+            graph=engine.client.graph.call_args.args[1]
+            if key=="qwen":
+                self.assertEqual(graph["latent"]["class_type"],"EmptySD3LatentImage")
+                self.assertEqual(graph["image1"]["inputs"]["image"],refs[1]["path"])
+                self.assertEqual(graph["image4"]["inputs"]["image"],refs[0]["path"])
+                self.assertIn("Picture 4: street. Picture 3: giver.",graph["positive"]["inputs"]["prompt"])
+                for side in ("positive","negative"):
+                    self.assertEqual(graph[side+"_4"]["inputs"]["latent"],["ref4",0])
+                self.assertEqual(graph["sample"]["inputs"]["seed"],77)
+            else:
+                self.assertEqual(graph["model"]["inputs"]["unet_name"],still_models.FLUX2)
+                self.assertEqual(graph["encoder"]["inputs"]["type"],"flux2")
+                self.assertEqual(graph["ref_3"]["inputs"]["image"],refs[3]["path"])
+                if key=="zimage":
+                    self.assertEqual(graph["layout_model"]["inputs"]["unet_name"],still_models.ZIMAGE)
+                    self.assertEqual(graph["layout_sample"]["inputs"]["negative"],["layout_negative",0])
+                    self.assertEqual(graph["layout_negative"]["class_type"],"ConditioningZeroOut")
+                    for side in ("positive","negative"):
+                        node="layout_guide_"+side
+                        self.assertEqual(graph["guide"]["inputs"][side],[node,0])
+                        self.assertEqual(graph[node]["inputs"]["conditioning"],[side+"_3",0])
+            job.pop("still_profile")
+            with self.assertRaises(Pending):
+                engine.image(job,"different",[],99)
+            self.assertEqual(engine.client.graph.call_args.args[1],graph)
+            (engine.directory(job)/"candidate.png").write_bytes(b"test")
+            saved=engine.image(job,"different",[],99)
+            self.assertEqual(saved["still_profile"]["id"],key)
+            self.assertIn("giver",saved["render_prompt"])
+            self.assertNotIn("flux_profile",saved)
+
+    def test_missing_optional_registry_cannot_break_render_selection(self):
+        for key in still_models.NAMES:
+            self.assertFalse(still_models.installed(self.engine.client,key))
+            self.engine.client.request.side_effect=OSError()
+            self.assertFalse(still_models.installed(self.engine.client,key))
+            self.engine.client.request.side_effect=None
+
+    def test_fantasy_preferences_can_use_different_workers_by_shot_type(self):
+        from studio import sdxl
+        config=self.engine.config["image"]
+        config["unet_name"]=still_models.FLUX2
+        config["style_models"]={"fantasy":{"environment":"sdxl","handoff":"qwen"}}
+        place={"set":{"kind":"location"}}
+        def route(category,assets):
+            return still_models.choose(self.engine,{},self.shot,"Epic high fantasy",dict(category=category),assets)
+        with patch.object(still_models,"installed",return_value=True),patch.object(sdxl,"available",return_value=True):
+            self.assertEqual(route("handoff",self.assets)["id"],"qwen")
+            self.assertEqual(route("environment",place)["id"],"sdxl")
+            self.assertIsNone(still_models.base_profile(self.engine,{"models":{"image":{"unet_name":"pin"}}},self.shot,self.assets))
+
+    def test_sdxl_uses_reviewed_actor_order_and_distinct_masks(self):
+        from studio import sdxl,lora_binding
+        refs=[dict(r,role="identity_photo") for r in self.refs]
+        row=dict(id=self.shot["id"],stage="image",sha256=self.refs[0]["sha256"],decision="repair",
+                 findings={"opening_face_a":"a · Position 2.","opening_face_b":"b · Position 1."},
+                 checks={"face_match":"fail"},attempt=5)
+        source=dict(self.refs[0],conditioning=dict(references=refs,shot_id=self.shot["id"],
+                    asset_versions={"a":None,"b":None},visible_cast=["a","b"]))
+        take=dict(rejected=source,hold=dict(family="image"),attempts=dict(image=2))
+        state=dict(takes={row["id"]:take},reviews=[row])
+        shot=dict(self.shot,relation="new_scene")
+        with patch.object(sdxl,"available",return_value=True):
+            selection=still_models.choose(self.engine,state,shot,assets=self.assets)
+        self.assertEqual(selection["id"],"sdxl")
+        self.assertTrue(still_models.reopen(state,shot,selection))
+        self.assertFalse(still_models.reopen(state,shot,selection))
+        self.assertEqual(take["take_offset"]+4,6)
+        job=dict(self.job,still_profile=selection,full_scene_caption=True)
+        self.engine.client.graph.side_effect=Pending("render")
+        with self.assertRaises(Pending):
+            self.engine.image(job,"Two actors",refs,seed=23)
+        graph=self.engine.client.graph.call_args.args[1]
+        self.assertEqual(graph["ref_0"]["inputs"]["image"],refs[1]["path"])
+        self.assertEqual(graph["face_1"]["inputs"]["attn_mask"],["mask_1",0])
+        self.assertEqual(graph["mask_1"]["inputs"]["x"],512)
+        self.assertEqual(graph["model"]["inputs"]["ckpt_name"],sdxl.CHECKPOINT)
+        graph["sample"]["inputs"]["model"]=["model",0]
+        with self.assertRaises(ValueError):
+            lora_binding.verify_graph(graph,{})
+        row["findings"]["opening_face_a"]="a · Position 1."
+        self.assertIsNone(sdxl.setup(state,shot,self.assets))
+
+    def test_reopening_never_changes_supplied_or_protected_takes(self):
+        key=self.shot["id"]
+        profile=dict(id="flux2",tried=["flux3"])
+        for flag in ("image","video_pass","model_recovery","protected_source","surface_parent","authored_start_only"):
+            take=dict(hold=dict(family="image"),rejected=dict(sha256="x"))
+            take[flag]=True
+            state=dict(takes={key:take},reviews=[dict(id=key,stage="image",decision="repair",sha256="x",attempt=5)])
+            self.assertFalse(still_models.reopen(state,dict(self.shot,relation="new_scene"),profile))
+            self.assertIn("hold",take)
+
     def test_text_expansion_preserves_trigger_and_rejects_empty_result(self):
         self.engine.text=Mock(return_value={"text":json.dumps({"caption":"A sweeping landscape with a glass building by a lake at sunrise."})})
         self.assertIn("Location trigger: XYZ",self.engine.prepare_flux_caption(self.job,"Location trigger: XYZ",[]))
@@ -215,6 +381,42 @@ class FluxDirectorTests(unittest.TestCase):
         self.assertEqual(edited["flux_profile"],image["flux_profile"])
         media.verify(original)
         media.verify(edited)
+
+    def test_one_texture_pass_between_flux_and_qwen(self):
+        from PIL import Image
+        from studio import media
+        shot=dict(self.shot,relation="new_scene")
+        row=dict(id=shot["id"],stage="image",decision="repair",sha256="a",
+                 checks=dict(cast="pass",anatomy="pass",opening_eyes_a="fail"))
+        state=dict(reviews=[row,dict(row,sha256="b",qwen_edit={"source":"raw"})])
+        profile=dict(id="C",category="handoff")
+        with patch.object(still_models,"installed",return_value=True):
+            self.assertIsNone(still_models.choose(self.engine,state,shot,base=profile))
+            self.assertTrue(profile["texture_pass"])
+            state["reviews"].append(dict(row,sha256="c",flux_profile=profile,qwen_edit={"source":"texture"}))
+            self.assertEqual(still_models.choose(self.engine,state,shot,base=dict(id="C"))["id"],"flux2")
+        path=self.root/"raw.png"
+        Image.new("RGB",(32,16),"grey").save(path)
+        original=dict(media.import_file(self.root,path,"image"),render_prompt="two people",flux_profile=profile)
+        with patch.object(qwen_edit,"installed",return_value=True):
+            qwen_edit.schedule(self.engine,shot,self.assets,original,81)
+        studio=Studio(Mock(root=self.root),self.engine)
+        self.engine.client.graph.side_effect=Pending("queued")
+        with self.assertRaises(Pending):
+            qwen_edit.finish(studio,self.job,original)
+        graph=self.engine.client.graph.call_args.args[1]
+        self.assertEqual(graph["schedule"]["class_type"],"ManualSigmas")
+        self.assertEqual(graph["source"]["inputs"]["image"],original["path"])
+        Image.new("RGB",(32,16),"white").save(self.engine.directory(self.job)/"edited.png")
+        texture=qwen_edit.finish(studio,self.job,original)
+        self.assertEqual(texture["flux2_touch"]["source"],original["sha256"])
+        self.assertNotIn("texture_pass",texture["pending_edit"])
+        job=dict(self.job,id=str(uuid.uuid4()))
+        Image.new("RGB",(32,16),"black").save(self.engine.directory(job)/"edited.png")
+        result=qwen_edit.finish(studio,job,texture)
+        self.assertEqual(result["qwen_edit"]["source"],texture["sha256"])
+        self.assertNotIn("pending_edit",result)
+        self.assertEqual(len({i["sha256"] for i in (original,texture,result)}),3)
 
     def test_qwen_edits_are_grouped_after_flux_before_reviews(self):
         state=dict(shots=[dict(id=k,relation="new_scene",image_prompt="Room",motion_prompt="Still") for k in "abc"],

@@ -54,6 +54,39 @@ class OpeningTests(unittest.TestCase):
             self.assertEqual(self.calls[0].args[3][1][1]["sha256"],"body")
         self.assertEqual(self.review(face,self.pose)["decision"],"pass")
 
+    def test_likeness_survives_a_gaze_correction(self):
+        self.spec["face_references"]=["Ana"]
+        face=dict(self.face,gaze="wrong_target",target_evidence="looks at camera instead of cup")
+        result=self.review(face,self.pose)
+        self.assertEqual(result["decision"],"repair")
+        self.assertEqual(result["checks"]["opening_face_a"],"pass")
+        self.assertEqual(result["checks"]["face_match"],"pass")
+        self.assertEqual(result["checks"]["opening_gaze_a"],"fail")
+        self.assertIn("Hairstyle",self.calls[0].args[1])
+        correction=director.primary_correction(self.shot,result)
+        self.assertIn("Preserve the matching face",correction)
+        self.assertNotIn("jaw",correction)
+        mismatch=self.review(dict(self.face,identity="different"),self.pose)
+        self.assertEqual(mismatch["checks"]["face_match"],"fail")
+        self.assertEqual(mismatch["checks"]["opening_gaze_a"],"pass")
+
+    def test_length_is_separate_from_style_and_identity(self):
+        self.spec["face_references"]=["Ana"]
+        for state,reason in [("plausible","long hair gathered into a bun"),("hidden","ends outside crop"),
+                             ("scripted","haircut in scene")]:
+            result=self.review(dict(self.face,hair_length=state,hair_evidence=reason),self.pose)
+            self.assertEqual(result["decision"],"pass")
+            self.assertEqual(result["checks"]["opening_hair_a"],"pass")
+        for reason in ("visible waist length becomes a buzz cut","buzz cut becomes waist length"):
+            result=self.review(dict(self.face,hair_length="changed",hair_evidence=reason),self.pose)
+            self.assertEqual(result["decision"],"repair")
+            self.assertEqual(result["checks"]["face_match"],"pass")
+            self.assertEqual(result["checks"]["opening_hair_a"],"fail")
+            self.assertIn("hair length",director.primary_correction(self.shot,result))
+            self.assertNotIn("jaw",result["correction"])
+        result=self.review(dict(self.face,hair_length="changed",hair_evidence="unclear"),self.pose)
+        self.assertEqual(result["decision"],"uncertain")
+
     def test_visibility_and_pose(self):
         self.spec["face_references"]=["Ana"]
         for fault in (dict(readiness="blocked"),dict(possession="shared"),dict(possession="duplicate"),dict(receiver_fingers="touching")):

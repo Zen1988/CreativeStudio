@@ -39,6 +39,24 @@ def resolve(client, request):
 
 def verify_graph(graph, request, video=False):
     """Walk backwards from each active guider so disconnected loaders cannot pass."""
+    if not video and graph.get("model",{}).get("class_type")=="CheckpointLoaderSimple":
+        link=graph.get("sample",{}).get("inputs",{}).get("model")
+        for i in reversed(range(sum(n.get("class_type")=="IPAdapterAdvanced" for n in graph.values()))):
+            face=graph.get(f"face_{i}",{})
+            if link!=[f"face_{i}",0] or face.get("class_type")!="IPAdapterAdvanced":
+                raise ValueError("Disconnected SDXL portrait conditioning.")
+            link=face["inputs"]["model"]
+        if bindings(request) or link!=["model",0]:
+            raise ValueError("Incompatible SDXL model or adapter.")
+        return
+    if not video and graph.get("model",{}).get("class_type")=="UnetLoaderGGUF":
+        if (bindings(request) or graph.get("sample",{}).get("inputs",{}).get("model")!=["norm",0]
+                or graph.get("norm",{}).get("class_type")!="CFGNorm"
+                or graph["norm"]["inputs"]["model"]!=["shift",0]
+                or graph.get("shift",{}).get("class_type")!="ModelSamplingAuraFlow"
+                or graph["shift"]["inputs"]["model"]!=["model",0]):
+            raise ValueError("Unexpected model chain in Qwen starting image.")
+        return
     passes = [("guide_1","first_pass_"), ("guide_2","second_pass_")] if video else [("guide","")]
     for node_id, prefix in passes:
         expected = bindings(request, prefix)

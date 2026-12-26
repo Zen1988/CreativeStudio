@@ -55,7 +55,7 @@ def prepare(engine,previous,folder):
     raw output. A finished transition or an old render without extra frames
     stays on the standard nine-frame continuation path.
     """
-    if not previous or not previous.get("graph_path") or previous.get("finished_exit") or previous.get("black_hold"):
+    if not previous or not previous.get("graph_path") or previous.get("finished_exit") or previous.get("black_hold") or previous.get("tail_repairs"):
         return None
     accepted = media.verify(previous)
     root = Path(previous["graph_path"]).parent

@@ -116,9 +116,26 @@ function takePlan(session,clip){
   }
   if(route)rows.push(['Starting mark',route.origin],['Path',route.path],['End mark',route.destination]);
   const flux=clip.flux_profile;
-  if(clip.editing)rows.unshift(['Qwen Image Edit','Pending · showing FLUX original']);
+  const alternative=clip.still_profile;
+  const selected=alternative||flux;
+  if(clip.video_model)rows.unshift(['Video model',clip.video_model]);
+  if(clip.pending_tail)rows.unshift(['Video repair','Keep frames 1–'+(clip.pending_tail.start-1)+' · continue at '+clip.pending_tail.start]);
+  if(clip.tail_repairs?.length)rows.unshift(['Video continuation',clip.tail_repairs.map(t=>'Kept 1–'+(t.start-1)+' · resumed at '+t.start).join(' / ')]);
+  if(clip.evidence_rechecks?.length)rows.unshift(['Evidence rechecked',clip.evidence_rechecks.map(r=>r.subject).join(', ')]);
+  if(selected?.style)rows.unshift(['Style preference',selected.style.replaceAll('_',' ')+' · '+selected.selection]);
+  if(alternative){
+    rows.unshift(['Starting image model',alternative.name]);
+    if(alternative.rejections>=2)rows.unshift(['Automatic switch',alternative.rejections+' rejected starting images · '+
+        alternative.faults.map(k=>k.replaceAll('_',' ')).join(', ')]);
+  }
+  if(clip.editing)rows.unshift(['Editing',clip.flux2_touch?'Qwen pending · showing FLUX 2 texture':flux?.texture_pass?'FLUX 2 texture and Qwen pending':'Qwen pending · showing FLUX original']);
+  if(clip.flux2_touch)rows.unshift(['FLUX 2 texture',clip.flux2_touch.model]);
   if(clip.edit_notice)rows.unshift(['Image edit',clip.edit_notice]);
   if(clip.qwen_edit)rows.unshift(['Qwen Image Edit',clip.qwen_edit.model]);
+  if(clip.repairing)rows.unshift(['SDXL repair pending',clip.repairing]);
+  const patch=clip.local_repair;
+  if(patch)rows.unshift(['SDXL local repair',patch.name+' · '+patch.kind+(patch.portrait?' · portrait guided':'')]);
+  if(clip.repair_history?.length>1)rows.unshift(['Repair sequence',clip.repair_history.map(p=>p.name+' · '+p.kind).join(' → ')]);
   if(flux){
     rows.unshift(['FLUX 3 · '+esc(flux.id),flux.unet_name+' · '+flux.steps+' steps · CFG '+flux.cfg],
       ['Selection',flux.category+' · '+flux.observations+' reviewed examples'+
@@ -130,8 +147,12 @@ function takePlan(session,clip){
   }
   if(!rows.length&&!clip.caption)return '';
   return '<div class="scene-meta-tags">'+rows.map(([label,value])=>'<div><b>'+label+'</b>'+esc(value)+'</div>').join('')+'</div>'+
-    (clip.caption?'<details><summary>'+(clip.kind==='image'?'Exact image prompt':'Exact LTX prompt')+'</summary><pre>'+esc(clip.caption)+'</pre></details>':'')+
-    (clip.qwen_edit?'<details><summary>Exact Qwen edit prompt</summary><pre>'+esc(clip.qwen_edit.prompt)+'</pre></details>':'');
+    (clip.caption?'<details><summary>'+(clip.kind==='image'?'Exact image prompt':clip.video_model==='MiniMax H3 Ref2VA'?'Exact H3 prompt':'Exact LTX prompt')+'</summary><pre>'+esc(clip.caption)+'</pre></details>':'')+
+    (clip.raw_image?'<details><summary>FLUX 3 source before texture pass</summary>'+image({path:clip.raw_image})+'</details>':'')+
+    (clip.flux2_touch?'<details><summary>Exact FLUX 2 texture prompt</summary><pre>'+esc(clip.flux2_touch.prompt)+'</pre></details>':'')+
+    (clip.qwen_edit?'<details><summary>Exact Qwen edit prompt</summary><pre>'+esc(clip.qwen_edit.prompt)+'</pre></details>':'')+
+    (clip.evidence_rechecks?.length?'<details><summary>First and second observations</summary><pre>'+esc(JSON.stringify(clip.evidence_rechecks,null,2))+'</pre></details>':'')+
+    (patch?'<details><summary>SDXL repair prompt and failed checks</summary><pre>'+esc(patch.prompt+'\n'+Object.values(patch.failed||{}).join('\n'))+'</pre></details>':'');
 }
 function showBibleAddendum(book){
   const panel=$('#bibleAddendum');
@@ -273,7 +294,8 @@ function showScreening(p){
       if(r.kind==='image'&&r.original_image){
         player.innerHTML=image({path:show?r.original_image:r.path});
         panel.preview=show;
-        preview.textContent=show?'Back to Qwen edit':'Compare FLUX original';
+        preview.textContent=r.local_repair?(show?'Back to SDXL repair':'Compare before repair'):
+          show?'Back to Qwen edit':r.flux2_touch?'Compare FLUX 2 texture':'Compare FLUX original';
         return;
       }
       const video=player.querySelector('video');

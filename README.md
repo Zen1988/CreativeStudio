@@ -4,6 +4,8 @@ Creative Studio is a local filmmaking app for turning a story, song and visual r
 
 **Start with a short test.** Download the [editable film bible](studio/web/film-bible.docx), add pictures under the matching headings, and open **New production**. For a writing partner, add the template to a ChatGPT Project and paste the [project instructions](studio/web/ChatGPT-Project-Instructions.md) into its instructions. Replace the example story with your own. Review the resulting DOCX and the import preview before publishing any reference.
 
+See the [Director repair workflow](#director-repair-workflow) and [model and folder checklist](#model-and-folder-checklist) to enable local image corrections and video continuation.
+
 ## Prerequisites
 
 | Component | What to prepare |
@@ -93,6 +95,67 @@ These are the filenames for the example configuration. Put them under the corres
 
 For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3vl_4b_bf16.safetensors` and the FLUX 2 VAE. The built-in video path supports the LTX 2.5 diffusion model with separate video and audio VAEs, two sampling passes and a 2× latent upscaler.
 
+### Director repair workflow
+
+The Director tries to keep a good composition. For example, if an actor looks at the camera during a handoff, the first repair can address the eyes. The next can separate the fingers from the cup. The Director reviews the whole frame after each change.
+
+| What the Director finds | What it does |
+| --- | --- |
+| Verdict contradicts visible evidence | Requests an independent visual check. When the subject is unambiguous it compares a face crop with the approved portrait and checks gaze separately against the scene. Both observations remain available for review. |
+| A local defect in a generated opening | Selects one actor and one bounded region. SDXL can correct a face, eyes, hand or clothing. A gaze repair can use the matching portrait when pose, glasses and intended direction agree. |
+| A patch changes protected pixels or breaks a passing check | Keeps the prior image. A failed visual check can get one alternate seed from that source. Accepted areas stay protected during subsequent steps. Up to six separate regions can be repaired. |
+| The actor, mask or remaining defect cannot be resolved safely | Retains the composition for review. A held draft cannot advance to video. The Director can work on independent shots. |
+| The cast count, framing, layout or other structural checks fail | Allows a fresh composition and, when eligible, a different model. |
+| A complete video scan confirms a later defect | Tries an LTX continuation using the verified prefix. It checks the complete joined clip again. |
+
+**Example at 24 fps.** If the first confirmed defect is frame 21, Studio keeps frames 1–20. LTX 2.5 receives frames 12–20 as nine frames of motion context. The remaining soundtrack starts at 20/24 seconds. The assembled video plays the retained frames once, starts the replacement at frame 21 and copies the original audio stream. Studio compares decoded frames 1–20 and verifies the final frame count. The join still needs a fresh review.
+
+This path supports up to three continuation attempts on generated 1024 × 576, 24 fps LTX 2.5 clips with the original 24 kHz mono WAV. An unclear boundary, a defect in the first nine frames, a finished exit effect or an incompatible source uses the existing review and retake logic. No additional video model is needed. Install ComfyUI-VideoHelperSuite for `VHS_LoadVideoPath` and make FFmpeg with libx264 and FFprobe available to Studio.
+
+In **Watch a take → Shooting plan**, look for the repair sequence, conflicting observations and retained frame numbers. Use **Compare before repair** to inspect the previous image. The viewer keeps earlier takes. Repairs never grant approval by themselves.
+
+### Model and folder checklist
+
+Start with the [baseline FLUX 2 and LTX 2.5 files](#model-files) and a working local vision reviewer. Add only the bundles you need. The paths below are relative to the ComfyUI models directory. For example, a model root of `D:\AI\models` puts SDXL Base at `D:\AI\models\checkpoints\sd_xl_base_1.0.safetensors`. Use the exact loader filenames shown here for automatic selection.
+
+| Capability | Files under the ComfyUI models directory | Additional requirements |
+| --- | --- | --- |
+| Local gaze, hand and clothing repairs | `checkpoints/sd_xl_base_1.0.safetensors` | Studio landmark detector below, native ComfyUI crop, mask and composite nodes |
+| Portrait-guided face patch | `ipadapter/ip-adapter-plus-face_sdxl_vit-h.safetensors`<br>`clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors`<br>`checkpoints/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors` | SDXL Base above and ComfyUI_IPAdapter_plus with `IPAdapterAdvanced`. The shared availability check also looks for Juggernaut. FaceID Plus and a trained LoRA are unnecessary. |
+| SDXL alternate composition | `checkpoints/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors` | Empty settings can use just the checkpoint. Cast conditioning also uses the face adapter bundle. This route can redraw the full frame. |
+| FLUX 3 Klein | `diffusion_models/flux3-image-klein-int8-convrot.safetensors`<br>`text_encoders/qwen3vl_4b_bf16.safetensors`<br>`vae/flux2-vae.safetensors` | Optional profile D adds `diffusion_models/flux3-image-klein-base-bf16.safetensors` |
+| FLUX 2 texture pass | `diffusion_models/flux-2-klein-4b-fp8.safetensors`<br>`text_encoders/qwen_3_4b.safetensors`<br>`vae/flux2-vae.safetensors` | Reuses the baseline FLUX 2 bundle |
+| Z-Image Turbo layout | `diffusion_models/z_image_turbo_bf16.safetensors`<br>`text_encoders/qwen_3_4b.safetensors`<br>`vae/ae.safetensors` | FLUX 2 completes the reference-conditioned still |
+| Qwen Image Edit 2511 | `diffusion_models/qwen-image-edit-2511-Q5_K_M.gguf`<br>`text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors`<br>`vae/qwen_image_vae.safetensors` | ComfyUI-GGUF and the [Qwen edit nodes](#optional-qwen-pass-before-video) |
+| Optional MiniMax H3 dance retry | `diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors`<br>`text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`<br>`vae/minimax_h3_video_vae_fp16.safetensors`<br>`vae/minimax_h3_audio_vae_fp32.safetensors` | Native `MiniMaxH3ReferenceToVideo`, `MiniMaxH3AddGuide` and `res_multistep`. [Disabled by default](#optional-dance-retry-with-minimax-h3). |
+
+**Studio landmark detector.** Install compatible PyTorch and TorchVision in the Python environment that runs Studio. Run this once in that environment to cache the detector.
+
+```sh
+python -c "from torchvision.models.detection import KeypointRCNN_ResNet50_FPN_Weights as W; W.COCO_V1.get_state_dict(progress=True, check_hash=True, weights_only=True)"
+```
+
+The default file is `~/.cache/torch/hub/checkpoints/keypointrcnn_resnet50_fpn_coco-fc266e95.pth`. With `TORCH_HOME` set, use `<TORCH_HOME>/hub/checkpoints/`. The Director checks the local cache during production and skips landmark-dependent patches when it cannot reliably locate the actors. The matching Gemma vision model and projector are configured separately under `image_quality` in [setup](#install-and-run).
+
+**Configuration.** Merge the following keys into the existing sections of your private `studio/config.local.json`. Keep your model names, local paths and other settings. These values show the defaults.
+
+```json
+{
+  "image": {
+    "auto_still_models": true,
+    "local_repair": true,
+    "flux2_touch": true,
+    "qwen_edit": true
+  },
+  "video": {
+    "repair_tail": true,
+    "h3_dance_retries": false
+  }
+}
+```
+
+Restart ComfyUI after adding custom nodes and refresh the loader lists after adding weights. Verify each filename appears in the corresponding loader. Restart Studio after changing its configuration. If a route is skipped, check the exact names, available nodes and the shot's eligibility. A supplied start, locked surface, continuation opening or bound character LoRA is protected from automatic still patches. The optional FLUX 2 texture and Qwen passes can change an entire initial candidate before review. They are separate from the masked repair steps.
+
 ### Director stills with FLUX 3
 
 The Director expands the opening into a single caption before rendering. With local image review enabled and its model and projector configured, it sees the same ordered references as the image generator. Otherwise it uses the local text planner. The caption is cached by direction, model and reference hashes. Grouped jobs prepare captions together. Once a graph exists, retries of that job reuse it. See **Watch a take → Shooting plan** for the rendered caption and any automatic profile.
@@ -102,6 +165,38 @@ For new INT8 shots, the Director ranks Euler/simple schedules separately for env
 For a local calibration, optionally place `flux3_calibration.json` in the Studio data directory alongside the database. For example, `{"version":1,"scores":{"handoff":{"A":0.4,"C":0.7}}}` supplies one initial observation per listed profile, from 0 to 1. Other category keys are `solo`, `ensemble` and `environment`. A score affects selection only. No score approves a take.
 
 Set `image.auto_flux3` to `false` to use the configured model's default schedule. Explicit `image.flux3_steps` (1–150) or `image.flux3_cfg` (greater than 0 and at most 30), a manual model selection or a custom LoRA also disable automatic switching. For handoffs the Director checks who supports the object, wrist and hand scale, and whether the receiver has turned toward the giver before reaching. Looking down toward an offered object is valid. Authored framing and eyelines take precedence.
+
+### First choice by style and model changes after repeated failures
+
+Opening reviews report the actor's likeness, gaze and hair length separately. Tying, pinning or releasing hair of a plausible length is allowed. A visible unexplained length change needs a styling correction. Hidden ends do not establish a haircut. A gaze failure still blocks the take while preserving a matched face.
+
+The automatic Director reads the written project style for anime, fantasy, Asian live action or realism. Other directions use the default group. Without observations it tries SDXL for eligible single-location establishing shots in realistic or fantasy productions, FLUX 2 for anime and general photorealism, and the configured workflow otherwise. These are starting preferences. For each shot type it compares up to 20 distinct reviewed stills per model in the same cut, excluding the current shot. An alternative needs two passes and a higher adjusted pass rate to displace the configured model based on history. No model preference is inferred from portraits.
+
+To specify the initial choice, set a map such as `"style_models": {"asian_live_action": "flux3", "realism": "flux2", "anime": "qwen", "fantasy": {"environment":"sdxl","solo":"qwen","ensemble":"flux2","handoff":"zimage"}}` under `image` in your local configuration. These are examples. An unavailable preference falls back to the configured workflow. Unlike a manual model lock, a preference still allows switching.
+
+SDXL can start an empty setting from one location view. For an eligible face repair it uses the rejected composition as an image guide and separate left-to-right portrait masks based on the actual review. It needs `Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors` in checkpoints. Cast repairs also require IPAdapter Plus, `ip-adapter-plus-face_sdxl_vit-h.safetensors` in ipadapter and `CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors` in clip_vision. Missing or ambiguous actor positions, a cast count failure, or changed references prevent that repair. Models are checked locally before use.
+
+For a localized issue, see the [repair workflow](#director-repair-workflow). The model changes below apply when the Director needs a fresh composition.
+
+After repeated defects, if the preceding Qwen edit passed cast and anatomy checks, the Director can try one fresh FLUX 3 still followed by a three-step low-noise FLUX 2 texture pass and a Qwen edit. Each stage uses its own saved image and job ID. The final edit covers the whole frame. If it fails review, the Director checks the immediate source independently. The shooting plan shows the original and the texture pass. Set `image.flux2_touch` to `false` to skip the middle stage.
+
+Between batches the Director can reopen an older image hold once for up to two more attempts when it has a confirmed rejection and an untried model available. Uncertain reviews, protected sources and video holds are left for review.
+
+With automatic FLUX 3 enabled, two distinct rejected stills in the same shot with confirmed identity, face, proportion, hand or anatomy failures trigger a model change on the next fresh attempt. A passing still or superseded direction resets the count. Duplicate reviews, uncertain findings and video failures do not count. When the original and its edit were both reviewed, only the original contributes to the count.
+
+The Director tries the least-used installed option for that shot, favoring the preferred starting model on ties. After repeated FLUX 3 failures, the other routes in default order are as follows.
+
+1. FLUX 2 Klein with `flux-2-klein-4b-fp8.safetensors`, `qwen_3_4b.safetensors` and `flux2-vae.safetensors`.
+2. Z-Image Turbo with `z_image_turbo_bf16.safetensors`, `qwen_3_4b.safetensors` and `ae.safetensors`. Its text-only composition guides a FLUX 2 render with all original references.
+3. Qwen Image Edit 2511 with a blank canvas and the approved references. Three pictures can enter its vision encoder. Extra references condition the diffusion model directly.
+
+The usual review and attempt limits apply. Locked surfaces, continuations, supplied starts, pinned models and LoRAs keep their original workflow. Use `image.auto_still_models: false` to keep automatic tuning within FLUX 3. Setting `image.qwen_edit` to `false` disables both Qwen paths. The shooting plan shows the model and the checks that triggered the switch.
+
+### Optional dance retry with MiniMax H3
+
+Set `"h3_dance_retries": true` in the local `video` configuration to try the local Ref2VA model once after two distinct motion failures from the same reviewed opening in a music project. This experimental route defaults to off. It uses the opening as both a reference and a frame-zero guide, conditions on the existing soundtrack, and trims the result to the shot duration with the original audio. Only independent 4–15 second dance shots are eligible. Dialogue, linked continuations, pinned video models, custom video LoRAs and locked guides stay on LTX. The trial uses the normal review and attempt limits.
+
+ComfyUI needs `minimax_h3_ref2va_pruned_int8_convrot.safetensors`, `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, `minimax_h3_video_vae_fp16.safetensors`, `minimax_h3_audio_vae_fp32.safetensors`, and the native H3 reference and guide nodes.
 
 ### Optional Qwen pass before video
 

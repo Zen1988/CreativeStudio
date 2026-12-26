@@ -15,6 +15,7 @@ from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review, repair_memory
 from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender, ost_score
 from . import opening_review
+from . import local_repair, evidence_review, tail_repair
 
 
 def basis(project):
@@ -173,6 +174,12 @@ def inspect(engine, job, images, description, temporal=False):
     findings = response.get("findings") or {}
     values = dict(values)
     evidence = str(response["evidence"])
+    rechecks=None
+    if not temporal:
+        findings=dict(findings) if isinstance(findings,dict) else {}
+        rechecks=evidence_review.group(engine,job,images,description,values,findings,evidence,checks)
+        if rechecks:
+            evidence=" ".join(f"{k}: {findings[k]}" for k in findings if values.get(k)!="pass") or "Independent visual check. "+str(findings)
     for key in rules:
         if (key=="relative_height" and values[key]=="not_applicable"
                 and str(findings.get(key) or "").strip().lower() not in ("","none","n/a","not_applicable")):
@@ -236,6 +243,7 @@ def inspect(engine, job, images, description, temporal=False):
     if ending_issue:
         evidence = ending_issue+" "+evidence
     return {"decision":decision, "checks":values, "evidence":evidence[:900],
+            **({"evidence_rechecks":rechecks} if rechecks else {}),
             "findings":findings, "observation":response.get("observation"), "correction":correction[:600]}
 
 
@@ -702,7 +710,9 @@ def screening(directory, job):
     audit=state.get("face_audit") or {}
     session["face_flags"]={k:v["evidence"] for k,v in audit.get("results",{}).items() if v["status"]=="flag"}
     session["plan_adaptations"] = state.get("plan_adaptations",[])
-    session["batch"] = [{"id":key,"phase":("Qwen edit" if (takes.get(key,{}).get("image") or {}).get("pending_edit")
+    session["batch"] = [{"id":key,"phase":("Continue video" if (takes.get(key,{}).get("video") or {}).get("pending_tail")
+                                          else "SDXL repair" if (takes.get(key,{}).get("image") or {}).get("pending_repair")
+                                          else "Qwen edit" if (takes.get(key,{}).get("image") or {}).get("pending_edit")
                                           else ("Planning","Render","Review")[dispatch.phase(takes.get(key,{}))]),
                          "repair":bool(takes.get(key,{}).get("recovery") or takes.get(key,{}).get("priority"))}
                         for key in state.get("batch",[])]
@@ -742,12 +752,17 @@ def screening(directory, job):
             guide=r.get("guide_sha256")
             if not guide and (take.get("video") or {}).get("sha256")==r["sha256"]:
                 guide=(take.get("image") or {}).get("sha256")
-            entry.update(caption=r.get("caption"),starting_image=saved_path(guide,"image"))
+            entry.update(caption=r.get("caption"),video_model=r.get("video_model"),starting_image=saved_path(guide,"image"),
+                         tail_repairs=r.get("tail_repairs"))
             session["clips"].append(entry)
         else:
             entry.update(caption=r.get("caption",""),flux_profile=r.get("flux_profile"),
+                         flux2_touch=r.get("flux2_touch"),raw_image=saved_path((r.get("flux2_touch") or {}).get("source"),"image"),
+                         still_profile=r.get("still_profile"),
                          qwen_edit=r.get("qwen_edit"),edit_notice=r.get("edit_notice"),
-                         original_image=saved_path((r.get("qwen_edit") or {}).get("source"),"image"))
+                         local_repair=r.get("local_repair"),repair_history=r.get("repair_history"),
+                         evidence_rechecks=r.get("evidence_rechecks"),
+                         original_image=saved_path((r.get("local_repair") or r.get("qwen_edit") or {}).get("source"),"image"))
             session["images"].append(entry)
     session["deferred"] = [key for key,t in takes.items() if t.get("deferred") or t.get("hold")]
     for _,shot in work_order(state):
@@ -769,16 +784,25 @@ def screening(directory, job):
         item=take.get(stage)
         if not item or take.get(stage+"_pass") or not Path(item["path"]).is_file():
             continue
+        if take.get("hold") and any(r.get("id")==target and r.get("stage")==stage and r.get("sha256")==item.get("sha256")
+                                    for r in state["reviews"]):
+            continue
         entry=dict(id=target,path=item["path"],decision="pending",references=take.get("references",[]),
                    blocking=take.get("shooting_plan") or take.get("blocking"),
                    attempt=take.get("take_offset",0)+take.get("attempts",{}).get(stage,0)+(4 if take.get("recovery") else 1))
         if stage=="video":
-            entry.update(caption=item.get("render_prompt",""),starting_image=(take.get("image") or {}).get("path"))
+            entry.update(caption=item.get("render_prompt",""),video_model=item.get("video_model"),
+                         tail_repairs=item.get("tail_repairs"),pending_tail=item.get("pending_tail"),
+                         starting_image=(take.get("image") or {}).get("path"))
         else:
             entry.update(caption=item.get("render_prompt",""),flux_profile=item.get("flux_profile"),
+                         flux2_touch=item.get("flux2_touch"),raw_image=saved_path((item.get("flux2_touch") or {}).get("source"),"image"),
+                         still_profile=item.get("still_profile"),
                          qwen_edit=item.get("qwen_edit"),edit_notice=item.get("edit_notice"),
                          editing=bool(item.get("pending_edit")),
-                         original_image=saved_path((item.get("qwen_edit") or {}).get("source"),"image"))
+                         repairing=(item.get("pending_repair") or {}).get("kind"),local_repair=item.get("local_repair"),
+                         repair_history=item.get("repair_history"),
+                         original_image=saved_path((item.get("local_repair") or item.get("qwen_edit") or {}).get("source"),"image"))
         pending.append((stage,entry))
     pending.sort(key=lambda pair:pair[1]["id"]==session.get("target"))
     for order,(stage,entry) in enumerate(pending,len(state["reviews"])):
@@ -978,6 +1002,22 @@ def run(studio, job):
                 apply_recheck(state,row,candidate,result,shot)
                 advance()
         grouped = getattr(engine,"maps_production",False) is True and engine.config.get("director_batch",True)
+        if (not state.get("batch") and hasattr(type(engine),"prepare_flux_caption")
+                and not any(t.get("after_step") for t in state["takes"].values())):
+            from . import still_models
+            for held in state["shots"]:
+                item=state["takes"].get(held["id"],{})
+                if ((item.get("hold") or {}).get("family")!="image" or item.get("model_recovery")
+                        or held["relation"]!="new_scene"
+                        or any(project["assets"][k].get("active_lora") for k in held["asset_ids"])):
+                    continue
+                assets={k:project["assets"][k]["approved"] for k in held["asset_ids"]}
+                base=still_models.base_profile(engine,state,held,assets)
+                if base:
+                    profile=still_models.choose(engine,state,held,project["style"],base,assets)
+                    if still_models.reopen(state,held,profile):
+                        progress(held["id"]+" · retrying held opening with "+profile["name"])
+                        advance()
         if grouped and not any(t.get("after_step") for t in state["takes"].values()):
             old_batch = state.get("batch",[])
             if dispatch.group(state,project,prepare_selected)!=old_batch:
@@ -1041,11 +1081,34 @@ def run(studio, job):
             stage = f"{target} · "+("automatic repair · " if recovery else "")
             number = attempt+1+(3 if recovery else 0)
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
+            if family=="video" and (take.get("video") or {}).get("pending_tail"):
+                tail=take["video"]["pending_tail"]
+                progress(stage+f"keeping frames 1–{tail['start']-1} · continuing at {tail['start']}")
+                retry=child(job,node["id"]+"-tail-"+tail["source"]+"-"+str(len(take["video"].get("tail_repairs",[]))),"shot_video",target)
+                try:
+                    take["video"]=tail_repair.finish(worker,retry,take,shot)
+                except ValueError as error:
+                    take["video"].pop("pending_tail")
+                    take["video"]["tail_failed"]=str(error)[:220]
+                advance()
+            if family=="image" and (take.get("image") or {}).get("pending_repair"):
+                original=take["image"]
+                plan=original["pending_repair"]
+                progress(stage+f"SDXL · repairing {plan['name']} · {plan['kind']}")
+                patch_node=child(job,node["id"]+"-patch-"+original["sha256"]+("-retry" if plan.get("retry") else ""),"shot_image",target)
+                try:
+                    take["image"]=local_repair.finish(worker,patch_node,original)
+                except ValueError as error:
+                    original.pop("pending_repair")
+                    original.update(repair_attempted=True,edit_notice="Local repair declined. "+str(error)[:180])
+                advance()
             if family=="image" and (take.get("image") or {}).get("pending_edit"):
                 from . import qwen_edit
-                progress(stage+"Qwen Image Edit · refining starting image before review")
                 original=take["image"]
-                edit_node=child(job,node["id"]+"-qwen-"+original["sha256"],"shot_image",target)
+                texture=original["pending_edit"].get("texture_pass")
+                progress(stage+("FLUX 2 · refining texture" if texture else "Qwen Image Edit · refining starting image before review"))
+                suffix="-texture-" if texture else "-qwen-"
+                edit_node=child(job,node["id"]+suffix+original["sha256"],"shot_image",target)
                 take["image"]=qwen_edit.finish(worker,edit_node,original)
                 advance()
             if (family=="video" and shot["relation"]!="continue" and not take.get("video")
@@ -1282,20 +1345,34 @@ def run(studio, job):
                     try:
                         if (family=="image" and shot["relation"]!="continue"
                                 and hasattr(type(engine),"prepare_flux_caption")
-                                and "flux3" in engine.config.get("image",{}).get("unet_name","").lower()
                                 and not (engine.directory(node)/"graph.json").exists()):
-                            from . import flux3
-                            if grouped and take.get("prepared_flux")!=node["id"]:
-                                progress(stage+"preparing reference-aware FLUX caption")
+                            from . import still_models
+                            is_flux3="flux3" in engine.config.get("image",{}).get("unet_name","").lower()
+                            if grouped and is_flux3 and take.get("prepared_flux")!=node["id"]:
+                                progress(stage+"preparing reference-aware still caption")
                                 try:
                                     worker.render_shot({**node,"prepare_flux":True},production,target,previous)
                                 except Pending as wait:
-                                    progress(stage+"FLUX caption · "+str(wait))
+                                    progress(stage+"Still caption · "+str(wait))
                                     raise
                                 take["prepared_flux"]=node["id"]
                                 advance()
                             if not any(project["assets"][k].get("active_lora") for k in shot["asset_ids"]):
-                                node["flux_profile"]=flux3.choose(engine,state,shot,approved)
+                                base=still_models.base_profile(engine,state,shot,approved)
+                                if base:
+                                    alternative=still_models.choose(engine,state,directed,project["style"],base,approved)
+                                    if alternative:
+                                        node["still_profile"]=alternative
+                                        progress(stage+"trying "+alternative["name"])
+                                    elif is_flux3:
+                                        node["flux_profile"]=base
+                        if family=="video" and project.get("mode")=="music" and getattr(engine,"config",{}).get("video",{}).get("h3_dance_retries"):
+                            from . import h3
+                            if (h3.retry(state,directed,take,engine.config["video"])
+                                    and not (index+1<len(state["shots"]) and state["shots"][index+1]["relation"]=="continue")
+                                    and not (engine.directory(node)/"graph.json").exists() and h3.installed(engine.client)):
+                                node["h3_retry"]=True
+                                progress(stage+"trying "+h3.NAME+" for dance continuity")
                         take[family] = worker.render_shot(node, production, target, previous)
                         if family=="image" and take[family].get("flux_profile"):
                             from . import qwen_edit
@@ -1331,7 +1408,9 @@ def run(studio, job):
                 take["video"] = edit_continuity.finish_exit(worker,node,take["video"],white)
                 advance()
             progress(f"{stage}checking {family} take {attempt+1}/{limit}")
-            review_job = child(job, node["id"]+"-review-v5")
+            patched=family=="image" and take["image"].get("local_repair")
+            separate=patched or (family=="image" and take["image"].get("repair_attempted")) or take[family].get("tail_repairs")
+            review_job = child(job, node["id"]+("-review-local-"+take[family]["sha256"] if separate else "-review-v5"))
             # Judge the planned beat. Retry captions can contain directions that
             # contradict the action, including the requested end state.
             review_shot = review_direction(state,index)
@@ -1339,12 +1418,36 @@ def run(studio, job):
             if family=="video" and getattr(engine,"scans_every_frame",False) is True:
                 scan = scan_take(engine,job,project,index,take,previous)
             outcome = review_candidate(engine,review_job,review_shot,project,take,family,previous,scan)
-            if family=="image" and take["image"].get("qwen_edit") and outcome["decision"]!="pass":
+            if family=="video" and scan and engine.config.get("video",{}).get("repair_tail",True):
+                if repair:=tail_repair.propose(take["video"],outcome):
+                    take["video"]["pending_tail"]=repair
+                    advance()
+            if patched and patched.get("before") and not take["image"].get("patch_checked"):
+                original=take["image"]
+                take["image"]=local_repair.reconcile(worker.project_root(project["id"]),original,outcome)
+                if take["image"]["sha256"]!=original["sha256"]:
+                    advance()
+            originals=[]
+            if family=="image" and not patched and take["image"].get("qwen_edit") and outcome["decision"]!="pass":
                 from . import qwen_edit
                 progress(stage+"checking the original FLUX still before a retake")
                 original_job=child(job,node["id"]+"-review-original-v1")
-                outcome=qwen_edit.compare_source(worker.project_root(project["id"]),take,outcome,
-                    lambda candidate:review_candidate(engine,original_job,review_shot,project,candidate,family,previous,None))
+                def review_original(candidate):
+                    result=review_candidate(engine,original_job,review_shot,project,candidate,family,previous,None)
+                    originals.append((candidate,result))
+                    return result
+                outcome=qwen_edit.compare_source(worker.project_root(project["id"]),take,outcome,review_original)
+            if (family=="image" and outcome["decision"]!="pass" and not take["image"].get("repair_attempted")
+                    and hasattr(type(engine),"survey_opening") and not any(project["assets"][k].get("active_lora") for k in shot["asset_ids"])):
+                for candidate,verdict in [(take,outcome),*originals]:
+                    try:
+                        plan=local_repair.next_plan(engine,review_job,review_shot,approved,scene,candidate,verdict)
+                    except (ValueError,OSError,KeyError,TypeError,IndexError) as error:
+                        take["image"]["edit_notice"]="Unable to isolate a local repair. "+str(error)[:180]
+                        continue
+                    if plan:
+                        take["image"]={**candidate["image"],"pending_repair":plan}
+                        advance()
             dispatch.reviewed(state,target)
             second_look = saved_review.needs_second_look(outcome)
             state["reviews"].append({"id":target,"stage":family,
@@ -1353,7 +1456,13 @@ def run(studio, job):
                                      "attempt":number+take.get("take_offset",0),
                                      "blocking":take.get("shooting_plan") or take.get("blocking"),
                                      "caption":take[family].get("render_prompt",""),
+                                     "video_model":take[family].get("video_model"),
                                      "flux_profile":take[family].get("flux_profile"),
+                                     "flux2_touch":take[family].get("flux2_touch"),
+                                     "local_repair":take[family].get("local_repair"),
+                                     "repair_history":take[family].get("repair_history"),
+                                     "tail_repairs":take[family].get("tail_repairs"),
+                                     "still_profile":take[family].get("still_profile"),
                                      "qwen_edit":take[family].get("qwen_edit"),
                                      "edit_notice":take[family].get("edit_notice"),
                                      "render_correction":directed.get("repair_notes",""),
@@ -1369,6 +1478,21 @@ def run(studio, job):
                         state["screen_next"] = target
                     for key in ("motion_fix","motion_checks","motion_offset"):
                         take.pop(key,None)
+                advance()
+            if (family=="video" and take["video"].get("tail_repairs") and scan and scan.get("flagged")
+                    and min(scan["flagged"])>=take["video"]["tail_repairs"][-1]["start"]
+                    and not local_repair.structural(outcome["checks"])):
+                take["hold"]={"family":"video","reason":"Saved the inspected prefix and continuation for review. "+outcome.get("evidence","")[:300]}
+                advance()
+            if (family=="image" and hasattr(type(engine),"survey_opening") and shot["relation"]=="new_scene"
+                    and engine.config.get("image",{}).get("local_repair",True)
+                    and engine.config.get("image",{}).get("auto_still_models",True)
+                    and not local_repair.structural(outcome.get("checks",{}))
+                    and (patched or take["image"].get("repair_attempted") or outcome.get("evidence_rechecks")
+                         or local_repair.eligible(engine,shot,approved,scene,take))):
+                # Keep the verified source. A held image cannot reach motion or automatic model rotation.
+                take["hold"]={"family":"image","reason":"Composition retained. "+outcome.get("evidence","")[:350]}
+                progress(stage+"saved the composition for review")
                 advance()
             take["preserve"] = staging.preserve(take,outcome)
             state["reviews"][-1]["preserved"] = list(take["preserve"])
@@ -1637,8 +1761,12 @@ def reference_labels(image, assets):
         actor = a.get("performer")
         if actor:
             names.update({r["sha256"]:actor["name"]+" → "+a["name"] for r in actor["images"] if r.get("sha256")})
+    references=image.get("conditioning",{}).get("references",[])
+    if (image.get("still_profile") or {}).get("id")=="qwen":
+        from .still_models import portrait_order
+        references=[references[i] for i in portrait_order(references)]
     return [{"name":names.get(r.get("sha256"),"Scene"),"role":r.get("role"),"path":r["path"]}
-            for r in image.get("conditioning",{}).get("references",[])]
+            for r in references]
 
 
 def matching_references(image, shot, assets, style, scene=None):
@@ -1753,7 +1881,7 @@ def primary_correction(shot,outcome):
     if outcome.get("checks",{}).get("relative_height") in ("fail","uncertain"):
         return "Maintain the Bible height gap at matching depth. Anchor both performers to the same ground plane and stable set landmarks."
     still_checks={"opening_pose","opening_hand_scale","opening_turn","opening_attention","opening_grip"}
-    if any((k in still_checks or k.startswith(("opening_face_","opening_eyes_"))) and v!="pass"
+    if any((k in still_checks or k.startswith(("opening_face_","opening_eyes_","opening_gaze_","opening_hair_"))) and v!="pass"
            for k,v in outcome.get("checks",{}).items()) and outcome.get("correction"):
         return outcome["correction"]
     if (outcome.get("frame_review") or {}).get("motion_uncertain"):
@@ -2023,7 +2151,10 @@ def check_take(engine, job, shot, project, take, family, previous):
     if any(r.get("role")=="identity_photo" for r in references):
         spec["match_photo"] = True
     result = inspect(engine,job,images,spec,temporal)
-    if not temporal and result["decision"]=="pass" and hasattr(type(engine),"survey_opening"):
+    if (not temporal and hasattr(type(engine),"survey_opening")
+            and (result["decision"]=="pass" or local_repair.problem(result["checks"])
+                 or (result["checks"].get("cast")=="pass" and result["checks"].get("framing")=="pass"
+                     and not local_repair.structural(result["checks"]) and result["decision"]=="repair"))):
         opening_review.check(engine,job,shot,assets,people,spec,take["image"],result)
     if temporal and getattr(engine, "checks_voice_gender", False) is True and audio_path:
         try:

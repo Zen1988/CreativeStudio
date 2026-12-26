@@ -1,0 +1,179 @@
+"""A conflicting review is a reason to look at the pixels again, never an approval."""
+import re
+from . import frame_review
+
+CLEAR=r"\b(?:no (?:visible |clear |conflicting )?(?:conflict|mismatch|defect|distortion|problem|inconsistenc|deformit|error)|matches? (?:the |her |his )?(?:reference|portrait|script|direction|target)|matching the script|consistent with|meets the|correctly|as (?:requested|required|specified|scripted))|符合要求|一致|没有冲突"
+FAULT=r"\b(?:mismatch(?:ed)?|conflicts? with|inconsistent with|does not match|fails? to|wrong (?:target|person|direction)|malformed|extra fingers|misaligned|distorted|deformed|fused fingers)\b|不符合|错位|畸形"
+
+
+def conflict(verdict,detail):
+    text=str(detail or "").casefold()
+    if not text:
+        return False
+    negative=re.sub(r"\b(?:no|without|no evidence of|not)\s+(?:any |visible |clear )?(?:mismatch|conflict|malformed|extra fingers|misaligned|distorted|deformed|fused fingers)\w*","",text)
+    if verdict=="pass":
+        return bool(re.search(FAULT,negative))
+    if verdict=="fail":
+        return bool(re.search(CLEAR,text))
+    return False
+
+
+def _record(result,key,before,after):
+    result.setdefault("evidence_rechecks",[]).append(dict(subject=key,first=before,second=after))
+
+
+def group(engine,job,images,description,values,findings,evidence,checks):
+    """Use a different structured question and fresh visual evidence, with the same references."""
+    if not hasattr(type(engine),"survey_opening"):
+        return
+    disputed=[k for k in checks if conflict(values[k],findings.get(k) or (evidence if values[k]=="fail" else ""))]
+    if not disputed:
+        return
+    schema=frame_review.obj({"detail":{"type":"string","minLength":6,"maxLength":220},
+                             "decision":{"type":"string","enum":["pass","fail","uncertain"]}})
+    question=("Independently inspect the candidate still, using labelled references for comparison only. "
+              "Give a concrete visual observation before each verdict. Pass means requirement met, fail means a visible violation. "
+              "Report uncertain when obscured. Check these requirements "+str(disputed)+
+              ". Intended opening "+str(description.get("image_prompt",""))[:950]+". "+
+              str(description.get("mandatory_framing",""))[:250])
+    second=engine.survey_opening(job,question,frame_review.obj({k:schema for k in disputed}),images)
+    log={}
+    for key in disputed:
+        obs=second.get(key) or {}
+        detail=obs.get("detail","")
+        decision=obs.get("decision")
+        _record(log,key,dict(verdict=values[key],detail=findings.get(key) or evidence),obs)
+        values[key]=(decision if decision in ("pass","fail") and len(detail.strip())>=6
+                     and not conflict(decision,detail) else "uncertain")
+        findings[key]=detail
+    return log["evidence_rechecks"]
+
+
+def disputed_face(obs,group_match):
+    mismatched=obs.get("identity")=="different"
+    wrong=obs.get("gaze")=="wrong_target"
+    return (mismatched and group_match=="pass" or
+            conflict("fail" if mismatched else "pass",obs.get("contour")) or
+            conflict("fail" if wrong else "pass",obs.get("target_evidence")) or
+            any(obs.get(k)=="unclear" for k in ("identity","geometry","gaze","integration","alignment","age","build"))
+            or (wrong and re.search(r"\b(?:actual|directed|looking|focused)\b",str(obs.get("target_evidence")),re.I)))
+
+
+def head(engine,job,image,count,slot):
+    """Never assign a crop when the count, ordering or source is ambiguous."""
+    import io
+    from PIL import Image
+    from . import local_repair,media
+    detected=local_repair.landmarks(image,count)
+    if not detected or not 1<=slot<=count:
+        return None
+    (width,height),people=detected
+    person=people[slot-1]
+    (x,y),(u,v)=person["eyes"]
+    radius=max(42,person["span"]*2.15)
+    cx,cy=(x+u)/2,(y+v)/2
+    if any(i!=slot and any(abs(px-cx)<radius for px,_ in other["eyes"]) for i,other in enumerate(people,1)):
+        return None
+    bounds=(max(0,int(cx-radius)),max(0,int(cy-radius)),min(width,int(cx+radius)),min(height,int(cy+radius*1.24)))
+    with Image.open(media.verify(image)) as original:
+        detail=original.crop(bounds)
+        detail=detail.resize((detail.width*3,detail.height*3),Image.Resampling.BICUBIC)
+        buf=io.BytesIO()
+        detail.save(buf,"PNG")
+    return media.save_bytes(engine.directory(job),buf.getvalue(),".png",f"actor-{slot}.png")
+
+
+def close_review(engine,job,key,name,first,fields,pictures,shot):
+    cast=shot.get("incoming",{}).get("cast",[])
+    pos=first.get("position","1" if len(cast)==1 else "")
+    if not cast or not str(pos).isdigit() or not hasattr(type(engine),"directory"):
+        return None
+    crop=head(engine,job,pictures[-1][1],len(cast),int(pos))
+    if not crop:
+        return None
+    def ask(keys,prompt,images):
+        return engine.survey_opening(job,prompt,frame_review.obj({k:fields[k] for k in keys}),images)
+    identity=ask(("contour","eyes","identity","geometry"),
+        f"Two closeups. A is the approved portrait of {name}. B is the enlarged face at position {pos} in this frame. "
+        "Describe the jaw and nose, then the eye spacing in both images. Compare only stable facial landmarks. "
+        "Allow expression, side angles, eyewear and different hair arrangements. Same if compatible. "
+        "Different requires specific conflicting anatomy. Geometry describes whether B is warped.",
+        [("A portrait",pictures[0][1]),("B candidate",crop)])
+    gaze=ask(("target_evidence","alignment","gaze"),
+        f"Observe the eyes of {name} in the magnified detail from position {pos}, counting from screen left. "
+        "From the visible pupils and head direction describe their actual target, then compare to the script. "
+        "Use one_visible when an eye is hidden. Motivated means looking at the intended target. "
+        "If direction is unreadable say unclear. Opening "+shot["image_prompt"][:900],
+        [pictures[-1],("Eye detail of "+name,crop)])
+    extra=[]
+    for verdict,detail in (("age","age_evidence"),("integration","light_evidence"),("hair_length","hair_evidence"),("build","build_evidence")):
+        if verdict in fields and first.get(verdict) in (None,"unclear","composited","older","younger","changed","different"):
+            extra.extend((detail,verdict))
+    other=ask(extra,f"Inspect only {name} at position {pos} from screen left. Describe each visible comparison "
+             "before deciding. Check light across the jaw and neck, age and requested physical details. "
+             "Allow tied or tucked hair. Use unclear if you cannot tell.",[*pictures,("Subject detail",crop)]) if extra else {}
+    return {**first,**identity,**gaze,**other}
+
+
+def face(engine,job,result,key,name,group_match,first,fields,pictures,shot):
+    if not hasattr(type(engine),"survey_opening") or not disputed_face(first,group_match):
+        return first
+    # Evidence comes first in the output grammar. Never feed the earlier conclusions back.
+    order=("position","contour","eyes","target_evidence","light_evidence","age_evidence","build_evidence","hair_evidence")
+    schema={k:fields[k] for k in order if k in fields}
+    schema.update(fields)
+    prompt=(f"Independent visual check of {name}. Locate that actor in the opening and count people from screen left. "
+            "Compare the jaw, nose, eye spacing and cheek shape with the individual portrait accounting for angle and expression. "
+            "Describe stable landmarks first. Same means compatible landmarks. Different requires a specific incompatible feature. "
+            "Judge age, visible body proportions, hair length and integration separately. A ponytail may hide length. "
+            "Describe where the opening eyes point, then compare with the written target. Never copy the portrait gaze. "
+            "Use motivated for the requested target, wrong_target for a different visible target and no_target if unspecified. "
+            "One visible eye is allowed when the other is obscured. If there is no visual basis choose unclear. "
+            "Check your choices agree with your descriptions. Opening direction "+shot["image_prompt"][:970])
+    second=close_review(engine,job,key,name,first,fields,pictures,shot)
+    if second is None:
+        second=engine.survey_opening(job,prompt,frame_review.obj(schema),pictures)
+    _record(result,"opening_face_"+key,first,second)
+    obs={k:second.get(k,"unclear") for k in fields}
+    if obs.get("alignment")=="misaligned" and re.search(
+            r"one_visible|only one (?:visible )?eye|(?:other|left|right) eye is (?:fully )?(?:obscured|hidden)",str(obs.get("target_evidence")),re.I):
+        obs["alignment"]="unclear"
+    if "position" in fields and first.get("position") not in (None,"unclear",obs["position"]):
+        obs["position"]="unclear"
+    for field,bad,detail in (("identity","different","contour"),("gaze","wrong_target","target_evidence")):
+        if (str(obs[detail]).lower() in {"same","different","motivated","wrong_target","no_target","pass","fail","unclear"}
+                or conflict("fail" if obs[field]==bad else "pass",obs.get(detail))):
+            obs[field]="unclear"
+    return obs
+
+
+def hands(engine,job,result,first,form,image,shot=None):
+    if not hasattr(type(engine),"survey_opening") or not ("unclear" in first.values() or
+            (first.get("possession") in ("receiver_only","shared") and first.get("receiver_fingers")=="visible_gap")
+            or conflict("fail" if first.get("hand_pose")=="unnatural" else "pass",first.get("grip_evidence"))):
+        return first
+    evidence={k:v for k,v in form.items() if k.endswith("_evidence")}
+    question=("Independent handoff inspection. First trace the sleeve, wrist, finger ends and object edge. "
+              "Judge finger geometry and scale against the same person's wrist. Identify the receiving hand by its reach. "
+              "Touching includes any finger on the rim, wall or base. Visible_gap requires visible space next to every "
+              "receiving fingertip. A shared object may have only one person supporting its weight. "
+              "Report what you see even when the grasp is not complete. Use unclear if hidden.")
+    if shot:
+        question+=" Use this to identify only who receives and who gives. Do not infer actual contact from the script. "+shot["motion_prompt"][:500]
+    second={}
+    for pair in (("hand_pose","grip_evidence","hand_scale","scale_evidence"),("possession","receiver_fingers"),
+                 ("receiver_body","body_evidence","receiver_attention","attention_evidence")):
+        names=[k for k in pair if k in form]
+        if not names:
+            continue
+        if not any(first.get(k)=="unclear" for k in names) and pair[0]=="receiver_body":
+            second.update({k:first[k] for k in names if k in first})
+            continue
+        schema={k:form[k] for k in sorted(names,key=lambda k:k not in evidence)}
+        second.update(engine.survey_opening(job,question+" Judge only "+", ".join(names)+".",
+                                          frame_review.obj(schema),[("Starting image",image)]))
+    _record(result,"opening_grip",first,second)
+    obs={k:second.get(k,"unclear") for k in form}
+    if obs.get("possession") in ("receiver_only","shared") and obs.get("receiver_fingers")=="visible_gap":
+        obs["receiver_fingers"]="unclear"
+    return obs

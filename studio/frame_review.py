@@ -105,6 +105,8 @@ def instruction(scan, legacy=False):
         "Allow deliberate motion, reveals, occlusion and scripted lighting changes. Do not infer support. "
         "Mark identity drift only on frames with visible incompatible facial landmarks, not normal changes in "
         "head angle, rain, lighting or a face hidden while bending. Identify the first changed frame. "
+        "For hair use other_defect for a visible unexplained length jump or instant restyling. "
+        "Allow tying or releasing the same hair, natural motion and hidden ends. Hair alone cannot establish identity drift. "
         "Only apply object-specific checks when requested by the shot or output fields. "
         "For a tether trace the collar clasp, every link and the actual fixed junction at a post, not a line passing it. "
         "A chain leaving the picture is offscreen. For grip report anatomical hand, including from behind. "

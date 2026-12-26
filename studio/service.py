@@ -1208,7 +1208,7 @@ class Studio:
                     label='Location trigger' if kind=='location' else 'Prop trigger' if kind=='prop' else 'Identity trigger'
                     prompt+=f'\n{label}: '+binding['trigger']
                 image_job={**image_job,'image_overrides':overrides}
-            if job.get("director") and "flux3" in self.engine.config.get("image",{}).get("unet_name","").lower():
+            if job.get("director") and (job.get("still_profile") or "flux3" in self.engine.config.get("image",{}).get("unet_name","").lower()):
                 from . import flux_caption
                 image_job={**image_job,"caption_context":flux_caption.constraints(shot,approved,references)}
                 if job.get("prepare_flux"):

@@ -145,6 +145,8 @@ get('#takeClear').onclick();
 filter('Search','shot_033');
 assert.match(player.innerHTML,/edited.png/);
 assert.match(get('#takePlanBody').innerHTML,/32 steps.*Correct the hand/);
+assert.match(context.takePlan({},{still_profile:{name:'FLUX 2 Klein',rejections:2,faults:['face_match']}}),
+  /2 rejected starting images.*face match.*FLUX 2 Klein/);
 get('#takePreview').onclick();
 assert.match(player.innerHTML,/raw.png/);
 get('#takePreview').onclick();

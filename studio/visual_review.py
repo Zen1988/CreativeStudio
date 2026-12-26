@@ -202,7 +202,8 @@ def instructions(spec, temporal):
             rules["face_match"] = (
                 "Compare EACH visible face directly to its named original Bible portrait/reference, never just the "
                 "starting guide. Cite stable brow, eye shape, eye spacing, nose bridge, cheekbones, jaw, skin tone, "
-                "age and hairline across visible angles. Strictly reject face swaps, drift into a stranger, or "
+                "and age across visible angles. Hairstyle, glasses, gaze and makeup can change. Judge likeness "
+                "from stable facial landmarks alone. Strictly reject face swaps, drift into a stranger, or "
                 "substituting a foreign/different-heritage face for the same character even when hair and outfit match. "
                 "Allow expression and lighting changes. For explicitly concealed faces use not_applicable only if no "
                 "face is visible in any sample.")

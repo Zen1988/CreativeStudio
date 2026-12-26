@@ -61,7 +61,7 @@ def expand(engine,job,instruction,references):
     visual=bool(references and config.get("enabled") and config.get("model") and config.get("mmproj"))
     model=config.get("model") if visual else engine.config.get("llm_model")
     prompt=(
-        "Write one detailed, coherent, photographic or illustrated scene caption for the FLUX 3 Klein image model. "
+        "Write one detailed, coherent, photographic or illustrated scene caption for the selected image model. "
         "Describe only the requested single instant in present tense, about 150 to 260 words. Use the specified "
         "style. Begin with the intended composition and action state. Describe subject count, placement, actual "
         "grip, gaze targets, shared light, texture, viewpoint, depth and atmosphere. Resolve contradictory details "
@@ -70,7 +70,8 @@ def expand(engine,job,instruction,references):
         "the number or placement of movable props. Replace incidental objects with the scripted arrangement. "
         "For each visible face name the distinguishing features actually visible in its own portrait. Carry "
         "eye spacing, cheek contour, jaw and age into the scene light. Keep any spectacle rims clear of the "
-        "pupils. Use portraits for identity, never their gaze or pose. During an exchange specify who faces "
+        "pupils. Use portraits for identity, never their gaze or pose. Keep hair length consistent unless "
+        "a change is scripted. Tied, tucked and loose styles can use the same length. During an exchange specify who faces "
         "whom, whose sleeve joins each hand, the one current owner and the receiving hand's resting position. "
         "Resolve a future grip mentioned in a pre-contact still by describing only the empty hand. "
         "Preserve deliberate concealment, flat shadows, "

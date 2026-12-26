@@ -33,6 +33,8 @@ def schedule(engine,shot,assets,image,seed):
         return
     try:
         if installed(engine.client):
+            if image["flux_profile"].get("texture_pass"):
+                edit["texture_pass"]=True
             image["pending_edit"]=edit
         else:
             image["edit_notice"]="Optional Qwen models or nodes are missing. Reviewing the original FLUX still."
@@ -42,6 +44,15 @@ def schedule(engine,shot,assets,image,seed):
 
 def finish(studio,job,image):
     """Keep the FLUX prompt, Bible conditioning and source digest for comparison."""
+    if image["pending_edit"].get("texture_pass"):
+        edit=dict(image["pending_edit"])
+        edit.pop("texture_pass")
+        try:
+            output=render(studio.engine,job,image)
+            layer=studio._managed(job["project_id"],output,"image")
+        except ValueError as error:
+            layer={"edit_notice":"FLUX 2 texture pass unavailable. "+str(error)[:180]}
+        return {**image,**layer,"pending_edit":edit}
     try:
         output=render(studio.engine,job,image)
         edited=studio._managed(job["project_id"],output,"image")
@@ -104,21 +115,38 @@ def plan(shot,assets,caption,seed):
 
 
 def graph(source,edit):
+    return build_graph([media.verify(item) for item in [source,*edit["portraits"]]],
+                       edit["prompt"],edit["seed"])
+
+
+def build_graph(paths,prompt,seed,size=None):
+    """For a new composition start with an empty latent. Edits retain the source canvas."""
     result,add=workflows.graph_builder()
     model=add("model","UnetLoaderGGUF",unet_name=MODEL)
     shifted=add("shift","ModelSamplingAuraFlow",model=model,shift=3.1)
     norm=add("norm","CFGNorm",model=shifted,strength=1.0)
     clip=add("encoder","CLIPLoader",clip_name=ENCODER,type="qwen_image",device="default")
     vae=add("vae","VAELoader",vae_name=VAE)
-    images={f"image{i}":workflows.load_image(add,f"image{i}",media.verify(item))
-            for i,item in enumerate([source,*edit["portraits"]],1)}
+    images={f"image{i}":workflows.load_image(add,f"image{i}",path)
+            for i,path in enumerate(paths[:3],1)}
+    # The multimodal encoder takes three pictures. Supply additional set / prop
+    # references to the diffusion model in the same order on both CFG branches.
+    extra=[]
+    for i,path in enumerate(paths[3:],4):
+        image=workflows.load_image(add,f"image{i}",path)
+        pixels=add(f"scale{i}","ImageScaleToTotalPixels",image=image,
+                   upscale_method="area",megapixels=0.5,resolution_steps=16)
+        extra.append(add(f"ref{i}","VAEEncode",pixels=pixels,vae=vae))
     def condition(key,prompt):
         text=add(key,"TextEncodeQwenImageEditPlus",clip=clip,vae=vae,prompt=prompt,**images)
+        for i,ref in enumerate(extra,4):
+            text=add(f"{key}_{i}","ReferenceLatent",conditioning=text,latent=ref)
         return add(key+"_refs","FluxKontextMultiReferenceLatentMethod",conditioning=text,
                    reference_latents_method="index_timestep_zero")
-    latent=add("latent","VAEEncode",pixels=images["image1"],vae=vae)
-    samples=add("sample","KSampler",model=norm,positive=condition("positive",edit["prompt"]),
-                negative=condition("negative",""),latent_image=latent,seed=edit["seed"],
+    latent=(add("latent","EmptySD3LatentImage",width=size[0],height=size[1],batch_size=1)
+            if size else add("latent","VAEEncode",pixels=images["image1"],vae=vae))
+    samples=add("sample","KSampler",model=norm,positive=condition("positive",prompt),
+                negative=condition("negative",""),latent_image=latent,seed=seed,
                 steps=40,cfg=3.0,sampler_name="euler",scheduler="simple",denoise=1.0)
     pixels=add("decode","VAEDecode",samples=samples,vae=vae)
     add("result","PreviewImage",images=pixels)
@@ -130,10 +158,18 @@ def render(engine,job,source):
     directory=engine.directory(job)
     path=directory/"graph.json"
     edit=source["pending_edit"]
-    workflow=graph(source,edit)
+    from PIL import Image
+    texture=edit.get("texture_pass")
+    label="FLUX 2 texture pass" if texture else "Qwen edit"
+    if texture:
+        from . import still_models
+        with Image.open(media.verify(source)) as original:
+            workflow=still_models.texture_graph(source["path"],edit["seed"],*original.size)
+    else:
+        workflow=graph(source,edit)
     if path.exists():
         if json.loads(path.read_bytes())!=workflow:
-            raise ValueError("Qwen edit inputs changed since submission.")
+            raise ValueError(label+" inputs changed since submission.")
     else:
         atomic_write_json(path,workflow)
     engine.session.release()
@@ -142,12 +178,14 @@ def render(engine,job,source):
         outputs=engine.client.graph(job["id"],workflow,directory)
         images=outputs_of(outputs,("images",))
         if not images:
-            raise ValueError("Qwen returned no edited still.")
+            raise ValueError(label+" returned no edited still.")
         engine.client.download(images[0],target)
-    from PIL import Image
     with Image.open(source["path"]) as original, Image.open(target) as candidate:
         if candidate.size!=original.size:
-            raise ValueError("Qwen changed the frame dimensions.")
+            raise ValueError(label+" changed the frame dimensions.")
         candidate.verify()
+    if texture:
+        return dict(path=str(target),flux2_touch=dict(source=source["sha256"],model=still_models.FLUX2,
+                    prompt=workflow["caption"]["inputs"]["text"],graph_path=str(path)))
     return dict(path=str(target),qwen_edit=dict(model=MODEL,prompt=edit["prompt"],source=source["sha256"],
                 references=[r["sha256"] for r in edit["portraits"]],graph_path=str(path)))

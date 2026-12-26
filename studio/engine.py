@@ -18,7 +18,7 @@ from . import media, overlap as motion_overlap
 from . import contracts
 from . import image_quality, frame_review
 from .planning_context import read_reply
-from . import lora_binding, workflows, flux_caption
+from . import lora_binding, workflows, flux_caption, still_models
 from .comfy import Client, Pending, Uncertain, outputs_of
 from .shared_gemma import Session
 
@@ -687,18 +687,43 @@ class LiveEngine:
     def image(self, job: dict, instruction: str, references: list, seed: int = 42) -> dict:
         directory = self.directory(job)
         graph_path = directory / "graph.json"
+        selection=directory/"still_profile.json"
+        profile=job.get("still_profile") if job.get("director") else None
         adapter_request={**self.config.get('image',{}),**job.get('image_overrides',{})}
         if graph_path.exists():
             graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            profile=None
+            if selection.exists():
+                saved=json.loads(selection.read_bytes())
+                if saved["graph"]!=contracts.digest(graph):
+                    raise ValueError("Saved still model does not match the submitted graph.")
+                profile=saved["profile"]
         else:
             width, height = job.get("image_size", (1024, 576))
             instruction_for_model=instruction
-            if 'flux3' in adapter_request.get('unet_name','').lower() and not job.get('full_scene_caption'):
+            if (profile or 'flux3' in adapter_request.get('unet_name','').lower()) and not job.get('full_scene_caption'):
                 instruction_for_model=self.prepare_flux_caption(job,instruction,references)
             request = {**self.config.get("image", {}), **job.get('image_overrides',{}), "prompt": instruction_for_model, "width": width, "height": height,
-                       "seed": seed, "image_ingredients": [{"path": media.verify(item)} for item in references]}
+                       "seed": seed, "image_ingredients": [{"path":media.verify(item),"role":item.get("role")} for item in references]}
             lora_binding.resolve(self.client, request)
-            graph = workflows.image(request)
+            if profile:
+                if lora_binding.bindings(request):
+                    raise ValueError("Automatic still switching cannot change a LoRA's model family.")
+                if profile["id"]=="sdxl":
+                    from . import sdxl
+                    plan=profile["sdxl"]
+                    if ((plan.get("location") and len(references)==1)
+                            or plan.get("references")==[r["sha256"] for r in references]):
+                        graph=sdxl.graph(request,plan)
+                    else:
+                        profile=None
+                else:
+                    graph=still_models.graph(profile["id"],request)
+            if profile:
+                atomic_write_json(selection,dict(profile=profile,graph=contracts.digest(graph)))
+            else:
+                graph = workflows.image(request)
+                selection.unlink(missing_ok=True)
             lora_binding.verify_graph(graph, request)
             atomic_write_json(directory/"lora_bindings.json", [name for name,_ in lora_binding.bindings(request)])
             atomic_write_json(graph_path, graph)
@@ -713,7 +738,11 @@ class LiveEngine:
             self.client.download(images[-1], target)
         bindings=directory/'lora_bindings.json'
         output={"path": str(target), "graph_path": str(graph_path),'lora_bindings':json.loads(bindings.read_text(encoding='utf-8')) if bindings.exists() else []}
-        if "flux3" in graph.get("model",{}).get("inputs",{}).get("unet_name","").lower():
+        if profile:
+            output["still_profile"]=profile
+            output["render_prompt"]=(graph["positive"]["inputs"]["prompt"] if profile["id"]=="qwen"
+                                     else graph["caption"]["inputs"]["text"])
+        elif "flux3" in graph.get("model",{}).get("inputs",{}).get("unet_name","").lower():
             output["render_prompt"]=graph["caption"]["inputs"]["text"]
             profile_path=directory/"flux3_profile.json"
             if profile_path.exists():
@@ -797,10 +826,24 @@ class LiveEngine:
                     raise ValueError("A projected reveal requires LTXVAddGuide to retain the filmed wall.")
                 start_image = media.verify(shot["projection_plate"])
                 request.update(target_image=media.verify(keyframe),guide_frame=max(1,frames//3),end_guide=.86)
-            graph = workflows.video(request, start_image, prepared_audio, frames, previous, skip, overlap)
-            lora_binding.verify_graph(graph, request, video=True)
+            if (job.get("director") and job.get("h3_retry") and request.get("h3_dance_retries")
+                    and not previous and not overlap and not request.get("end_guide") and not shot.get("extend_motion")):
+                from . import h3
+                graph=h3.graph(request,start_image,audio,shot["duration"])
+            else:
+                graph = workflows.video(request, start_image, prepared_audio, frames, previous, skip, overlap)
+                lora_binding.verify_graph(graph, request, video=True)
             atomic_write_json(graph_path, graph)
-        lora_binding.verify_graph(graph, self.config["video"], video=True)
+        is_h3=graph.get("reference",{}).get("class_type")=="MiniMaxH3ReferenceToVideo"
+        if is_h3:
+            from . import h3
+            if (not job.get("director") or previous or overlap or self.config["video"].get("use_custom_loras")
+                    or graph["model"]["inputs"]["unet_name"]!=h3.MODEL
+                    or graph["still"]["inputs"]["image"]!=str(media.verify(keyframe))
+                    or graph["sound"]["inputs"]["audio_file"]!=str(audio)):
+                raise ValueError("H3 retry source or settings changed since submission.")
+        else:
+            lora_binding.verify_graph(graph, self.config["video"], video=True)
         target = directory / "clip.mp4"
         source = next((p for p in (directory/"raw.mp4",directory/"raw.webm") if p.exists()), None)
         if not target.exists() and not source:
@@ -841,7 +884,8 @@ class LiveEngine:
         frames = media.extract_review_frames(str(target), directory / "review", self.ffmpeg, duration,
                                              detailed=bool(shot.get("detail_review")),extra_time=extra_time)
         return {"path": str(target), "duration": duration, "review_frames": frames,
-                "render_prompt":graph.get("caption",{}).get("inputs",{}).get("text",""),
+                "video_model":h3.NAME if is_h3 else "LTX 2.5",
+                "render_prompt":graph["reference"]["inputs"]["prompt"] if is_h3 else graph.get("caption",{}).get("inputs",{}).get("text",""),
                 "checks": {"duration": "pass", "audio_stream": "pass", "identity": "human_review_required",
                            "boundary": "human_review_required"}, "context_frames": overlap, "graph_path": str(graph_path),
                 "carried_frames":carried,"motion_parent":context["parent"] if context else "",

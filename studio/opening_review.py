@@ -3,7 +3,7 @@ import io
 import math
 import re
 
-from . import frame_review, media, shot_conditioning, wrist_pose
+from . import evidence_review, frame_review, media, shot_conditioning, wrist_pose
 
 
 def precontact(shot):
@@ -152,6 +152,7 @@ def check(engine, job, shot, assets, people, spec, image, result):
     findings = result.setdefault("findings", {})
     checks = result["checks"]
     fixes, slots = [], {}
+    group_match=checks.get("face_match")
     text = {"type":"string", "minLength":1, "maxLength":200}
     for key in actors:
         name = assets[key]["name"]
@@ -162,6 +163,7 @@ def check(engine, job, shot, assets, people, spec, image, result):
                      for r in assets[key]["images"] if r.get("role")==role and r!=portrait),None)
         pictures=[("Bible portrait of "+name,portrait)]
         fields = dict(identity=_enum("same","different"), geometry=_enum("natural","distorted"),
+                      hair_length=_enum("plausible","hidden","changed","scripted"),hair_evidence=text,
                       alignment=_enum("coherent","misaligned","one_visible"),
                       gaze=_enum("motivated","wrong_target","no_target"),target_evidence=text,
                       integration=_enum("natural","composited"),light_evidence=text,
@@ -173,7 +175,17 @@ def check(engine, job, shot, assets, people, spec, image, result):
             fields["position"] = _enum(*(str(i+1) for i in range(len(incoming))))
         prompt = (
             f"Find {name} in the opening by their scripted position and clothing, then compare only that person "
-            "to the separate Bible portrait. Report candidate eye spacing and shape, jaw and cheek contour. "
+            "to the separate Bible portrait. Compare eye spacing and shape, nose bridge, jaw and cheek contour "
+            "at comparable angles. Hairstyle, hair texture, loose strands, glasses, makeup, expression and gaze "
+            "can change. Ignore them for identity. Only report different when stable facial landmarks conflict "
+            "after accounting for perspective and lighting. Cite the conflicting landmarks in contour. "
+            "Separately check hair_length against the portrait and any body view. Tied, pinned, tucked, "
+            "braided or loose hair is plausible when the same length can make that style. Use hidden if ends "
+            "are cropped or concealed. A hidden ponytail is not evidence of a haircut. Use changed only for "
+            "a clearly incompatible length in either direction. Cite visible length in both views in hair_evidence. "
+            "Use scripted only when the scene explicitly calls for a length change. "
+            "Judge gaze against the opening direction alone. In target_evidence name the actual object or "
+            "direction visible in the opening and the scripted target. Exclude the portrait from that judgment. "
             "Describe each visible eye separately, including iris edges, pupil and lid. Report the actual target "
             "from head direction, both irises, eye whites and eyelids BEFORE comparing "
             "with the intended target. Inspect mismatched pupils, doubled glints and vacant or divergent gaze "
@@ -197,22 +209,50 @@ def check(engine, job, shot, assets, people, spec, image, result):
             prompt+=" "+ATTENTION
         obs = engine.survey_opening(job,prompt,frame_review.obj(fields),
                                     [*pictures,("Opening",image)])
+        obs=evidence_review.face(engine,job,result,key,name,group_match,obs,fields,[*pictures,("Opening",image)],shot)
+        # A good likeness can have the wrong eyeline. Preserve it on the retake.
+        likeness=obs.get("identity")
+        result.setdefault("face_identities",{})[key]=likeness
+        if likeness=="different":
+            checks["face_match"]="fail"
+        elif likeness!="same" and checks.get("face_match")!="fail":
+            checks["face_match"]="uncertain"
+        if "hair_length" in obs:
+            length=obs["hair_length"]
+            hair="pass" if length in ("plausible","hidden","scripted") else "uncertain"
+            if length=="changed" and _evidence(obs.get("hair_evidence")):
+                hair="fail"
+            checks["opening_hair_"+key]=hair
+            findings["opening_hair_"+key]=f"{name} · {length}. {obs.get('hair_evidence','')}"
+            if hair!="pass":
+                fixes.append(f"Keep {name}'s established hair length. Use a plausible arrangement of the same hair.")
+        gaze=obs.get("gaze")
+        alignment=obs.get("alignment")
+        gaze_verdict="uncertain"
+        if gaze=="wrong_target" or alignment=="misaligned":
+            gaze_verdict="fail"
+        elif (gaze in ("motivated","no_target") and alignment in ("coherent","one_visible")
+              and _evidence(obs.get("target_evidence"))):
+            gaze_verdict="pass"
+        checks["opening_gaze_"+key]=gaze_verdict
+        findings["opening_gaze_"+key]=f"{name} · {alignment}, {gaze}. {obs.get('target_evidence')}"
+        if gaze_verdict!="pass":
+            keep=" Preserve the matching face." if likeness=="same" and obs.get("geometry")=="natural" else ""
+            fixes.append(f"Aim {name}'s visible pupils together at the scripted scene target.{keep}")
         verdict = "uncertain"
         if (obs.get("identity")=="different" or obs.get("geometry")=="distorted"
-                or obs.get("integration")=="composited" or obs.get("gaze")=="wrong_target"
-                or obs.get("alignment")=="misaligned" or obs.get("age") in ("older","younger")
+                or obs.get("integration")=="composited" or obs.get("age") in ("older","younger")
                 or obs.get("build")=="different"):
             verdict = "fail"
         elif (obs.get("identity")=="same" and obs.get("geometry")=="natural"
-              and obs.get("alignment") in ("coherent","one_visible") and obs.get("age")=="consistent"
-              and obs.get("integration")=="natural" and obs.get("gaze") in ("motivated","no_target")
-              and all(_evidence(obs.get(k)) for k in ("eyes","contour","age_evidence","target_evidence","light_evidence"))
+              and obs.get("age")=="consistent" and obs.get("integration")=="natural"
+              and all(_evidence(obs.get(k)) for k in ("eyes","contour","age_evidence","light_evidence"))
               and (not body or (obs.get("build") in ("consistent","outside_crop") and _evidence(obs.get("build_evidence"))))):
             verdict = "pass"
         label = "opening_face_"+key
         findings[label] = f"{name} · {obs.get('identity')}, {obs.get('geometry')}. {obs.get('eyes')} {obs.get('contour')}"
-        findings[label] += f" Gaze {obs.get('alignment')}. Age {obs.get('age')}. {obs.get('age_evidence')}"
-        findings[label] += f" Target {obs.get('gaze')}: {obs.get('target_evidence')}. Lighting {obs.get('integration')}: {obs.get('light_evidence')}."
+        findings[label] += f" Age {obs.get('age')}. {obs.get('age_evidence')}"
+        findings[label] += f" Lighting {obs.get('integration')}: {obs.get('light_evidence')}."
         if body:
             findings[label] += f" Build {obs.get('build')}. {obs.get('build_evidence')}"
         if len(actors)>1:
@@ -225,15 +265,21 @@ def check(engine, job, shot, assets, people, spec, image, result):
                     verdict = "uncertain"
             else:
                 slots[slot] = label
+                result.setdefault("face_slots",{})[key]=int(slot)
+        # A local repair still requires a fresh pass on geometry and identity.
+        if (likeness=="same" and obs.get("geometry")=="distorted" and obs.get("age")=="consistent"
+                and obs.get("integration")=="natural" and (not body or obs.get("build") in ("consistent","outside_crop"))
+                and all(_evidence(obs.get(k)) for k in ("eyes","contour","age_evidence","light_evidence"))):
+            result.setdefault("ocular_only",[]).append(key)
         checks[label] = verdict
+        if len(incoming)==1:
+            result.setdefault("face_slots",{})[key]=1
         if verdict!="pass":
-            fixes.append(f"Match {name}'s Bible age, eyes, cheeks and jaw. Aim both pupils together along the scripted eyeline.")
+            fixes.append(f"Match {name}'s Bible age, eyes, cheeks and jaw.")
             if obs.get("integration")!="natural":
                 fixes.append(f"Relight {name}'s face, ears and neck together, with continuous texture and focus across the jaw.")
             if body and obs.get("build") not in ("consistent","outside_crop"):
                 fixes.append(f"Restore {name}'s shoulder width and torso proportions from the full-body reference.")
-    if fixes:
-        checks["face_match"] = "fail" if any(checks.get("opening_face_"+k)=="fail" for k in actors) else "uncertain"
     if actors:
         check_eyes(engine,job,image,result,fixes)
 
@@ -273,6 +319,7 @@ def check(engine, job, shot, assets, people, spec, image, result):
                 question+=(" Trace the receiver's head and pupils. Distinguish a downward look along the offered "
                            "object from a stare at the floor. Use unclear if the target cannot be resolved.")
             grip=engine.survey_opening(job,question,frame_review.obj(form),[("Observed frame",image)])
+            grip=evidence_review.hands(engine,job,result,grip,form,image,shot)
         prompt = (
             "Observe the still first. Describe current pose, hand occupancy and physical support, then the available "
             "path and actual screen-facing direction relative to the planned movement. "
@@ -291,6 +338,9 @@ def check(engine, job, shot, assets, people, spec, image, result):
         if precontact(shot) and (grip.get("possession")!="giver_only" or grip.get("receiver_fingers")!="visible_gap"):
             if obs.get("possession") in ("shared","receiver_only","duplicate") or obs.get("receiver_fingers")=="touching":
                 verdict = "fail"
+                if obs.get("receiver_fingers")=="touching" and obs.get("possession")!="duplicate":
+                    checks["opening_contact"]="fail"
+                    findings["opening_contact"]="The receiving fingers already touch the object before the reach."
             elif verdict=="pass":
                 verdict = "uncertain"
         checks["opening_pose"] = verdict

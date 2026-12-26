@@ -62,7 +62,8 @@ def group(state,project,recover):
     def order(key):
         take = state["takes"].get(key,{})
         # Finish all FLUX renders, then all Qwen edits, then all vision reviews.
-        edit=bool((take.get("image") or {}).get("pending_edit"))
+        edit=bool((take.get("image") or {}).get("pending_edit") or (take.get("image") or {}).get("pending_repair")
+                  or (take.get("video") or {}).get("pending_tail"))
         return phase(take),bool(take.get("prepared_flux")),not edit,not take.get("priority")
     state["batch"] = sorted(batch,key=order)
     return state["batch"]
