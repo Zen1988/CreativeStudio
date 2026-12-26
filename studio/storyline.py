@@ -255,6 +255,13 @@ def _prompt(project, slots, extra=None):
     if project.get("world_continuity"):
         context["world_continuity_rules"] = project["world_continuity"]
     context["timeline"] = slots
+    if project.get("mode")=="music":
+        context["music_edit_direction"]=(
+            "Read the section map before choosing angles. Anticipate each chorus entrance and return. "
+            "If the scene changes, plant a visible cause before the beat, pay it off on the cut and "
+            "plan the return to the interrupted story. A recurring motif can change meaning. Never "
+            "assume a performance, dance, scene change or time jump just because a chorus starts. "
+            "Keep ongoing action intact when the score changes underneath it.")
     if context["music"].get("timed_lyrics"):
         context["music"].pop("lyrics",None)
         context["music"].pop("timed_lyrics",None)  # Exact overlapping text is attached to every shot slot.

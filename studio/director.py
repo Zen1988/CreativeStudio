@@ -15,7 +15,7 @@ from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review, repair_memory
 from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender, ost_score
 from . import opening_review
-from . import local_repair, evidence_review, tail_repair
+from . import local_repair, evidence_review, tail_repair, story_rhythm
 
 
 def basis(project):
@@ -247,7 +247,7 @@ def inspect(engine, job, images, description, temporal=False):
             for subject,entry in resolved.items():
                 rechecks.append(dict(subject=subject,first=entry["original"],second=entry["review"]))
             if not any(v in ("fail","uncertain") for v in values.values()):
-                evidence=findings.get("face_visibility") or findings.get("edit_exit") or findings["blocking"]
+                evidence=" ".join(str(findings[k]) for k in resolved if k in findings) or evidence
                 response={**response,"correction":""}
     decision = "pass"
     if "fail" in values.values():
@@ -676,11 +676,18 @@ def review_candidate(engine,job,shot,project,take,family,previous,scan):
     return frame_review.settle(scan,outcome) if scan else outcome
 
 
-def review_direction(state,index):
+def review_direction(state,index,assets=None):
     shot = state["shots"][index]
     entry,lead,exit_cue = edit_continuity.boundary_cues(state,index)
     arrival = bool(entry and index and state.get("edit_plans",{}).get(state["shots"][index-1]["id"],{}).get("kind")=="arrival")
     result = {**shot,"edit_entry":entry,"edit_lead":lead,"edit_exit":exit_cue,"arrival_entry":arrival}
+    if assets:
+        result["prop_context"]=visual_review.prop_context(state,index,assets)
+    if index and edit_continuity.rain_carry(state["shots"][index-1],shot):
+        result["rain_carry"]=True
+        source=state.get("takes",{}).get(state["shots"][index-1]["id"],{})
+        if source.get("video_pass") and source["video"].get("review_frames"):
+            result["weather_reference"]=source["video"]["review_frames"][-1]
     if state.get("production_bible"):
         result["production_bible"] = production_bible.context(state,index)
     flow = take_flow.direction(state,index)
@@ -731,7 +738,7 @@ def work_order(state):
         return
     blocked = False
     for index,shot in enumerate(state["shots"]):
-        if shot["relation"]=="new_scene" and not edit_continuity.needs_source(state,index):
+        if shot["relation"]=="new_scene" and not edit_continuity.waits_for_exit(state,index):
             blocked = False
         take = state["takes"].get(shot["id"],{})
         if take.get("deferred") or take.get("hold") or take.get("after_step"):
@@ -1017,7 +1024,10 @@ def run(studio, job):
             if prior.get("pair")==pair and prior.get("held"):
                 return
             progress(f"Reviewing cut · {target} → {right['id']}")
-            node = child(job,"edit-v4-"+target+"-"+"-".join(pair))
+            version="edit-gaze-v1-" if edit_continuity.kind(left,right)=="eyeline match" else "edit-v4-"
+            if bridge:=edit_continuity.camera_link(state,index):
+                version="edit-path-"+contracts.digest(bridge)+"-"
+            node = child(job,version+target+"-"+"-".join(pair))
             result = edit_continuity.review(engine,node,state,index)
             record_edit(state,index,pair,result)
             advance()
@@ -1060,7 +1070,7 @@ def run(studio, job):
                     row.setdefault("recheck",{})["unavailable"]=str(error)[:240]
                     advance()
                 scan = scan_take(engine,job,recorded,index,candidate,recheck=True) if family=="video" else None
-                shot = review_direction(source,index)
+                shot = review_direction(source,index,recorded["assets"])
                 key = f"recheck-v{saved_review.REVIEW_VERSION}-{target}-"+row["sha256"]
                 previous = (state["takes"][state["shots"][index-1]["id"]]["video"]
                             if shot["relation"]=="cut" and index else None)
@@ -1199,7 +1209,9 @@ def run(studio, job):
                     sources = {n["id"]:state["takes"][n["id"]]["video"]["sha256"] for n in (a,b)
                                if state["takes"].get(n["id"],{}).get("video_pass")}
                     stale = sources and plans.get(a["id"],{}).get("sources")!=sources
-                    if a["id"] not in plans or (stale and grouped):
+                    gaze = edit_continuity.kind(a,b)=="eyeline match"
+                    if (a["id"] not in plans or (stale and (grouped or gaze or edit_continuity.camera_link(state,i)))
+                            or (gaze and plans[a["id"]].get("kind")!="eyeline match")):
                         progress(f"Planning cut · {a['id']} → {b['id']}")
                         observed = {}
                         sides = () if edit_continuity.kind(a,b)=="hard cut" else (("A exit",a,-1),("B opening",b,0))
@@ -1210,7 +1222,7 @@ def run(studio, job):
                                 probe = child(job,"edit-pair-"+side+"-"+saved["video"]["sha256"])
                                 observed[side] = engine.describe_reference(probe,side,"two consecutive frames in order. Locate screen positions, landmarks, contact and direction of motion",pictures)
                         context = edit_continuity.lookahead(state,i)
-                        key = "plan-cut-v2-"+contracts.digest([a["id"],a["motion_prompt"],b["id"],b["motion_prompt"],observed,context])
+                        key = ("plan-gaze-v1-" if gaze else "plan-cut-v2-")+contracts.digest([a["id"],a["motion_prompt"],b["id"],b["motion_prompt"],observed,context])
                         plans[a["id"]] = edit_continuity.plan_boundary(engine,child(job,key),a,b,observed,context)
                         plans[a["id"]]["sources"] = sources
                         advance()
@@ -1311,6 +1323,8 @@ def run(studio, job):
                     advance()
                 progress(stage+"planning camera, performance and cut")
                 data = staging.context(state,index,directed,approved,take)
+                if context:=story_rhythm.context(state,index,project):
+                    data["story_context"]=context
                 take["preserve"] = data["preserve"]
                 key = "shooting-plan-"+node["id"]+"-"+contracts.digest(data)
                 proposal = staging.plan(engine,child(job,key),data)
@@ -1479,7 +1493,7 @@ def run(studio, job):
             review_job = child(job, node["id"]+("-review-local-"+take[family]["sha256"] if separate else "-review-v5"))
             # Judge the planned beat. Retry captions can contain directions that
             # contradict the action, including the requested end state.
-            review_shot = review_direction(state,index)
+            review_shot = review_direction(state,index,project["assets"])
             scan = None
             if family=="video" and getattr(engine,"scans_every_frame",False) is True:
                 scan = scan_take(engine,job,project,index,take,previous)
@@ -1648,7 +1662,7 @@ def run(studio, job):
                 previous = state["takes"].get(state["shots"][index-1]["id"],{}).get("video") if index else None
                 scan = scan_take(engine,job,project,index,item,previous)
                 if scan.get("confirm") or (scan["flagged"] and scan.get("face_tracks")):
-                    outcome = review_candidate(engine,child(job,"audit-"+target),review_direction(state,index),
+                    outcome = review_candidate(engine,child(job,"audit-"+target),review_direction(state,index,project["assets"]),
                                                project,item,"video",previous,scan)
                     if outcome["decision"]!="pass":
                         scan.update(evidence=outcome["evidence"],correction=repair_direction(shot,outcome))
@@ -2139,6 +2153,16 @@ def check_take(engine, job, shot, project, take, family, previous):
     else:
         images.append(("Candidate image",take["image"]))
     spec = {key:shot[key] for key in ("image_prompt","motion_prompt","incoming","outgoing","relation")}
+    for key,guide in shot.get("prop_context",{}).items():
+        name=assets[key]["name"]
+        images.insert(0,("Earlier scale reference only for "+name+" (ignore earlier cast)",guide))
+        spec.setdefault("prop_scale",[]).append(name)
+    if shot.get("rain_carry"):
+        spec["rain_carry"]=True
+        if shot.get("weather_reference"):
+            images.insert(0,("Previous weather only (ignore cast and framing)",shot["weather_reference"]))
+    if temporal and (order:=visual_review.reaction_order(shot)):
+        spec["reaction_order"]=order
     from . import scene_logic
     spec["authored_direction"]=scene_logic.direction(shot,scene,temporal)
     if temporal and shot.get("single_take"):
@@ -2177,6 +2201,8 @@ def check_take(engine, job, shot, project, take, family, previous):
         performance=take.get("shooting_plan") or take["blocking"]
         if temporal and performance.get("visual_cue"):
             spec["visual_cue"]=performance["visual_cue"]
+            if performance.get("story_need"):
+                spec["story_need"]=performance["story_need"]
     if plan:
         if plan.get("worn"):
             # Identify the wearer without revealing the answer through a face

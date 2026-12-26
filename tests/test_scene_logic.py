@@ -17,6 +17,17 @@ class Reviewer:
 
 
 class SceneLogicTests(unittest.TestCase):
+    def test_visible_singing_is_separate_from_audio(self):
+        spec=dict(voice_contract=dict(mode="offscreen_vocal"),authored_direction="A figure in shadow.")
+        for status,expected in (("no_visible_singing","pass"),("conflict","fail"),("eligible_only","uncertain")):
+            engine=Reviewer(dict(singing=status,evidence="Sample 2 shows a silhouette in profile."))
+            values=dict(voice_gender_match="not_applicable",stability="fail")
+            scene_logic.recheck(engine,{},[],spec,values,{},None,True)
+            self.assertEqual(values,dict(voice_gender_match=expected,stability="fail"))
+        row=dict(stage="video",decision="uncertain",checks=dict(voice_gender_match="not_applicable"))
+        self.assertFalse(saved_review.reviewed(dict(row,review_version=11)))
+        self.assertTrue(saved_review.reviewed(dict(row,review_version=saved_review.REVIEW_VERSION)))
+
     def test_disputed_contour_is_not_a_reveal(self):
         spec=dict(required_people=["A"],face_policy={"a":dict(mode="hidden")})
         visibility={"a":dict(first="obscured",most_visible="features")}

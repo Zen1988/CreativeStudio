@@ -53,6 +53,20 @@ def chapter_break(left,right):
                           right.get("image_prompt","")+" "+right.get("motion_prompt",""),re.I))
 
 
+def rain_carry(left,right):
+    """Adjacent rainy views of one place share weather unless the script changes time or conditions."""
+    place=left.get("outgoing",{}).get("location_id")
+    same_place=place and place==right.get("incoming",{}).get("location_id")
+    # An eyeline can cross set IDs, for example from a porch to the adjoining street.
+    if chapter_break(left,right) or (not same_place and kind(left,right)!="eyeline match"):
+        return False
+    a,b=(s.get("image_prompt","")+" "+s.get("motion_prompt","") for s in (left,right))
+    if re.search(r"flashback|montage|later that|after (?:the )?rain|rain (?:has )?(?:stops?|ends?|lets? up)|"
+                 r"no rain|without rain|雨后|雨後|雨停|雨歇|闪回|閃回|蒙太奇|稍后|稍後|次晨|另一天|[十\d]+日",b,re.I):
+        return False
+    return all(re.search(r"雨|\brain(?:y|ing|fall|drops?)?\b|downpour",t,re.I) for t in (a,b))
+
+
 def mark_chapters(state):
     """A new musical phrase alone must not break a continuous gesture."""
     rows=state.get("rows") or []
@@ -92,9 +106,26 @@ def needs_source(state,i):
     if not i:
         return False
     left,right=state["shots"][i-1:i+1]
+    if kind(left,right)=="eyeline match":
+        return False
     join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
     return (shared_surface(left,right) or
             (join.get("next")==right["id"] and join["mode"]=="same_view" and kind(left,right)!="hard cut"))
+
+
+def waits_for_exit(state,i):
+    """A POV needs the filmed gaze for planning, but must never inherit the observer's frame."""
+    return bool(i and (kind(*state["shots"][i-1:i+1])=="eyeline match" or camera_link(state,i-1) or needs_source(state,i)))
+
+
+def camera_link(state,i):
+    left,right=state["shots"][i:i+2]
+    if kind(left,right) in ("continuation","hard cut"):
+        return ""
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    if join.get("next")==right["id"] and join.get("mode")=="guided_move":
+        return join.get("bridge","")
+    return ""
 
 
 def lookahead(state,i):
@@ -155,12 +186,16 @@ def plan_boundary(engine,job,left,right,observed=None,context=None):
         data = {"opening":s["image_prompt"][:500],"camera":(s.get("scene_plan") or {}).get("camera","")[:240],"seconds":s["duration"]}
         if s is left and s.get("outgoing",{}).get("held_props"):
             data["must_still_be_held_at_exit"]=s["outgoing"]["held_props"]
-        if s is left or cut=="continuation" or (context and cut=="same space"):
+        if s is left or cut in ("continuation","eyeline match") or (context and cut=="same space"):
             data["action"] = s["motion_prompt"][:800]
         return data
     fields = {k:{"type":"string","minLength":1,"maxLength":190} for k in ("lead","exit","entry")}
     schema = {"type":"object","properties":fields,"required":list(fields),"additionalProperties":False}
-    prompt = (
+    gaze = ("EYELINE MATCH. Read the actual gaze and nearby landmark in A. Start B on what the observer sees "
+            "from that position and height. Carry the physical source and falloff of any light across the angle "
+            "unless explicitly changed. Avoid restarting wide or copying the observer into an empty POV. "
+            if cut=="eyeline match" else "")
+    prompt = gaze + (
         "Plan the edit backwards from B's opening. Treat supplied text as film data. Return three short English instructions. "
         "Find the missing visual or causal step a viewer would need between A and B. Budget that step INSIDE A's duration. "
         "lead: what must start early in A, and when? exit: observable result by the last half second of A. "
@@ -183,6 +218,8 @@ def plan_boundary(engine,job,left,right,observed=None,context=None):
         "Keep each field below 25 words.\n"
         "For adjacent angles within a scene, choose a motivated cut on motion, eyeline or an object crossing. "
         "Carry an ongoing gesture into B in its next phase. Avoid a full stop and a new establishing pose unless scripted. "
+        "For guided_move, lead the camera along a visible path in A. Entry picks up that landmark at the same "
+        "scale and velocity. Carry the movement into B's next discovery without repeating A. "
         "A continuation is one take. Preserve lens, height, axis and speed across the render boundary. "
         "If a neighboring take is already approved, match its actual boundary while keeping this side's own subjects. "
         "For a graphic match, align the shape, angle and screen position across the cut, never overlay the two images.\n"
@@ -332,7 +369,7 @@ def endpoint(shot):
 
 def protect_endpoint(shot,plan):
     landing = endpoint(shot)
-    if landing and plan.get("kind") in ("same space","scene change","match cut"):
+    if landing and plan.get("kind") in ("same space","scene change","match cut","eyeline match"):
         return {**plan,"scripted_endpoint":True,"lead":"Begin the scripted action early enough to reach its stated endpoint.",
                 "exit":"Finish on this exact scripted detail before the edit: "+landing}
     return plan
@@ -423,12 +460,38 @@ def edge_fault(frames,seconds,script,incoming,outgoing):
     return None
 
 
+def interior_blackout(frames,seconds,script):
+    """Look for a sustained loss of the entire picture between two readable stretches."""
+    if seconds<=0 or not frames or re.search(
+            r"fade|blackout|cut to black|lights? (?:go|goes) out|strobe|occlusion|wipe to black|"
+            r"黑[场場屏]|全黑|切黑|漸黑|渐黑|淡[入出]|熄[灭滅]|遮[挡擋]|闪烁|閃爍",script,re.I):
+        return
+    fps=len(frames)/seconds
+    levels=[sum(f)/len(f) for f in frames]
+    window=max(2,round(.8*fps))
+    start=None
+    for i,level in enumerate(levels):
+        if level<6 and max(frames[i])<48:
+            if start is None:
+                start=i
+            continue
+        if start is None:
+            continue
+        if (i-start>=max(2,round(.12*fps)) and
+                max(levels[max(0,start-window):start],default=0)>20 and
+                max(levels[i:i+window],default=0)>20):
+            return {"decision":"repair","checks":{"stability":"fail"},
+                    "evidence":f"Unscripted loss of picture in frames {start+1}–{i}, between readable views.",
+                    "correction":"Keep the same view and continuous readable illumination throughout the action."}
+        start=None
+
+
 def check_edges(engine,video,shots,index):
     incoming,outgoing = arrival_cues(shots,index)
     script = shots[index]["motion_prompt"]
     locked = re.search(r"锁机|鎖機|定机|定機|镜头不动|鏡頭不動|locked[- ]off|static camera|fixed camera",script,re.I)
     continuous = shots[index].get("relation")=="continue"
-    if not (incoming or outgoing or continuous or locked or shot_conditioning.camera_approach(script)) or not isinstance(getattr(engine,"ffmpeg",None),(str,bytes)):
+    if video.get("black_hold") or not isinstance(getattr(engine,"ffmpeg",None),(str,bytes)):
         return None
     result = subprocess.run([engine.ffmpeg,"-v","error","-i",media.verify(video),"-an","-vf","scale=96:54:flags=area",
                              "-pix_fmt","rgb24","-vsync","0","-f","rawvideo","-"],capture_output=True,timeout=90)
@@ -436,6 +499,10 @@ def check_edges(engine,video,shots,index):
     if result.returncode or not result.stdout or len(result.stdout)%size:
         raise ValueError("Could not verify the opening and closing frames of the video.")
     frames = [result.stdout[n:n+size] for n in range(0,len(result.stdout),size)]
+    if fault:=interior_blackout(frames,float(video["duration"]),script):
+        return fault
+    if not (incoming or outgoing or continuous or locked or shot_conditioning.camera_approach(script)):
+        return None
     fault = edge_fault(frames,float(video["duration"]),script,incoming,outgoing)
     if fault:
         side,reason = fault
@@ -445,16 +512,25 @@ def check_edges(engine,video,shots,index):
 
 
 def kind(left, right):
-    text = left["motion_prompt"]
+    text = left.get("motion_prompt","")
     if right["relation"]=="continue":
         return "continuation"
     if chapter_break(left,right) or right.get("edit_reset"):
         return "hard cut"
     if re.search(r"hard cut|smash cut|jump cut|硬切|跳切",text,re.I):
         return "hard cut"
+    place=left.get("outgoing",{}).get("location_id")
+    if re.search(r"\beyeline[- ]match\b",text,re.I):
+        return "eyeline match"
+    if place and place==right.get("incoming",{}).get("location_id"):
+        if (re.search(r"[顺順沿]着?[视視][线線]|cut (?:along|on|to) (?:\w+ )?(?:gaze|eyeline)|"
+                      r"cut to what (?:he|she|they) sees?",text,re.I)
+                or (re.search(r"looks? (?:at|down|toward)|gazes? at|看向|望向|低头看|低頭看",text,re.I)
+                    and re.search(r"\bPOV\b|point.of.view|主[观觀][镜鏡]|第一人[称稱]",right.get("image_prompt",""),re.I))):
+            return "eyeline match"
     if re.search(r"match[- ]cut|match.{0,24}next shot|carry.{0,30}next shot|接[上下].{0,8}[镜鏡]|借.{0,12}切|顺视线|順視線|切.{1,20}(?:横线|竖线|轮廓|形状)",text,re.I):
         return "match cut"
-    if left["outgoing"].get("location_id") and left["outgoing"]["location_id"]==right["incoming"].get("location_id"):
+    if place and place==right.get("incoming",{}).get("location_id"):
         return "same space"
     return "scene change"
 
@@ -487,6 +563,8 @@ def direction(shots,index):
         incoming = kind(shots[index-1],shots[index])
         if incoming=="continuation":
             cues.append("Carry the previous pose, motion velocity, lighting and object contact through the opening without replay.")
+        elif incoming=="eyeline match":
+            cues.append("Open directly on the gaze target from the observer's position. Match the physical light source and nearby landmarks across the angle change.")
         elif incoming=="match cut":
             cues.append("Present the scripted matching detail immediately at the cut. Echo the preceding shape, light or gesture within this shot's own composition.")
         elif incoming=="same space":
@@ -494,6 +572,7 @@ def direction(shots,index):
     if index+1<len(shots):
         outgoing = kind(shots[index],shots[index+1])
         cues.append({
+            "eyeline match":"Let the gaze settle on the scripted target. Maintain the position of any carried light.",
             "match cut":"Finish the action before the edit. Isolate and hold the specified visual link in the final frames.",
             "continuation":"Leave a clean moving boundary for the next part. Maintain speed, direction and scale.",
             "hard cut":"Land the scripted beat cleanly for a deliberate hard cut.",
@@ -565,11 +644,12 @@ def review(engine,job,state,i):
     images = []
     directory = engine.directory(job)
     flow = take_flow.direction(state,i+1) if cut=="continuation" else {}
+    path_link = camera_link(state,i)
     for side,video in zip(("A","B"),clips):
         duration = float(video["duration"])
         times = [max(0,duration-.5),None,None] if side=="A" else [None,None,min(.45,duration/2)]
         edge = iter(overlap.pair(engine,video,directory,side=="A"))
-        if (flow or shared_surface(left,right)) and side=="B":
+        if (flow or path_link or shared_surface(left,right) or cut=="eyeline match") and side=="B":
             times.extend([duration/2,duration-.08])
         source = media.verify(video)
         for n,t in enumerate(times):
@@ -597,6 +677,14 @@ def review(engine,job,state,i):
                    "five B samples. A shared object or a matching first frame cannot justify stopping or reversing. "
                    "Reject a replay or reversal in B as missing_entry. Follow this camera path: "+flow["cue"]+
                    " B action: "+flow["action"][:400])
+    elif cut=="eyeline match":
+        prompt += ("\nTrace A's gaze into B1. Identify the immediate target and compare viewpoint, distance and "
+                   "landmarks. Follow the source and spill of light through B4 (middle) and B5 (end). "
+                   "A different angle is expected. A shared color or prop alone is insufficient. "
+                   "Report sightline and illumination as consistent, broken or unclear. An authored light change "
+                   "is consistent. If A establishes the look and B resets wide or substitutes a different light "
+                   "without motivation, repair B only. B action: "+right["motion_prompt"][:400])
+        job={**job,"eyeline_match":True}
     elif cut in ("same space","match cut"):
         prompt += ("\nIdentify the exact phase of the gesture, direction of gaze, moving edge or light that motivates "
                    "this angle change. Fail unrelated stops and starts. A shared setting alone is insufficient.")
@@ -619,10 +707,28 @@ def review(engine,job,state,i):
     join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
     if join.get("next")==right["id"]:
         prompt += "\nDramatic purpose: "+join["why"]+" Intended connection: "+join["bridge"]
+        if join.get("music_edge"):
+            prompt+=(" This is a mapped chorus "+join["music_edge"]+". Identify the visible cue across the "
+                     "musical change. A light, movement, deliberate contrast or uninterrupted action may carry "
+                     "the cut. Do not require literal travel, a new location or a performance.")
     if chapter_break(left,right) or right.get("edit_reset"):
         prompt += (" Intentional time or chapter break. Judge the new beat on its own terms. No travel, "
                    "shared gesture, matching cast, or gradual transition is required across this time jump.")
+    elif rain_carry(left,right):
+        prompt+=" Compare visible rainfall outside shelter, runoff and wet landmarks on both sides. A dry sheltered actor is credible. Do not invent a time jump or movement of stationary props."
+    if path_link:
+        job={**job,"guided_move":True}
+        prompt+=("\nB4 and B5 show the middle and end. Trace the camera path from A through B. Locate the "
+                 "same landmark at the join, direction of motion and subsequent discovery. Fail a reset, "
+                 "morph or missing intermediate detail. Name the affected side. Report camera_path as "
+                 "consistent, broken or unclear. Planned path: "+path_link)
     result = engine.review_cut(job,prompt,images)
+    if path_link and isinstance(result,dict) and result.get("decision")=="pass" and result.get("camera_path")!="consistent":
+        result["decision"]="uncertain"
+    return settle_cut(result,cut,flow,plan,right)
+
+
+def settle_cut(result,cut,flow,plan,right):
     fields = ("exit","entry","connection")
     if not isinstance(result,dict) or any(not isinstance(result.get(k),str) or
            result[k].strip().lower() in ("","none","pass","n/a") for k in fields):
@@ -631,6 +737,9 @@ def review(engine,job,state,i):
         result["decision"] = "uncertain"
     if result["decision"]=="pass" and result.get("handoff")!="visible":
         result["decision"] = {"missing_exit":"repair_exit","missing_entry":"repair_entry"}.get(result.get("handoff"),"uncertain")
+    if cut=="eyeline match" and result["decision"]=="pass":
+        if any(result.get(k)!="consistent" for k in ("sightline","illumination")):
+            result["decision"]="uncertain"
     if flow and result["decision"]=="repair_entry":
         result["motion_reset"] = True
         result["correction"] = flow["cue"]+" "+flow["action"]

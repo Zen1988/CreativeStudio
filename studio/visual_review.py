@@ -87,8 +87,55 @@ def hidden_face(shot):
         shot["image_prompt"]+" "+shot["motion_prompt"], re.I))
 
 
+def prop_context(state,index,assets):
+    """Use the last view of a recurring prop in use as a scale reference for an empty insert."""
+    shot=state["shots"][index]
+    if not shot_conditioning.empty_cast(shot):
+        return {}
+    result={}
+    for key in shot.get("asset_ids",[]):
+        asset=assets.get(key,{})
+        if asset.get("kind")!="prop":
+            continue
+        for earlier in reversed(state["shots"][:index]):
+            if key not in earlier.get("asset_ids",[]) or not earlier.get("incoming",{}).get("cast"):
+                continue
+            take=state["takes"].get(earlier["id"],{})
+            guide=take.get("image") if take.get("image_pass") else None
+            if guide:
+                result[key]=guide
+                break
+        if key not in result and key in state.get("prop_scale_guides",{}):
+            result[key]=state["prop_scale_guides"][key]
+    return result
+
+
+def reaction_order(shot):
+    if shot.get("reaction_order"):
+        return shot["reaction_order"]
+    action=shot.get("original_motion_prompt") or shot.get("motion_prompt","")
+    if re.search(r"follows? (?:his|her|their) gaze|only then|after (?:seeing|noticing|hearing)|"
+                 r"[顺順]着[他她]的目光|[看听聞闻聽][到见見].{0,20}(?:才|随后|隨後)",action,re.I):
+        return "Follow the order in the authored action."
+    return ""
+
+
 def instructions(spec, temporal):
     rules = {}
+    if spec.get("prop_scale"):
+        rules["prop_scale"]=("Compare the same prop in use with the candidate. Cite a nearby physical scale cue "
+            "in each view, accounting for lens, depth and crop. Check dimensions and construction, including "
+            "link gauge against collar hardware, paving or bricks. Allow a closer view and scripted changes of "
+            "state. Reject an implausibly enlarged substitute or a closed coil hiding a required loose end. "
+            "Do not import the earlier cast. If scale cannot be established, report uncertain.")
+    if spec.get("rain_carry"):
+        rules["weather_continuity"]=("Locate visible falling rain, splashes or runoff beyond any shelter. Check "
+            "the required intensity against the previous view. Wet tiles or blue grading alone cannot establish "
+            "ongoing heavy rain. Allow dry people under cover and respect the crop. Cite visible evidence.")
+    if temporal and spec.get("reaction_order"):
+        rules["reaction_order"]=("Identify the initiating cue and subsequent reaction in separate numbered samples. "
+            "Reject an already completed reaction in the opening or simultaneous action when a delayed response "
+            "is required. If the order is not visible report uncertain. "+spec["reaction_order"])
     if spec.get("performers"):
         rules["performer_match"] = (
             "Compare the role to the linked body reference by visible proportions, hair shape and "
@@ -258,6 +305,8 @@ def instructions(spec, temporal):
                 "keep their lips closed (acting/listening to off-screen vocal) and strictly REJECT if they visibly sing, "
                 "open mouth to sing, or lip-sync to the opposite-gender voice. Cite visible mouth state and frame numbers."
             )
+        if "voice_gender_match" in rules:
+            rules["voice_gender_match"]+=" These are silent samples. Judge visible performance only. Audio is checked separately."
     if temporal:
         rules["action_completion"] = (
             "Compare the original scripted action in order to the blind observations and actual candidate frames. "

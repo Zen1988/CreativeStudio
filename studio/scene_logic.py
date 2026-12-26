@@ -22,6 +22,24 @@ def recheck(engine,job,images,spec,values,findings,visibility,temporal):
     notes={}
     policy=spec.get("face_policy") or {}
     evidence={"type":"string","minLength":8,"maxLength":260}
+    contract=spec.get("voice_contract") or {}
+    if (temporal and values.get("voice_gender_match") in ("uncertain","not_applicable")
+            and contract.get("mode") in ("match_singer","offscreen_vocal")):
+        question=("These are silent images. Audio is checked separately. Inspect only visible singing or "
+                  "lip-sync across the numbered samples. Give the visible mouth action or obstruction. "
+                  "Use no_visible_singing for a silent reaction or a fully concealed mouth. "
+                  "Use eligible_only if all visible singing belongs to these eligible performers: "
+                  +str(contract.get("eligible_singers") or [])+". Use conflict for any other visible singer. "
+                  "Use unclear if a singer cannot be identified.")
+        reply=engine.survey_opening(job,question,frame_review.obj(dict(evidence=evidence,
+                                    singing=choice("no_visible_singing","eligible_only","conflict"))),images)
+        detail=str(reply.get("evidence") or "").strip()
+        verdict={"no_visible_singing":"pass","conflict":"fail"}
+        if contract.get("mode")=="match_singer" and contract.get("eligible_singers"):
+            verdict["eligible_only"]="pass"
+        notes["voice_gender_match"]=dict(original=findings.get("voice_gender_match"),review=reply)
+        values["voice_gender_match"]=verdict.get(reply.get("singing"),"uncertain") if len(detail)>=8 else "uncertain"
+        findings["voice_gender_match"]=detail or "Unverified visible singing."
     if (len(policy)==1 and len(spec.get("required_people",[]))==1 and
             values.get("scripted_visibility")=="pass" and values.get("face_visibility")=="fail"):
         actor,rule=next(iter(policy.items()))
@@ -151,6 +169,12 @@ def inspect(engine,job,images,spec,temporal):
                 "Use contradicted only for a visibly missing or opposite scripted action. A feeling is subjective. "
                 "If an inferred detail goes beyond the script, use equivalent. Never demand a later reveal. "
                 "Script: "+authored+" Proposed cue: "+cue+" Independent observation: "+observed)
+        if spec.get("story_need") in ("connect","payoff"):
+            prompt+=(" Verify that the visible cue sets up the response or pays off the evidence. Cite the "
+                     "specific change and sample positions. A shared mood or setting cannot by itself "
+                     "demonstrate a missing story action. Allow another visible way of making the same connection.")
+        elif spec.get("story_need")=="withhold":
+            prompt+=" Preserve deliberate ambiguity. Reject a premature reveal, never demand the concealed answer."
         reply=engine.survey_opening(job,prompt,frame_review.obj(dict(evidence=text,
                                         cue=choice("visible","equivalent","contradicted"))),images)
         detail=str(reply.get("evidence") or "").strip()

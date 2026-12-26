@@ -53,9 +53,9 @@ def preserve(take, outcome):
     if not take.get("image_pass") or bad & {"opening_contact","edit_entry","cast","anatomy",
             "face_match","performer_match","face_visibility","identity","wardrobe","hand_and_limb_integrity"}:
         change.add("opening")
-    if bad & {"framing","screen_layout","camera","camera_approach","set_scale","proportions","build_match","edit_entry","cast","face_visibility","face_exposed"}:
+    if bad & {"framing","screen_layout","camera","camera_approach","set_scale","prop_scale","proportions","build_match","edit_entry","cast","face_visibility","face_exposed"}:
         change.update(("framing","opening","axis","camera_move"))
-    if bad & {"lighting","scene_lighting","setting","exposure","atmosphere","face_visibility","face_exposed"}:
+    if bad & {"lighting","scene_lighting","weather_continuity","setting","exposure","atmosphere","face_visibility","face_exposed"}:
         change.update(("light","air","opening"))
     if bad & {"scene_causality","silhouette_match","scene_surroundings"}:
         change.update(("axis","opening","movement","exit"))
@@ -65,7 +65,7 @@ def preserve(take, outcome):
         change.add("camera_move")
     if bad & {"expression","acting","facial_naturalness","face_visibility","dramatic_beat"}:
         change.add("mood")
-    if "dramatic_beat" in bad:
+    if bad & {"dramatic_beat","reaction_order"}:
         change.update(("movement","exit"))
     return {k:plan[k] for k in FIELDS if k not in change and plan.get(k)}
 
@@ -81,7 +81,7 @@ def context(state, index, directed, assets, take):
         result = {"cut":cut}
         if cut=="hard cut":
             return result
-        if cut in ("continuation","match cut"):
+        if cut in ("continuation","match cut","eyeline match"):
             result["script"] = shot["motion_prompt"][:700]
         elif n>index:
             result["next_framing_only"] = shot["image_prompt"][:220]
@@ -123,7 +123,7 @@ def context(state, index, directed, assets, take):
         story_links=edit_continuity.story_links(state,index),
         camera_limits=camera_limits(" ".join([shots[index]["image_prompt"],shots[index]["motion_prompt"],plan.get("camera","")])),
         film_look=(state.get("direction") or {}).get("camera_and_light","")[:420],
-        composition=state.get("observations",{}).get("scene_"+str(guide.get("number","")),"")[:550],
+        composition="" if guide.get("direction_override") else state.get("observations",{}).get("scene_"+str(guide.get("number","")),"")[:550],
         timing={"part":guide.get("part"),"parts":guide.get("parts"),"lyrics":row.get("lyric_text","")[:240],
                 "sections":row.get("song_sections",[]),"vocals":row.get("vocal_state","")},
         landing=edit_continuity.boundary_cues(state,index)[2])
@@ -139,7 +139,7 @@ def context(state, index, directed, assets, take):
         bad = repair_memory.faults(prior)
         if directed.get("retake"):
             data["repair"]=(directed["retake"]["cue"]+" "+data["repair"]).strip()
-        if bad & {"action_completion","action","edit_exit","blocking","continuity","physical_logic","scene_causality"}:
+        if bad & {"action_completion","action","edit_exit","blocking","continuity","physical_logic","scene_causality","reaction_order","dramatic_beat"}:
             data["restage_motion"] = True
             data["prior_motion"] = (prior.get("blocking") or {}).get("movement","")[:240]
             data["prior_result"] = str(prior.get("evidence",""))[:300]
@@ -166,10 +166,23 @@ def plan(engine,job,data):
     if data.get("song_arc") and ("movement" in fields or "exit" in fields):
         fields={"audience":{"type":"string","minLength":6,"maxLength":140},
                 "visual_cue":{"type":"string","minLength":6,"maxLength":165},**fields}
+    if data.get("story_context") and ("movement" in fields or "exit" in fields):
+        fields={"story_need":{"type":"string","maxLength":12,"enum":["establish","connect","withhold","payoff","continue"]},
+                "audience":{"type":"string","minLength":6,"maxLength":140},
+                "visual_cue":{"type":"string","minLength":6,"maxLength":165},**fields}
     schema = {"type":"object","additionalProperties":False,"properties":fields,"required":list(fields)}
     prompt = (
         "Direct one film shot. Return JSON of short positive visual instructions in English. "
         "Read the current story and beat, the film look, duration, lyrics and neighboring edit. "
+        "Before framing, read story_context privately. What causal step would a silent viewer miss? "
+        "Choose story_need. Establish a fact, connect cause to response, withhold an answer, pay off "
+        "earlier evidence, or continue an action. Preserve a deliberate mystery. Identify the missing "
+        "step or intentional omission in audience. Stage the smallest compatible visual cue inside "
+        "this shot's time. On returning to a place, match a landmark from last_visit and show what changed. "
+        "Use a shift in light, focus, gaze or motion to carry us through a change of space. A gradual "
+        "loss of light can guide us to an existing light source. Never invent a door or a new event. "
+        "For an incoming or outgoing score boundary, time that cue to the music while preserving the "
+        "authored subject. A chorus alone requires neither a change of scene nor a performance. "
         "Read song_arc as private context for motivation, timing and escalation. Composition is reference only. "
         "When requested, audience states what viewers should suspect or feel now and what remains unanswered. "
         "Compare neighboring beats. Each return of a motif should deepen, delay or overturn that inference. "
@@ -179,6 +192,9 @@ def plan(engine,job,data):
         "trace of recent activity carry the emotion. Choose what fits THIS song and its exact action. "
         "Keep private explanations, lyrics and future identities out of all visual fields. "
         "Use story_links to connect the entry to the outgoing cue. Keep independent cuts separate. "
+        "For guided_move, stage one continuous route for the viewer's eye. Match the shared detail, camera "
+        "height, speed, weather and direction at the cut. Let a trace lead to its owner or a look lead to "
+        "its target before the response. Keep reflected figures on the reflecting plane. Never morph them. "
         "For restage_motion work backwards from the required last frame. Specify an earlier onset, "
         "a visible intermediate change tied to a fixed landmark, and the exact finish within the shot duration. "
         "When midpoint is requested, movement gives the onset, midpoint gives the visible intermediate "

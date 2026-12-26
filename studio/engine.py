@@ -339,6 +339,11 @@ class LiveEngine:
             raise ValueError("Enable the local vision model for cut review.")
         fields = {k:{"type":"string","maxLength":260} for k in ("exit","entry","connection","correction")}
         fields["handoff"] = {"type":"string","enum":["visible","missing_exit","missing_entry","unclear"]}
+        if job.get("eyeline_match"):
+            for key in ("sightline","illumination"):
+                fields[key] = {"type":"string","enum":["consistent","broken","unclear"]}
+        if job.get("guided_move"):
+            fields["camera_path"] = {"type":"string","enum":["consistent","broken","unclear"]}
         fields["decision"] = {"type":"string","enum":["pass","repair_exit","repair_entry","uncertain"]}
         schema = {"type":"object","additionalProperties":False,"required":list(fields),"properties":fields}
         return self._vision(job,{**config,"cut_review":schema},prompt,images,director=True)

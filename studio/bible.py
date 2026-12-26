@@ -435,6 +435,9 @@ def scene_for(project, index):
     rows = project.get("storyline") or []
     guide = rows[index].get("scene_bible",{}) if index<len(rows) else {}
     scene = scenes.get(guide.get("number",str(index+1)),{})
+    if guide.get("direction_override"):
+        # A revised beat applies only to this working cut. Keep the source Bible and its still intact.
+        return {**scene,"image":None,"use":"reference","fields":guide["direction"],"scene_plan":guide["scene_plan"]}
     if guide.get("part",1)>1:
         # Never replay the first frame of a long scene in the middle of the action.
         return {**scene,"image":None}

@@ -10,6 +10,10 @@ REVIEW_VERSION = 13
 
 def reviewed(row):
     version = row.get("review_version",0)
+    if (version in (11,12) and row.get("stage")=="video" and row.get("decision")=="uncertain"
+            and (row.get("checks") or {}).get("voice_gender_match")=="not_applicable"
+            and "fail" not in row["checks"].values()):
+        return False
     if version==12:
         scan=row.get("frame_review") or {}
         return not (row.get("decision") in ("repair","uncertain") and scan.get("contact_uncertain")
