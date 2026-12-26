@@ -666,9 +666,37 @@ def opening_match(engine,job,state,index):
                                  entry={"type":"string","minLength":6,"maxLength":220},
                                  status={"type":"string","enum":["consistent","conflict","unclear"]}))
     result=engine.survey_opening(job,prompt,schema,[("A1",a),("A2",b),("B",new)])
-    if any(len(str(result.get(k) or "").strip())<6 for k in ("exit","entry")):
-        result={**result,"status":"unclear"}
+    if not entry_evidence(result):
+        join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+        cue=join.get("bridge","") if join.get("next")==right["id"] else ""
+        text={"type":"string","minLength":16,"maxLength":210}
+        fields=frame_review.obj(dict(outgoing_detail=text,incoming_detail=text,connection=text,
+                                     status=schema["properties"]["status"]))
+        retry=("Inspect the same edit independently. Write three short sentences. Describe where one visible "
+               "landmark or light lies in the final frames, then what is visible in the new opening. "
+               "In connection name the visual link or an exact mismatch. Frame labels alone are not evidence. "
+               "For a planned change of angle or location allow new framing, but check whether the light, "
+               "direction and physical state are credible across the cut. For the same view require matching "
+               "landmarks and motion. Use consistent for a supported cut, conflict for a visible contradiction "
+               "and unclear for insufficient evidence. Type: "+kind(left,right)+". Planned cue: "+cue[:360]+
+               " Outgoing: "+left["motion_prompt"][:430]+" Opening: "+right["image_prompt"][:400])
+        second=engine.survey_opening(job,retry,fields,[("Previous penultimate frame",a),
+                        ("Previous last frame",b),("Proposed next opening",new)])
+        result=dict(exit=second.get("outgoing_detail",""),entry=second.get("incoming_detail",""),
+                    connection=second.get("connection",""),status=second.get("status","unclear"),first=result)
+        if not entry_evidence(result) or len(str(result["connection"] or "").strip())<12:
+            result["status"]="unclear"
     return result
+
+
+def entry_evidence(result):
+    """Reject labels such as 'A1/A2 (Outgoing)' even if the verdict is positive."""
+    for key in ("exit","entry"):
+        detail=re.sub(r"\b(?:a[12]?|b|outgoing|incoming|previous|frame[s]?|opening|proposed|image|still|clip)\b",
+                      "",str(result.get(key) or ""),flags=re.I)
+        if len(re.sub(r"[\W_]+","",detail))<6:
+            return False
+    return True
 
 
 def review(engine,job,state,i,*,second_look=False):

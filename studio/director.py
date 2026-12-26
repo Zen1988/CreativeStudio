@@ -1360,7 +1360,7 @@ def run(studio, job):
                 if cached.get("status")!="consistent":
                     dispatch.reviewed(state,target)
                     take["hold"]={"family":"image","reason":"Opening cut needs review. "+
-                                  str(cached.get("exit",""))+" "+str(cached.get("entry",""))}
+                                  str(cached.get("connection",""))+" "+str(cached.get("exit",""))+" "+str(cached.get("entry",""))}
                     advance()
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)

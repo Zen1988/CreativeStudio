@@ -104,6 +104,23 @@ class SequenceTests(unittest.TestCase):
         self.assertEqual(last["checks"],dict(framing="fail"))
         self.assertTrue(t["image"]["opening_selection"]["exhausted"])
 
+    def test_frame_labels_are_not_evidence_for_a_pass_or_a_rejection(self):
+        self.takes["shot_001"]=dict(video=dict(sha256="a"))
+        self.takes["shot_001_ext1"]=dict(image=dict(sha256="b"))
+        engine=Mock()
+        for verdict in ("conflict","consistent"):
+            first=dict(exit="A1/A2 (Outgoing)",entry="B (Incoming)",status=verdict)
+            second=dict(outgoing_detail="Light on the right wall.",incoming_detail="Same wall at eye level.",
+                        connection="The light stays on the right.",status="consistent")
+            engine.survey_opening.side_effect=[first,second]
+            with patch.object(edit_continuity.overlap,"pair",return_value=["frame1","frame2"]):
+                checked=edit_continuity.opening_match(engine,{},self.state,1)
+            self.assertEqual(checked["first"],first)
+            self.assertEqual(checked["status"],"consistent")
+        engine.survey_opening.side_effect=[first,dict(second,connection="A/B")]
+        with patch.object(edit_continuity.overlap,"pair",return_value=["frame1","frame2"]):
+            self.assertEqual(edit_continuity.opening_match(engine,{},self.state,1)["status"],"unclear")
+
     def test_actual_final_frames_are_used_for_the_opening(self):
         self.takes["shot_001"]=dict(video=dict(sha256="a"))
         self.takes["shot_001_ext1"]=dict(image=dict(sha256="b"))
