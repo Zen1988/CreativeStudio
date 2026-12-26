@@ -15,7 +15,7 @@ VERSION = 2
 BATCH = 8
 ISSUES = ["ok","unclear","appeared","vanished","disconnected","unsupported","wrong_grip",
           "face_exposed","identity_drift","anatomy","cast","shadow_detached","lighting",
-          "unexpected_cut","freeze","other_defect"]
+          "unexpected_cut","freeze","surroundings","other_defect"]
 
 
 def describe(ffprobe, video, spec):
@@ -109,6 +109,9 @@ def instruction(scan, legacy=False):
         "to fingers, reflections moving independently or props moving without a cause unless the shot calls "
         "for that particular effect at that time. A moving hand can interrupt fixed light. Allow plausible "
         "offscreen sources, deliberate motion, reveals, occlusion and scripted lighting changes. Do not infer support. "
+        "Scan the foreground, frame edges and background. Use surroundings for impossible clearance, passing "
+        "through solid surfaces, duplicated bystanders, sliding architecture or a fixed object changing position "
+        "independently of the camera. Respect occlusion, parallax, depth of field and intentional empty space. "
         "Mark identity drift only on frames with visible incompatible facial landmarks, not normal changes in "
         "head angle, rain, lighting or a face hidden while bending. Identify the first changed frame. "
         "For hair use other_defect for a visible unexplained length jump or instant restyling. "

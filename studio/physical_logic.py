@@ -81,6 +81,21 @@ def tether_rule(text,assets,actors):
     return {}
 
 
+def needs_slack(shot,fields):
+    """A change of tension needs room to move. A shot already under tension is different."""
+    opening=shot.get("original_image_prompt") or fields.get("image_prompt") or shot["image_prompt"]
+    action=(shot.get("original_motion_prompt") or fields.get("motion") or shot["motion_prompt"]).removeprefix(opening)
+    if re.search(r"\b(?:no|without|zero) (?:any )?slack\b|没有余量|沒有餘量",opening,re.I):
+        return False
+    if re.search(r"\bslack\b|hangs? (?:loosely|in a (?:deep )?U)|松弛|鬆弛|松垂|鬆垂",opening,re.I):
+        return True
+    if (shot.get("relation")=="continue" or re.search(r"\b(?:taut|under tension|stretched tight)\b|绷[紧直]|繃[緊直]",opening,re.I)
+            or re.search(r"(?:already|remains?|stays?|starts?|keeps?) (?:pulled )?taut|(?:始终|一直|保持|已经|已經|全程)[绷繃]",action,re.I)):
+        return False
+    return bool(re.search(r"绷[紧直]|繃[緊直]|tightens?|takes? up (?:the )?slack|"
+                          r"(?:pull\w*|go\w*|becom\w*|grow\w*|draw\w*|snap\w*) (?:it |the chain )?taut",action,re.I))
+
+
 def resolve(shot, assets, scene):
     """Read the original text even for saved cuts with empty held_props maps."""
     fields = scene.get("fields",{})
@@ -163,6 +178,8 @@ def resolve(shot, assets, scene):
     if worn:
         plan["worn"]=worn
     if tether:
+        if needs_slack(shot,fields):
+            tether["opening_slack"]=True
         plan["tether"] = tether
     return plan
 
@@ -189,8 +206,12 @@ def direction(plan, temporal):
         parts.append(f"Frame the full length of {tether['name']} side-on. Show the fastener on the collar or harness, "
                      f"an uninterrupted span, and the far end secured to the {tether['side']} post. "
                      "Keep both attachment points separated and visible. Keep the post anchor stationary.")
+        if tether.get("opening_slack"):
+            parts.append("At rest the long tether hangs in a deep loose U below both ends. Give the animal "
+                         "room to step. The collar sits comfortably, with no pull on the neck.")
         if temporal and tether["taut"]:
-            parts.append("The animal takes up slack until the tether pulls straight and visibly limits travel.")
+            parts.append("Keep the length constant. The animal steps forward, taking up the slack gradually "
+                         "until the tether is just straight. It stops on its own feet without a jerk.")
     for rule in plan.get("props",{}).values():
         name, mode = rule["name"], rule["mode"]
         who = plan["actors"].get(rule["holder"],"The scripted holder")
@@ -276,6 +297,8 @@ def survey(plan, count, temporal):
                       "span":choice("continuous","gap","floating","hidden","unclear"),
                       "far":choice("left_post","right_post","fixed_post","other","free","offscreen","unclear")})
         fields["tether"] = obj({f"frame_{i+1}":sample for i in range(count)})
+        if plan["tether"].get("opening_slack"):
+            fields["opening_curve"]=choice("slack","straight","strained","unclear")
         if temporal:
             fields["anchor_motion"] = choice("fixed","slips","switches","unclear")
             fields["tension"] = choice("taut","slack","unclear")
@@ -365,7 +388,12 @@ def survey(plan, count, temporal):
                      "follow every link across the gap and locate the final link and its support. Give both screen positions. "
                      "A line crossing a post or trailing offscreen is not attached. Use offscreen if it leaves the frame. "
                      "Only report a post if you see the junction. Use left_post or right_post for a clearly sided anchor. "
-                     "Report whether the same anchor stays fixed and whether the span pulls taut during the action.")
+                     "Report whether the same anchor stays fixed and whether the span pulls taut during the action. ")
+        if plan["tether"].get("opening_slack"):
+            question+=("In frame one locate the lowest link relative to BOTH ends. Slack means a clear hanging "
+                       "curve with room to step. A straight diagonal is straight. A collar digging in or a neck "
+                       "pulled toward the anchor is strained. Describe the shape in frame_1 evidence. "
+                       "Judge opening_curve independently of later movement.")
     return question, obj(fields)
 
 
@@ -388,6 +416,12 @@ def verify(plan, report, count, temporal):
     if plan.get("tether"):
         item = report.get("tether")
         rule = plan["tether"]
+        if rule.get("opening_slack"):
+            curve=report.get("opening_curve")
+            if curve in ("straight","strained"):
+                failures.append("Opening tether is "+curve+" before the animal moves.")
+            elif curve!="slack":
+                unknown.append("Unverified opening tether slack.")
         for i in range(count):
             frame = item.get(f"frame_{i+1}") if isinstance(item,dict) else None
             if not isinstance(frame,dict) or not detail(frame.get("evidence")):

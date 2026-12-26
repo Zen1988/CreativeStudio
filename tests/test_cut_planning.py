@@ -100,7 +100,20 @@ class TetherTests(unittest.TestCase):
                      "d":{"name":"Dog","kind":"character"}}
         self.plan=physics.resolve(shot("右柱旁","铁链绷直",["d"]),self.assets,{})
         self.frame=dict(near="fastened",span="continuous",far="right_post",evidence="Collar clasp at center to ring on right.")
-        self.report=dict(tether={f"frame_{i+1}":dict(self.frame) for i in range(3)},anchor_motion="fixed",tension="taut")
+        self.report=dict(tether={f"frame_{i+1}":dict(self.frame) for i in range(3)},anchor_motion="fixed",tension="taut",opening_curve="slack")
+
+    def test_room_to_move_before_the_chain_tightens(self):
+        self.assertTrue(self.plan["tether"]["opening_slack"])
+        self.assertIn("deep loose U",physics.direction(self.plan,False))
+        self.assertIn("opening_curve",physics.survey(self.plan,1,False)[1]["properties"])
+        for curve,expected in (("slack","pass"),("straight","fail"),("strained","fail"),("unclear","uncertain")):
+            report=dict(self.report,opening_curve=curve)
+            self.assertEqual(physics.verify(self.plan,report,1,False)[0],expected)
+            self.assertEqual(physics.verify(self.plan,report,3,True)[0],expected)
+        self.assertFalse(physics.needs_slack(shot("Chain already taut.","It remains taut.",["d"]),{}))
+        self.assertFalse(physics.needs_slack(shot("A short chain without slack.","It remains taut.",["d"]),{}))
+        self.assertTrue(physics.needs_slack(shot("Chain taut.","A dog stands still.",["d"]),
+                        {"image_prompt":"A watchdog at the post.","motion":"The chain pulls taut."}))
 
     def test_later_loose_chain_and_no_dog(self):
         self.assertFalse(physics.resolve(shot("右柱下留着垂链","雨落"),self.assets,{}))

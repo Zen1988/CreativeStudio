@@ -260,17 +260,22 @@ def guide_boxes(portrait,person,side):
     return boxes
 
 
-def eligible(engine,shot,assets,scene,take):
+def eligible(engine,shot,assets,scene,take,*,tether=False):
     image=take.get("image") or {}
     config=engine.config.get("image",{})
     if (not config.get("auto_still_models",True) or not config.get("local_repair",True)
-            or config.get("use_custom_loras") or shot.get("relation")!="new_scene" or scene.get("use")=="start"
+            or config.get("use_custom_loras") or shot.get("relation")!="new_scene"
             or not image.get("graph_path") or not image.get("sha256") or image.get("lora_bindings")
             or image.get("pending_edit") or image.get("pending_repair") or (image.get("local_repair") and not image.get("patch_checked"))
             or image.get("repair_attempted") or any(take.get(k) or shot.get(k) for k in
                 ("image_pass","video","video_pass","protected_source","wall_plate","surface_parent",
                  "after_step","authored_start_only","composition_reference","active_lora"))):
         return False
+    if scene.get("use")=="start":
+        # The published still stays immutable. Only a separately generated alternative may be patched.
+        source=(scene.get("image") or {}).get("sha256")
+        if not tether or not source or source==image["sha256"]:
+            return False
     if any((shot.get(k) or {}).get("sha256")==image["sha256"] for k in ("keyframe","candidate_image")):
         return False
     cond=image.get("conditioning") or {}
@@ -399,7 +404,7 @@ def finish(studio,job,image):
             "patch_checked":False,"patch_plan":plan,"repair_history":[*image.get("repair_history",[]),log]}
 
 
-STRUCTURAL={"cast","framing","screen_layout","setting","set_scale","relative_height","blocking","proportions",
+STRUCTURAL={"cast","framing","screen_layout","setting","set_scale","relative_height","blocking","proportions","scene_surroundings",
             "face_visibility","scripted_visibility","scene_lighting","scene_causality","silhouette_match",
             "camera","edit_entry","opening_turn","build_match"}
 HANDS={"opening_hand_scale","hand_and_limb_integrity","opening_contact","opening_grip"}
@@ -439,11 +444,80 @@ def scope(outcome):
         yield "clothing",None,{"wardrobe"}
 
 
+def tether_region(size,obs):
+    """Keep the collar, post and head outside the patch. Allow space for a hanging curve."""
+    width,height=size
+    points=obs.get("points")
+    if (obs.get("clearance")!="clear" or obs.get("shape")!="straight"
+            or not isinstance(points,list) or len(points)!=6
+            or not all(type(n) is int and 0<=n<=1000 for n in points)):
+        return None
+    ax,ay,bx,by,head,ground=[round(n*dim/1000) for n,dim in zip(points,(width,height,width,height,height,height))]
+    gap=abs(bx-ax)
+    if not .07*width<gap<.45*width or min(ay,by)<=head:
+        return None
+    margin=max(4,round(.012*height))
+    left=min(ax,bx)+margin
+    w=gap-2*margin
+    top=max(head+margin,min(ay,by)-2*margin)
+    bottom=min(ground-margin,max(ay,by)+round(.36*height))
+    h=bottom-top
+    if (w<6*margin or bottom-max(ay,by)<.12*height or w*h>.145*width*height
+            or max(w,h)>min(width,height)):
+        return None
+    side=min(width,height,round(max(w,h)*1.65))
+    x=max(0,min(width-side,left-(side-w)//2))
+    y=max(0,min(height-side,top-(side-h)//2))
+    return [x,y,side],[[left,top,w,h,margin]]
+
+
+def tether_plan(engine,job,shot,assets,image,outcome):
+    from PIL import Image
+    from . import shot_conditioning
+    checks=outcome["checks"]
+    bad={k for k,v in checks.items() if v in ("fail","uncertain")}
+    if (checks.get("tether_slack")!="fail" or not bad<={"physical_evidence","physical_logic","tether_slack","scene_surroundings"}
+            or any(checks.get(k)!="pass" for k in ("identity","cast","framing","anatomy","setting"))
+            or len(shot["incoming"]["cast"])!=1):
+        return None
+    actor=shot["incoming"]["cast"][0]
+    if not shot_conditioning.nonhuman(assets[actor]) or MODEL not in engine.client.request("/models/checkpoints",timeout=8):
+        return None
+    fields=dict(points={"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":6,"maxItems":6},
+                shape={"type":"string","enum":["straight","sagging","unclear"]},
+                clearance={"type":"string","enum":["clear","blocked","unclear"]})
+    question=("Locate the collar clasp and fixed post ring in the image. Report points on a 0..1000 grid "
+              "[clasp x, clasp y, post ring x, post ring y, bottom of animal head y, ground y]. "
+              "Use clear ONLY if a single straight tether between these two visible ends is the sole defect, "
+              "and there is open background for a deep hanging curve without covering legs or other objects. "
+              "If the neck, posture, an attachment or surroundings also need repair use blocked.")
+    obs=engine.survey_opening(job,question,frame_review.obj(fields),[("Candidate image",image)])
+    with Image.open(media.verify(image)) as im:
+        location=tether_region(im.size,obs)
+    if not location:
+        return None
+    crop,boxes=location
+    return dict(kind="tether",source=image["sha256"],actor=actor,name=assets[actor]["name"],
+                seed=int(image["sha256"][:12],16),crop=crop,regions=boxes,model=MODEL,strength=.78,
+                prompt="One long loose tether of the same material, hanging in a deep rounded U under gravity "
+                       "from the existing collar clasp up to the existing post ring. Continuous connections. "
+                       "Matching background, texture, light and perspective.",
+                negative="straight taut line, extra chain, disconnected ends, floating links, distortion",
+                failed={k:outcome.get("findings",{}).get(k,"") for k in bad})
+
+
 def next_plan(engine,job,shot,assets,scene,take,outcome):
     image=take["image"]
     history=image.get("repair_history",[])
-    if (outcome.get("decision")!="repair" or len(history)>=MAX_STEPS or not eligible(engine,shot,assets,scene,take)):
+    tether=outcome.get("checks",{}).get("tether_slack")=="fail"
+    if (outcome.get("decision")!="repair" or len(history)>=MAX_STEPS or not eligible(engine,shot,assets,scene,take,tether=tether)):
         return None
+    if tether:
+        plan=tether_plan(engine,job,shot,assets,image,outcome)
+        if not plan or any(overlap(a,b) for prev in history for a in prev["regions"] for b in plan["regions"]):
+            return None
+        plan["before"]=outcome["checks"]
+        return plan
     if structural(outcome.get("checks",{})):
         return None
     # A single obvious issue follows the same path as the first local repair.

@@ -223,6 +223,11 @@ def inspect(engine, job, images, description, temporal=False):
         verdict, detail = physical_logic.verify(plan,response.get("physical"),count,temporal)
         values["physical_evidence"] = verdict
         findings = {**(findings if isinstance(findings,dict) else {}),"physical_evidence":detail}
+        if (plan.get("tether") or {}).get("opening_slack"):
+            survey=response.get("opening" if temporal else "physical") or {}
+            curve=survey.get("opening_curve") if isinstance(survey,dict) else None
+            values["tether_slack"]={"slack":"pass","straight":"fail","strained":"fail"}.get(curve,"uncertain")
+            findings["tether_slack"]="Opening tether curve: "+str(curve)
         if verdict!="pass":
             evidence = detail+" "+evidence
         if temporal and (plan.get("props") or plan.get("wall") or plan.get("tether")):
@@ -263,7 +268,8 @@ def inspect(engine, job, images, description, temporal=False):
         if description.get("performers"):
             linked=[(label,ref) for label,ref in images if label.startswith("Bible reference for ") and "(silhouette reference only for " in label]
             if len(linked)==1:
-                audit["silhouette_match"]=scene_logic.resemblance(engine,job,linked[0],candidates,description,temporal)
+                audit["silhouette_match"]=scene_logic.resemblance(engine,job,linked[0],candidates,description,temporal,
+                                                                  matched=values.get("performer_match")=="pass")
         findings=dict(findings) if isinstance(findings,dict) else {}
         for key,(verdict,detail,fix) in audit.items():
             values[key]=verdict
@@ -1945,7 +1951,7 @@ def repair_direction(shot, outcome):
 
 
 def primary_correction(shot,outcome):
-    if any(outcome.get("checks",{}).get(k) in ("fail","uncertain") for k in ("scene_lighting","scene_causality","silhouette_match","dramatic_beat")) and outcome.get("correction"):
+    if any(outcome.get("checks",{}).get(k) in ("fail","uncertain") for k in ("scene_lighting","scene_causality","scene_surroundings","silhouette_match","dramatic_beat","tether_slack")) and outcome.get("correction"):
         return outcome["correction"]
     if outcome.get("checks",{}).get("relative_height") in ("fail","uncertain"):
         return "Maintain the Bible height gap at matching depth. Anchor both performers to the same ground plane and stable set landmarks."

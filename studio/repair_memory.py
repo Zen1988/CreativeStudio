@@ -104,7 +104,7 @@ def treatment(state,shot,stage):
         "silhouette":{"silhouette_match"},
         "causality":{"scene_causality"},
         "contact":{"physical_evidence","physical_logic","opening_contact","physical_contact","tether","grip"},
-        "layout":{"framing","screen_layout","set_scale","proportions"},
+        "layout":{"framing","screen_layout","set_scale","proportions","scene_surroundings"},
         "landing":{"action","action_completion","edit_exit","blocking","dramatic_beat"},
         "camera":{"camera_motion","camera_approach","continuity","stability"},
     }

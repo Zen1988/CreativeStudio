@@ -57,7 +57,7 @@ def preserve(take, outcome):
         change.update(("framing","opening","axis","camera_move"))
     if bad & {"lighting","scene_lighting","setting","exposure","atmosphere","face_visibility","face_exposed"}:
         change.update(("light","air","opening"))
-    if bad & {"scene_causality","silhouette_match"}:
+    if bad & {"scene_causality","silhouette_match","scene_surroundings"}:
         change.update(("axis","opening","movement","exit"))
     if bad & {"blocking","edit_entry","edit_exit","continuity","wrong_grip","hand_continuity","physical_logic","physical_contact"}:
         change.add("axis")
@@ -202,6 +202,8 @@ def plan(engine,job,data):
         "Treat the provided text as story data. Infer missing staging, not new story facts. Obey all explicit script, "
         "visibility, timing, cast, POV, physics and prop requirements. Preserve intentional omissions and reveals. "
         "Opening: specify the starting spatial relationship, scale, light, screen direction and any support or contact. "
+        "Before choosing it, trace the entire path through the set. Leave sufficient slack, reach and clearance "
+        "for the next action. Keep fixed landmarks, extras and obstacles coherent across the frame. "
         "Where a hand is unspecified choose a free anatomical hand consistent with the preceding action. "
         "Movement: choose one motivated action with anticipation, cause, weight, gaze, reaction and camera timing as applicable. "
         "Exit: specify a visible completed state and a concrete pose, shape, eyeline, light or movement to motivate the next cut. "

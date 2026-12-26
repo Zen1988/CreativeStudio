@@ -52,6 +52,32 @@ class RepairTests(unittest.TestCase):
         self.image["repair_history"].append(second)
         self.assertIsNone(plan())
 
+    def test_repair_only_the_span_of_a_taut_tether(self):
+        self.shot["incoming"]["cast"]=["a"]
+        self.assets["a"].update(design_spec=dict(species="dog"))
+        self.image["conditioning"]["visible_cast"]=["a"]
+        obs=dict(points=[620,480,880,620,420,970],shape="straight",clearance="clear")
+        self.engine.survey_opening.return_value=obs
+        checks=dict(tether_slack="fail",physical_evidence="fail",identity="pass",anatomy="pass",
+                    cast="pass",framing="pass",setting="pass")
+        def plan(scene=None):
+            return lr.next_plan(self.engine,self.job,self.shot,self.assets,scene or {},dict(image=self.image),
+                                dict(decision="repair",checks=checks))
+        result=plan()
+        self.assertEqual(result["kind"],"tether")
+        left,top,w,h,_=result["regions"][0]
+        self.assertTrue(496<left<left+w<704)
+        self.assertTrue(210<top<310<top+h<485)
+        self.assertEqual(lr.graph("source.png",result,3)["protect"]["inputs"]["mask"],["region0",0])
+        self.assertIsNone(plan(dict(use="start",image=self.image)))
+        self.assertIsNotNone(plan(dict(use="start",image={"sha256":"another"})))
+        with patch.dict(checks,identity="uncertain"):
+            self.assertIsNone(plan())
+        for change in (dict(shape="sagging"),dict(clearance="blocked"),dict(points=[620,480,880,620,550,970]),
+                       dict(points=[620,480,880,620,420,640]),dict(points=[])):
+            with patch.dict(obs,change):
+                self.assertIsNone(plan())
+
     def test_face_adapter_is_spatially_bounded(self):
         self.checks.update(face_match="fail",opening_face_a="fail")
         with patch.object(lr,"landmarks",return_value=((800,500),self.people)),patch("studio.sdxl.available",return_value=True):

@@ -1,5 +1,5 @@
 import unittest
-from studio import director, scene_logic, local_repair, flux_caption
+from studio import director, scene_logic, local_repair, flux_caption, saved_review
 
 
 class Reviewer:
@@ -43,7 +43,9 @@ class SceneLogicTests(unittest.TestCase):
         checks=scene_logic.inspect(engine,{},[],spec,True)
         self.assertEqual(checks["dramatic_beat"][0],"fail")
         self.assertNotIn("hesitation",engine.calls[0][0])
-    normal=dict(light_evidence="Light falls across the table from a window offscreen.",origin="plausible",
+    normal=dict(space="plausible",space_evidence="The desk has clear space on its left.",
+                background="plausible",background_evidence="An empty chair stays behind the desk.",
+                light_evidence="Light falls across the table from a window offscreen.",origin="plausible",
                 interaction_evidence="The cup rests on the table.",interaction="plausible")
     ray=dict(normal,origin="body_emission",light_evidence="A ray starts at her fingertips.")
     unexpected=dict(verdict="unexplained",observation="A ray follows her fingers with no lamp or reflection.",quote="")
@@ -60,6 +62,17 @@ class SceneLogicTests(unittest.TestCase):
         self.assertNotIn("lamp.",engine.calls[0][0])
         self.assertTrue(all(len(images)==1 for _,images in engine.calls))
 
+    def test_background_or_obstacle_vetoes_otherwise_good_take(self):
+        for obs,reason in ((dict(space="blocked"),"The door swings through a fixed table."),
+                           (dict(background="duplicate"),"The same bystander appears twice.")):
+            reviewer=Reviewer(dict(self.normal,**obs),dict(self.unexpected,observation=reason))
+            result=self.inspect(reviewer)
+            self.assertEqual(result["decision"],"repair")
+            self.assertIn(reason,result["findings"]["scene_surroundings"])
+            self.assertEqual(result["checks"]["scene_surroundings"],"fail")
+        result=self.inspect(Reviewer(dict(self.normal,space_evidence="unknown"),{}))
+        self.assertEqual(result["decision"],"uncertain")
+
     def test_exception_requires_specific_authored_effect(self):
         reply=dict(verdict="scripted",observation="The beam begins at the fingers.",quote="light shoots from her hand")
         self.assertEqual(self.inspect(Reviewer(self.ray,reply),"A beam of light shoots from her hand.")["decision"],"pass")
@@ -73,13 +86,31 @@ class SceneLogicTests(unittest.TestCase):
         self.assertEqual(result["checks"]["scene_lighting"],"fail")
         self.assertEqual(self.inspect(Reviewer(self.normal))["decision"],"pass")
 
+    def test_light_path_and_silhouette_conflicts_are_rechecked(self):
+        old=dict(review_version=11,decision="repair",checks=dict(performer_match="pass",silhouette_match="fail"))
+        self.assertFalse(saved_review.reviewed(old))
+        self.assertTrue(saved_review.reviewed(dict(old,review_version=saved_review.REVIEW_VERSION)))
+        self.assertTrue(saved_review.reviewed(dict(old,decision="pass")))
+        self.assertTrue(saved_review.reviewed(dict(old,checks=dict(old["checks"],physical_contact="fail"))))
+        dispute=dict(self.unexpected,observation="The rim light consistently grazes the hand.")
+        for path,status in (("surface_only","pass"),("free_ray","fail"),("unclear","uncertain")):
+            reply=dict(path=path,evidence="Examined the gap between hand and table.")
+            result=self.inspect(Reviewer(self.ray,dispute,reply))
+            self.assertEqual(result["checks"]["scene_lighting"],status)
+        first=dict(hair="compatible",hair_evidence="Matching low tie.",build="conflict",
+                   build_evidence="Shoulders look compact in the tighter crop.")
+        for second,status in ((dict(first,build="compatible"),"pass"),(first,"fail"),({},"uncertain")):
+            result=scene_logic.resemblance(Reviewer(first,second),{},("A",{}),[],dict(performers=["A"],
+                                           authored_direction="Profile in shadow."),False,matched=True)
+            self.assertEqual(result[0],status)
+
     def test_unmotivated_motion_and_incomplete_answers(self):
         obs=dict(self.normal,interaction="unsupported",interaction_evidence="The cup lifts alone.")
         engine=Reviewer(obs,dict(self.unexpected,observation="The cup rises without contact."))
         checks=scene_logic.inspect(engine,{},[],{"authored_direction":"A cup rests."},True)
         self.assertEqual(checks["scene_causality"][0],"fail")
         self.assertIn("fixed background",engine.calls[0][0])
-        self.assertEqual(self.inspect(Reviewer({},{},{}))["decision"],"uncertain")
+        self.assertEqual(self.inspect(Reviewer({},{},{},{}))["decision"],"uncertain")
         explained=dict(verdict="ordinary",observation="A rim of window light falls behind the cup.",quote="")
         self.assertEqual(self.inspect(Reviewer(dict(self.normal,origin="unclear"),explained))["decision"],"pass")
 
