@@ -1,4 +1,4 @@
-"""Local MiniMax H3 Ref2VA trial for independent dance takes."""
+"""Local MiniMax H3 Ref2VA trial for independent motion takes."""
 import math
 import re
 
@@ -28,35 +28,47 @@ def installed(client):
 
 
 def retry(state,shot,take,config):
-    """Only switch after two failed motion renders from the same reviewed opening."""
-    if (not config.get("h3_dance_retries") or config.get("use_custom_loras")
+    """Switch once on a confirmed compound breakdown or two motion failures."""
+    motion=config.get("h3_motion_retries")
+    if (not (motion or config.get("h3_dance_retries")) or config.get("use_custom_loras")
             or state.get("models",{}).get("video") or shot.get("relation")!="new_scene"
             or not take.get("image_pass") or not 4<=shot.get("duration",0)<=15
             or any(shot.get(k) for k in ("dialogue","projection_plate","wall_plate","surface_parent",
-                                        "empty_end_guide","lock_projection","lock_visibility"))):
+                                        "empty_end_guide","lock_projection","lock_visibility","extend_motion"))):
         return False
     script=" ".join(shot.get(k,"") for k in ("original_motion_prompt","motion_prompt"))
-    if not re.search(r"\b(?:danc(?:e(?:rs?|s|d)?|ing)|choreograph\w*)\b|舞者|舞蹈|跳舞|起舞|舞步",script,re.I):
+    if any(left["id"]==shot["id"] and right.get("relation")=="continue"
+           for left,right in zip(state.get("shots",[]),state.get("shots",[])[1:])):
+        return False
+    if not motion and not re.search(r"\b(?:danc(?:e(?:rs?|s|d)?|ing)|choreograph\w*)\b|舞者|舞蹈|跳舞|起舞|舞步",script,re.I):
         return False
     digest=(take.get("image") or {}).get("sha256")
     failed=set()
+    compound=False
     for row in repair_memory.failures(state,shot["id"],"video"):
         if row.get("video_model")==NAME:
             return False
         if (not digest or row.get("guide_sha256")!=digest or row.get("decision")!="repair"
                 or row.get("withdrawn") or not row.get("sha256")):
             continue
+        if repair_memory.rejected_opening(row):
+            continue
+        if motion and row.get("video_model")=="LTX 2.5":
+            faults={k for k,v in row.get("checks",{}).items() if v=="fail"}
+            if (faults & {"physical_contact","hand_continuity","scene_causality"} and
+                    faults & {"face_visibility","face_continuity","identity_drift"}):
+                compound=True
         if any(row.get("checks",{}).get(k)=="fail" for k in (
-                "face_continuity","identity_drift","face_distortion","hand_continuity",
+                "face_continuity","identity_drift","face_distortion","hand_continuity","physical_contact",
                 "anatomical_motion","action_completion","frame_continuity","blocking","freeze")):
             failed.add(row["sha256"])
-    return len(failed)>=2
+    return compound or len(failed)>=2
 
 
 def graph(request,still,audio,duration):
     """Guide frame zero and the soundtrack. Studio muxes the original audio after trimming."""
     if request["fps"]!=24 or request.get("use_custom_loras") or not 4<=duration<=15:
-        raise ValueError("Incompatible H3 dance trial settings.")
+        raise ValueError("Incompatible H3 motion trial settings.")
     g,add=workflows.graph_builder()
     length=max(124,5+17*math.ceil((duration*24-5)/17))
     model=add("model","UNETLoader",unet_name=MODEL,weight_dtype="default")

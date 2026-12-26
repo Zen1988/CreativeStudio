@@ -24,6 +24,24 @@ def packet(scan,modify=None):
 
 
 class FrameTests(unittest.TestCase):
+    def test_rear_view_grip_failure_does_not_hide_identity_drift(self):
+        prop=dict(mode="hold",name="umbrella",first="left_hand",last="left_hand",holder="a",canopy=True)
+        scan=candidate(dict(props={"p":prop},actors={"a":"Actor"}),16)
+        scan["spec"].update(rear_only=["a"],face_tracks={"a":"Actor"})
+        def change(rows):
+            for n,row in rows.items():
+                row.update(face_a="obscured" if int(n)<13 else "visible",grip_p="left_hand",canopy_p="attached")
+            rows["1"]["grip_p"]="unclear"
+            rows["10"]["canopy_p"]="detached"
+        report=review.evaluate(scan,packet(scan,change),"p")
+        self.assertFalse(report["opening_fault"])
+        self.assertEqual(report["flagged"],[1,10,13,14,15,16])
+        self.assertIn("Frame 10",report["evidence"])
+        self.assertIn(13,report["face_tracks"]["a"]["frames"])
+        checks=review.failure(report)["checks"]
+        self.assertEqual(checks["face_visibility"],"fail")
+        self.assertEqual(checks["physical_contact"],"fail")
+
     def test_saved_generic_hand_still_requires_continuous_grip(self):
         edge={"cast":["actor"],"held_props":{"lamp":"Lin's hand"}}
         shot=dict(incoming=edge,outgoing=edge,image_prompt="Lin at the gate.",motion_prompt="Bends low.")

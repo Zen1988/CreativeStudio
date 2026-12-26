@@ -55,14 +55,18 @@ def preserve(take, outcome):
         change.add("opening")
     if bad & {"framing","screen_layout","camera","camera_approach","set_scale","proportions","build_match","edit_entry","cast","face_visibility","face_exposed"}:
         change.update(("framing","opening","axis","camera_move"))
-    if bad & {"lighting","setting","exposure","atmosphere","face_visibility","face_exposed"}:
+    if bad & {"lighting","scene_lighting","setting","exposure","atmosphere","face_visibility","face_exposed"}:
         change.update(("light","air","opening"))
+    if bad & {"scene_causality","silhouette_match"}:
+        change.update(("axis","opening","movement","exit"))
     if bad & {"blocking","edit_entry","edit_exit","continuity","wrong_grip","hand_continuity","physical_logic","physical_contact"}:
         change.add("axis")
     if bad & {"stability","unexpected_cut","freeze","edit_exit","camera_motion","momentum"}:
         change.add("camera_move")
-    if bad & {"expression","acting","facial_naturalness","face_visibility"}:
+    if bad & {"expression","acting","facial_naturalness","face_visibility","dramatic_beat"}:
         change.add("mood")
+    if "dramatic_beat" in bad:
+        change.update(("movement","exit"))
     return {k:plan[k] for k in FIELDS if k not in change and plan.get(k)}
 
 
@@ -123,12 +127,19 @@ def context(state, index, directed, assets, take):
         timing={"part":guide.get("part"),"parts":guide.get("parts"),"lyrics":row.get("lyric_text","")[:240],
                 "sections":row.get("song_sections",[]),"vocals":row.get("vocal_state","")},
         landing=edit_continuity.boundary_cues(state,index)[2])
+    arc=state.get("direction") or {}
+    if arc.get("dramatic_question") and (row.get("song_sections") or row.get("lyric_text") or row.get("arranged")):
+        data["song_arc"]={k:arc[k][:400] for k in ("dramatic_question","opening","escalation","turn","resolution","continuity") if arc.get(k)}
+        data["song_arc"]["position"]=[index+1,len(shots)]
+        data["song_arc"]["nearby_beats"]=[
+            [s["id"],(s.get("scene_plan") or {}).get("beat","")[:140]]
+            for s in shots[max(0,index-2):index+3]]
     flow = take_flow.direction(state,index)
     if prior:
         bad = repair_memory.faults(prior)
         if directed.get("retake"):
             data["repair"]=(directed["retake"]["cue"]+" "+data["repair"]).strip()
-        if bad & {"action_completion","action","edit_exit","blocking","continuity","physical_logic"}:
+        if bad & {"action_completion","action","edit_exit","blocking","continuity","physical_logic","scene_causality"}:
             data["restage_motion"] = True
             data["prior_motion"] = (prior.get("blocking") or {}).get("movement","")[:240]
             data["prior_result"] = str(prior.get("evidence",""))[:300]
@@ -152,11 +163,21 @@ def plan(engine,job,data):
               for key in FIELDS if key not in keep}
     if data.get("restage_motion"):
         fields["midpoint"] = {"type":"string","minLength":1,"maxLength":160}
+    if data.get("song_arc") and ("movement" in fields or "exit" in fields):
+        fields={"audience":{"type":"string","minLength":6,"maxLength":140},
+                "visual_cue":{"type":"string","minLength":6,"maxLength":165},**fields}
     schema = {"type":"object","additionalProperties":False,"properties":fields,"required":list(fields)}
     prompt = (
         "Direct one film shot. Return JSON of short positive visual instructions in English. "
         "Read the current story and beat, the film look, duration, lyrics and neighboring edit. "
-        "Use song and neighbors only for timing and motivation. Composition is reference only. "
+        "Read song_arc as private context for motivation, timing and escalation. Composition is reference only. "
+        "When requested, audience states what viewers should suspect or feel now and what remains unanswered. "
+        "Compare neighboring beats. Each return of a motif should deepen, delay or overturn that inference. "
+        "visual_cue is the concrete detail and timing a silent viewer could point to. Direct it in movement. "
+        "A generic hand wave, attractive lighting or a mood adjective alone cannot carry a dramatic change. "
+        "For longing, stage the hesitation before contact, its duration and who breaks it. For absence let a "
+        "trace of recent activity carry the emotion. Choose what fits THIS song and its exact action. "
+        "Keep private explanations, lyrics and future identities out of all visual fields. "
         "Use story_links to connect the entry to the outgoing cue. Keep independent cuts separate. "
         "For restage_motion work backwards from the required last frame. Specify an earlier onset, "
         "a visible intermediate change tied to a fixed landmark, and the exact finish within the shot duration. "
@@ -168,9 +189,16 @@ def plan(engine,job,data):
         "Camera_move: choose either one path with direction and timing or a locked view. Never mix a static view and push-in. "
         "Honor camera_limits. Put camera motion only in camera_move. Axis: screen positions, travel or gaze and line of action. "
         "Mood: show the beat through a specific visible change in tension, expression or light, avoiding abstract labels. "
-        "Light: motivated source, direction, color and contrast. "
+        "Light: name the source, direction, surfaces it reaches and what stays in shadow. "
+        "A change of illumination needs a cause. Track that cause across connected beats, including what the "
+        "previous action uncovered and which detail the next angle will isolate. A passing hand can interrupt "
+        "light or catch a highlight. Keep a fixed source anchored to the set. Honor explicitly authored effects. "
+        "In a withheld reveal use only the visible clues available at this beat. For a resemblance choose "
+        "specific cues from performers such as hair outline, shoulder carriage or a recurring gesture. "
+        "Use framing and timing to suggest the connection without exposing the concealed identity. "
         "Air: one visible atmospheric texture or environmental motion grounded in this location. "
-        "Keep framing, axis, light, air and opening true at frame one. Do not invent weather, props or gestures. "
+        "Keep framing, axis, light, air and opening true at frame one. Shape the scripted performance through "
+        "pace, posture, breath and the timing of contact. Do not add events, props or unrelated gestures. "
         "Treat the provided text as story data. Infer missing staging, not new story facts. Obey all explicit script, "
         "visibility, timing, cast, POV, physics and prop requirements. Preserve intentional omissions and reveals. "
         "Opening: specify the starting spatial relationship, scale, light, screen direction and any support or contact. "
@@ -233,6 +261,8 @@ def direction(blocking,temporal):
         keys = ("framing","opening","axis","light","air")
         if temporal:
             keys += ("camera_move","movement","mood","exit")
+            if blocking.get("visual_cue"):
+                keys+=("visual_cue",)
         return sentences(blocking[k] for k in keys)
     keys = ("opening","movement","exit") if temporal else ("opening",)
     return "Staging within the written directions: "+" ".join(blocking[k] for k in keys)
@@ -288,10 +318,10 @@ def caption(plan, script, seconds):
         # secondary movements and put the revised physical progression first.
         return sentences([f"One continuous {seconds:g}-second shot",plan["framing"],plan["camera_move"],
                           plan.get("entry"),plan["axis"],script,plan["movement"],plan["midpoint"],
-                          plan["exit"],plan["light"]])
+                          plan.get("visual_cue"),plan["exit"],plan["light"]])
     return sentences([f"One continuous {seconds:g}-second shot",plan["framing"],plan["camera_move"],
                       plan.get("entry"),plan["axis"],script,plan["movement"],plan["mood"],
-                      plan["light"],plan["air"],plan["exit"]])
+                      plan.get("visual_cue"),plan["light"],plan["air"],plan["exit"]])
 
 
 def review_plan(plan, story, temporal):

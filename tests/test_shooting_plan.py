@@ -30,6 +30,17 @@ class ShootingPlanTests(unittest.TestCase):
         result = staging.plan(engine,{},data)
         return staging.shooting_plan(result,self.shot,self.row,"",data["landing"])
 
+    def test_song_arc_drives_a_visible_cue_without_publishing_the_twist(self):
+        self.state["direction"].update(dramatic_question="What does he fear?",turn="Future reveal")
+        data=staging.context(self.state,0,self.shot,self.assets,{})
+        self.assertEqual(data["song_arc"]["turn"],"Future reveal")
+        self.proposal.update(audience="Suspect a future reveal",visual_cue="His first step hesitates at the threshold.")
+        plan=self.directed()
+        caption=staging.caption(plan,self.shot["motion_prompt"],4)
+        self.assertIn("hesitates",caption)
+        self.assertNotIn("future reveal",caption.lower())
+        self.assertNotIn("hesitates",staging.direction(plan,False))
+
     def test_copied_camera_is_incomplete_but_authored_camera_stays(self):
         request = scene_expansion.prepare(self.state,{"assets":self.assets})[0][1]
         self.assertIn("camera",request["missing"])

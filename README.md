@@ -111,9 +111,14 @@ For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3v
 
 The Director tries to keep a good composition. For example, if an actor looks at the camera during a handoff, the first repair can address the eyes. The next can separate the fingers from the cup. The Director reviews the whole frame after each change.
 
+For music videos the Director uses the whole treatment and nearby beats when staging a shot. It records what the audience should suspect separately from the visible cue sent to the renderer. A gesture can hesitate, a light can reveal a detail, or an empty chair can suggest a recent departure. The reviewer looks for the cue in the clip and allows an equivalent performance. Later story revelations stay out of the render caption.
+
 | What the Director finds | What it does |
 | --- | --- |
 | Verdict contradicts visible evidence | Requests an independent visual check. When the subject is unambiguous it compares a face crop with the approved portrait and checks gaze separately against the scene. Both observations remain available for review. |
+| A silhouette suggests a familiar performer | Compares the linked hair shape, posture and gesture. A disputed profile gets a separate check for facial detail inside the outline. A concealed rear view that turns into a readable profile triggers portrait comparison even if a prop also failed. |
+| A light, shadow or moving object lacks a cause | Traces its source, support and movement in the candidate alone. A second check allows credible natural causes or a specific scripted effect. Exposure requirements apply to the current shot, so a later insert may reveal more. |
+| An empty insert misses an inferred mark | Rechecks the visible action, camera, continuity and ending against the authored direction. A suggested distance or destination cannot add a new script requirement. |
 | A local defect in a generated opening | Selects one actor and one bounded region. SDXL can correct a face, eyes, hand or clothing. A gaze repair can use the matching portrait when pose, glasses and intended direction agree. |
 | A patch changes protected pixels or breaks a passing check | Keeps the prior image. A failed visual check can get one alternate seed from that source. Accepted areas stay protected during subsequent steps. Up to six separate regions can be repaired. |
 | The actor, mask or remaining defect cannot be resolved safely | Retains the composition for review. A held draft cannot advance to video. The Director can work on independent shots. |
@@ -161,7 +166,8 @@ The default file is `~/.cache/torch/hub/checkpoints/keypointrcnn_resnet50_fpn_co
   },
   "video": {
     "repair_tail": true,
-    "h3_dance_retries": false
+    "h3_dance_retries": false,
+    "h3_motion_retries": false
   }
 }
 ```
@@ -206,7 +212,11 @@ The usual review and attempt limits apply. Locked surfaces, continuations, suppl
 
 ### Optional dance retry with MiniMax H3
 
-Set `"h3_dance_retries": true` in the local `video` configuration to try the local Ref2VA model once after two distinct motion failures from the same reviewed opening in a music project. This experimental route defaults to off. It uses the opening as both a reference and a frame-zero guide, conditions on the existing soundtrack, and trims the result to the shot duration with the original audio. Only independent 4–15 second dance shots are eligible. Dialogue, linked continuations, pinned video models, custom video LoRAs and locked guides stay on LTX. The trial uses the normal review and attempt limits.
+Set `"h3_dance_retries": true` in the local `video` configuration for dance shots only. Set `"h3_motion_retries": true` for broader motion retries including dance. Both options default to off and are independent of still model switching.
+
+The Director can try the local Ref2VA model once after two distinct motion failures with the same approved opening. The broader option also allows a trial after one LTX 2.5 clip has confirmed failures in both physical contact and facial continuity or concealment. An uncertain grip alone cannot trigger that shortcut. A confirmed opening defect still requires an opening repair. H3 uses the approved opening as both a reference and a frame-zero guide, conditions on the existing soundtrack, and trims the result to the shot duration with the original audio.
+
+Eligible music video shots are independent and 4–15 seconds long. Dialogue, linked continuations, pinned video models, custom video LoRAs and locked guides are excluded. The Director checks the local installation before switching. The normal review and attempt limits apply.
 
 ComfyUI needs `minimax_h3_ref2va_pruned_int8_convrot.safetensors`, `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, `minimax_h3_video_vae_fp16.safetensors`, `minimax_h3_audio_vae_fp32.safetensors`, and the native H3 reference and guide nodes.
 

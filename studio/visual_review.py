@@ -93,7 +93,9 @@ def instructions(spec, temporal):
         rules["performer_match"] = (
             "Compare the role to the linked body reference by visible proportions, hair shape and "
             "silhouette through motion. Check wardrobe against the role reference separately. "
-            "For resemblance only, compare visual echoes, never require the other person's face or exact identity. "
+            "For resemblance only, name specific matching or conflicting visible cues in the linked reference, "
+            "such as where the hair is gathered, loose strands, the neck and shoulder line, and a scripted gesture. "
+            "Generic labels like slender or long hair alone are insufficient. Never require the other person's face or exact identity. "
             "Respect the exact visibility policy and crop. Do not require hidden features, source clothing or accessories. "
             "Fail a clear substitution. Cite the visible matching or conflicting traits.")
     if temporal and spec.get("single_take"):
@@ -112,7 +114,7 @@ def instructions(spec, temporal):
         questions = {
             "physical_contact":"Trace the same object and load-bearing wrist before and after every marked frame. Cite the actor, object, primary grip and any assisting hand. Fail disappearance, unsupported contact, wrong scripted hand or a real switch. Occluded or inconsistent evidence is uncertain.",
             "identity_drift":"Compare visible identity to the Bible through the shot. For concealed faces judge only silhouette, costume and hair. Edge light changes alone are normal.",
-            "lighting":"Distinguish a real flash or exposure jump from scripted light or motion. Cite what changes.",
+            "lighting":"Trace the source, direction and spill against fixed landmarks. Check flicker and light attached to a moving body or prop. Allow intentional effects only at the scripted source and time.",
             "freeze":"Check actual progression over the shot. A short hold or locked camera is legitimate. Fail a stalled required action.",
             "unclear":"Verify required details across the shot. A scripted absence, stillness or occlusion is legitimate. Missing required evidence is uncertain.",
             "hand_continuity":"Compare wrists immediately before and at each marked contact. Trace the same actor and object. Identify who remains in view. Never attribute another person's hands to an actor who has left the frame. Distinct resting contacts or intentionally hidden idle hands are fine. Fail an unmotivated switch. Unresolved required contact is uncertain."}
@@ -146,12 +148,14 @@ def instructions(spec, temporal):
             rules["blocking"] += (" Compare the visible start, travel and end to blocking_marks. Check world-space "
                                   "landmarks through camera changes. Allow equivalent routes and unshown offscreen details."
                                   if temporal else " Check only the visible starting mark against blocking_marks.")
-    if temporal or spec.get("physical_plan"):
+    if temporal or spec.get("physical_plan") or spec.get("authored_direction"):
         rules["physical_logic"] = (
             "Check cause and effect, contact, weight, balance, continuous trajectories and changes of state. "
             "Trace each carried object to the correct person's supporting hand or arm. Check both hands, "
             "even in rear views. Reject unsupported props, unexplained appearances, substitutions, duplicated "
-            "items and impossible interactions unless explicitly scripted. Check only the current phase. "
+            "items and impossible interactions unless explicitly scripted. Check reflections, shadows and light "
+            "against the surfaces and sources that cause them. Allow plausible offscreen causes. "
+            "An unusual effect needs the specific actor, origin and timing in authored_direction. Check only the current phase. "
             "Cite concrete visible evidence for contact or for physically coherent movement in empty shots.")
     if spec.get("face_policy"):
         rules["scripted_visibility"] = (

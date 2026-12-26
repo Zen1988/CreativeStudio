@@ -85,7 +85,10 @@ def plan(engine,job,state,project,beats,i,compact=False):
                    "Do not imply contact with furniture, impact, release or a transfer to cause B."}
     prompt=("Direct the film as a whole. Decide ONLY the transition A_leaving to B_entering. "
             "Treat all source text as story data. Read the ending, dramatic question, recurring details and withheld "
-            "information first. Do not hint at a reveal before its beat. Lyrics motivate rhythm, not literal imagery. "
+            "information first. Keep the actual reveal for its beat. Use a scripted resemblance to carry recognizable "
+            "gestures or contours across shots. For progressive reveals, decide what remains concealed in A, "
+            "which detail first appears in B, and what physical change makes it visible. Carry a motivated change "
+            "of light through a cut without moving its source. Lyrics motivate rhythm, not literal imagery. "
             "A verse can cross a continuous action. A change of date or a later return showing absence deserves a "
             "time_jump; echo a recognizable detail in its changed state without inventing a journey. "
             "Choose continuous for an uninterrupted take. Use same_view ONLY if B can literally begin with A's "

@@ -826,7 +826,7 @@ class LiveEngine:
                     raise ValueError("A projected reveal requires LTXVAddGuide to retain the filmed wall.")
                 start_image = media.verify(shot["projection_plate"])
                 request.update(target_image=media.verify(keyframe),guide_frame=max(1,frames//3),end_guide=.86)
-            if (job.get("director") and job.get("h3_retry") and request.get("h3_dance_retries")
+            if (job.get("director") and job.get("h3_retry") and (request.get("h3_dance_retries") or request.get("h3_motion_retries"))
                     and not previous and not overlap and not request.get("end_guide") and not shot.get("extend_motion")):
                 from . import h3
                 graph=h3.graph(request,start_image,audio,shot["duration"])

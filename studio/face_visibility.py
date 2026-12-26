@@ -3,7 +3,7 @@ import re
 
 CONCEALED = {"hidden", "out", "insert", "mouth"}
 DIRECTION = {
-    "hidden": "Hold an opaque silhouette over the entire face throughout, even in profile, turns and reflections. Flat black inside the head contour. Light the clothing and outer edges only. No readable facial features.",
+    "hidden": "Keep the face unreadable throughout turns and reflections. Use natural occlusion or deep shadow shared with hair, neck and clothing. Let faint reflected light fall off smoothly across the silhouette. Preserve the scene's lighting and texture.",
     "out": "Keep the entire face outside the crop throughout. Lock the camera boundary during movement.",
     "insert": "Locked macro of only the scripted hand, wrist and sleeve. Keep the entire head outside every edge throughout, even during movement. Hold the crop.",
     "mouth": "Isolate the scripted lip detail only, teeth only on cue. Crop above the mouth. Keep eyes, nose and the rest of the face completely concealed.",
@@ -130,8 +130,9 @@ def survey(policy, solo):
     prompt = ("Inspect only these candidate images, including both edges, dim areas, reflections and partial profiles. "
               "For each subject report the FIRST image and the MOST exposed facial detail anywhere in the sequence. "
               "absent = face completely outside the image or entirely turned away. obscured = head visible but "
-              "no readable facial detail. A solid black silhouette with rim light only on the outer outline "
-              "(including a side contour of the chin or nose) is obscured. Inspect INSIDE the contour. "
+              "no readable facial detail. A silhouette with rim light only on the outer outline "
+              "(including a side contour of the chin or nose) is obscured. Soft shadow gradients alone "
+              "do not reveal features. Inspect INSIDE the contour. "
               "mouth_only = isolated lips or teeth. features = even one eye, nose, cheek or partly lit facial "
               "surface discernible inside the outline. clear = recognizable fully readable face. If unsure use uncertain. "
               "Cite frame number, location and specific visible detail. Never infer hidden features. Subjects: "+str(subjects))

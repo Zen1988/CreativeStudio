@@ -452,8 +452,8 @@ def image_inputs(shot, assets, style, reserve=0):
     for source, role, primary in performers:
         if source in references:
             continue
-        label = (f"Body and hair reference for {role['name']} only. Use the clothes and lighting of reference "
-                 f"{primary}. Render only the scripted role in its own costume and pose.")
+        label = (f"Body and hair reference for {role['name']} only. Use the costume of reference "
+                 f"{primary}. Follow the shot's framing, lighting and gesture. Render this role once.")
         if len(references) < CAPABILITIES["image_references"]-reserve:
             references.append(source)
             labels.append(f"Reference {len(references)}: {label}")

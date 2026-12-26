@@ -104,7 +104,7 @@ class VisibilityTests(unittest.TestCase):
             outcome = director.inspect(engine,{},[],{"face_policy":policy})
             self.assertEqual(outcome["decision"],decision)
             if decision!="pass":
-                self.assertIn("opaque silhouette",director.repair_direction({},outcome))
+                self.assertIn("face unreadable",director.repair_direction({},outcome))
 
 
 class SequenceTests(unittest.TestCase):

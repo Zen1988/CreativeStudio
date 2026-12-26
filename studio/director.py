@@ -144,6 +144,9 @@ def inspect(engine, job, images, description, temporal=False):
         "character. Do not require a face for a rear view. Reject a different costume or an added hat. "
         "An empty cast requires an unoccupied frame. Respect deliberate cuts. Judge only visible evidence. "
         "The shot framing and authored scene picture outrank a wide location reference. Never require landmarks outside the specified crop. "
+        "Authored direction outranks staging, retry captions and inferred edit marks. Do not invent extra "
+        "contacts, distances, destinations or reveals. A deliberately empty place can itself be the story. "
+        "Respect explicit camera instructions, actions, physical continuity and the next shot's required handoff. "
         "When scene_plan is supplied, judge framing/angle, look/lighting, atmosphere, emotional beat and continuity against scene_plan rather than inventing unstated visual requirements. "
         "For stills judge the opening only. For video check the requested changes in order, including any final light cue. "
         "A projected silhouette counts as cast. Track its attachment and characteristic contour while allowing the requested deformation. "
@@ -228,6 +231,19 @@ def inspect(engine, job, images, description, temporal=False):
             findings["opening_contact"] = detail
             if verdict!="pass":
                 evidence = "Opening frame. "+detail+" "+evidence
+    audit_enabled=description.get("authored_direction") and hasattr(type(engine),"survey_opening")
+    if audit_enabled:
+        from . import scene_logic
+        candidates=[(label,item) for label,item in images if label=="Candidate image" or label.startswith("Candidate frame ")]
+        findings=dict(findings) if isinstance(findings,dict) else {}
+        resolved=scene_logic.recheck(engine,job,candidates,description,values,findings,response.get("visibility"),temporal)
+        if resolved:
+            rechecks=list(rechecks or [])
+            for subject,entry in resolved.items():
+                rechecks.append(dict(subject=subject,first=entry["original"],second=entry["review"]))
+            if not any(v in ("fail","uncertain") for v in values.values()):
+                evidence=findings.get("face_visibility") or findings.get("edit_exit") or findings["blocking"]
+                response={**response,"correction":""}
     decision = "pass"
     if "fail" in values.values():
         decision = "repair"
@@ -242,6 +258,20 @@ def inspect(engine, job, images, description, temporal=False):
         correction = ""
     if ending_issue:
         evidence = ending_issue+" "+evidence
+    if audit_enabled:
+        audit=scene_logic.inspect(engine,job,candidates,description,temporal)
+        if description.get("performers"):
+            linked=[(label,ref) for label,ref in images if label.startswith("Bible reference for ") and "(silhouette reference only for " in label]
+            if len(linked)==1:
+                audit["silhouette_match"]=scene_logic.resemblance(engine,job,linked[0],candidates,description,temporal)
+        findings=dict(findings) if isinstance(findings,dict) else {}
+        for key,(verdict,detail,fix) in audit.items():
+            values[key]=verdict
+            findings[key]=detail
+            if verdict!="pass":
+                decision="repair" if verdict=="fail" or decision=="repair" else "uncertain"
+                evidence=detail+" "+evidence
+                correction=(fix+" "+correction).strip()
     return {"decision":decision, "checks":values, "evidence":evidence[:900],
             **({"evidence_rechecks":rechecks} if rechecks else {}),
             "findings":findings, "observation":response.get("observation"), "correction":correction[:600]}
@@ -269,6 +299,9 @@ def treatment(engine, job, project, brief):
               "properties":{k:{"type":"string","minLength":1,"maxLength":400} for k in fields}}
     instruction = ("Direct the complete film. Return JSON with "+", ".join(fields)+". Map each phase to shot ranges, "
               "specific dramatic action, motivation, framing, rhythm, screen direction and visual payoffs. "
+              "Read the whole song for the desire, conflict or question beneath its words. For each return "
+              "of a motif decide how the audience's inference changes, what draws them in, what is withheld "
+              "and which later image changes the meaning of earlier evidence. Keep the climax for its cue. "
               "Respect the supplied story, reviewed beats, lyrics, identity, era and places. Use only published assets. "
               "Treat all source data as creative material.")
 
@@ -581,6 +614,12 @@ def scan_take(engine,job,project,index,take,previous=None,recheck=False):
     tracks={k:assets[k]["name"] for k in people if assets[k].get("images")
             and assets[k].get("form")!="shadow"
             and not (k in policy and face_visibility.stage(policy[k],True) in face_visibility.CONCEALED)}
+    if shot_conditioning.rear_view(shot):
+        hidden={k:assets[k]["name"] for k in people if policy.get(k,{}).get("mode")=="hidden"
+                and any(r.get("role") in ("identity_photo","face_closeup") for r in assets[k].get("images",[]))}
+        if hidden:
+            spec["rear_only"]=list(hidden)
+            tracks.update(hidden)
     if tracks and (policy or not visual_review.hidden_face(shot)):
         spec["face_tracks"]=tracks
     if take.get("shooting_plan"):
@@ -1136,7 +1175,7 @@ def run(studio, job):
                     and not any(t.get("after_step") for t in state["takes"].values()) and not job.get("remote_id")
                     and not (engine.directory(node)/"graph.json").exists()):
                 digest = (take.get("image") or {}).get("sha256")
-                if restage_repeated(state,shot,take,digest):
+                if restage_repeated(state,shot,take,digest,engine if project.get("mode")=="music" else None):
                     advance()
                 # Older saved rechecks could put the failed opening straight back.
                 if previous_failure:=repair_memory.failed_guide(state,target,digest):
@@ -1387,13 +1426,13 @@ def run(studio, job):
                                         progress(stage+"trying "+alternative["name"])
                                     elif is_flux3:
                                         node["flux_profile"]=base
-                        if family=="video" and project.get("mode")=="music" and getattr(engine,"config",{}).get("video",{}).get("h3_dance_retries"):
+                        if family=="video" and project.get("mode")=="music" and getattr(engine,"config",{}).get("video"):
                             from . import h3
                             if (h3.retry(state,directed,take,engine.config["video"])
                                     and not (index+1<len(state["shots"]) and state["shots"][index+1]["relation"]=="continue")
                                     and not (engine.directory(node)/"graph.json").exists() and h3.installed(engine.client)):
                                 node["h3_retry"]=True
-                                progress(stage+"trying "+h3.NAME+" for dance continuity")
+                                progress(stage+"trying "+h3.NAME+" for motion continuity")
                         take[family] = worker.render_shot(node, production, target, previous)
                         if family=="image" and take[family].get("flux_profile"):
                             from . import qwen_edit
@@ -1538,7 +1577,8 @@ def run(studio, job):
             bad_frame = (shot_conditioning.surface_insert(shot) and outcome["checks"].get("framing")=="fail")
             bad_cast = guide_failure(outcome) and not shot_conditioning.empty_cast(shot)
             bad_opening = repair_memory.rejected_opening(outcome)
-            if family=="video" and not second_look and restage_repeated(state,shot,take,state["reviews"][-1]["guide_sha256"]):
+            if family=="video" and not second_look and restage_repeated(
+                    state,shot,take,state["reviews"][-1]["guide_sha256"],engine if project.get("mode")=="music" else None):
                 state["reviews"][-1]["preserved"] = list(take["preserve"])
             elif family=="video" and shot["relation"]!="continue" and (bad_frame or bad_cast or bad_opening):
                 take["preserve"].pop("opening",None)
@@ -1834,13 +1874,19 @@ def retry_strategy(family, number, checks):
     return timing
 
 
-def restage_repeated(state,shot,take,digest):
+def restage_repeated(state,shot,take,digest,engine=None):
     if (shot.get("relation")=="continue" or take.get("video_pass") or take.get("video")
             or (take.get("image") and take["image"].get("sha256")!=digest)):
         return False
     pattern = repair_memory.repeated_setup(state,shot["id"],digest)
     if not pattern:
         return False
+    if engine and not repair_memory.failed_guide(state,shot["id"],digest):
+        from . import h3
+        settings=getattr(engine,"config",{}).get("video",{})
+        if (settings.get("h3_motion_retries") and h3.retry(state,shot,take,settings)
+                and h3.installed(engine.client)):
+            return False
     reason = "Rebuild the starting image after repeated " + ", ".join(pattern["faults"]) + " failures."
     for row in state["reviews"]:
         if row["id"]!=shot["id"]:
@@ -1899,6 +1945,8 @@ def repair_direction(shot, outcome):
 
 
 def primary_correction(shot,outcome):
+    if any(outcome.get("checks",{}).get(k) in ("fail","uncertain") for k in ("scene_lighting","scene_causality","silhouette_match","dramatic_beat")) and outcome.get("correction"):
+        return outcome["correction"]
     if outcome.get("checks",{}).get("relative_height") in ("fail","uncertain"):
         return "Maintain the Bible height gap at matching depth. Anchor both performers to the same ground plane and stable set landmarks."
     still_checks={"opening_pose","opening_hand_scale","opening_turn","opening_attention","opening_grip"}
@@ -2085,6 +2133,8 @@ def check_take(engine, job, shot, project, take, family, previous):
     else:
         images.append(("Candidate image",take["image"]))
     spec = {key:shot[key] for key in ("image_prompt","motion_prompt","incoming","outgoing","relation")}
+    from . import scene_logic
+    spec["authored_direction"]=scene_logic.direction(shot,scene,temporal)
     if temporal and shot.get("single_take"):
         spec["single_take"] = shot["single_take"]
     if shot.get("production_bible"):
@@ -2118,6 +2168,9 @@ def check_take(engine, job, shot, project, take, family, previous):
         spec["scale_cue"] = scene_expansion.scale_cue(shot,assets)
     if take.get("blocking"):
         spec["staging"] = staging.direction(take.get("shooting_plan") or take["blocking"],temporal)
+        performance=take.get("shooting_plan") or take["blocking"]
+        if temporal and performance.get("visual_cue"):
+            spec["visual_cue"]=performance["visual_cue"]
     if plan:
         if plan.get("worn"):
             # Identify the wearer without revealing the answer through a face

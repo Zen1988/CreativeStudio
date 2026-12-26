@@ -100,9 +100,12 @@ def treatment(state,shot,stage):
     groups={
         "hands":{"hand_continuity","hand_and_limb_integrity"},
         "face":{"face_continuity","facial_naturalness","face_distortion","face_match","identity_drift","incidental_face"},
-        "contact":{"physical_evidence","physical_logic","opening_contact","tether","grip"},
+        "light":{"scene_lighting"},
+        "silhouette":{"silhouette_match"},
+        "causality":{"scene_causality"},
+        "contact":{"physical_evidence","physical_logic","opening_contact","physical_contact","tether","grip"},
         "layout":{"framing","screen_layout","set_scale","proportions"},
-        "landing":{"action","action_completion","edit_exit","blocking"},
+        "landing":{"action","action_completion","edit_exit","blocking","dramatic_beat"},
         "camera":{"camera_motion","camera_approach","continuity","stability"},
     }
     recent=[faults(row) for row in rows[-4:]]
@@ -126,6 +129,12 @@ def treatment(state,shot,stage):
                if opening else
                ("Keep facial proportions steady through movement and occlusion.",
                 "Separate head turns from fast gestures. Ease the turn and keep the same jaw and eye spacing on return."),
+        "light":("Anchor the source to the set or its scripted emitter. Let the subject interrupt the spill naturally.",
+                 "Simplify the light path. Show its falloff on nearby surfaces and keep the requested areas in shadow."),
+        "silhouette":("Use the linked body reference for the hair shape, shoulder line and stance under the role's wardrobe.",
+                      "Separate the telling contour from the background by subtle contrast. Keep the scripted concealment."),
+        "causality":("Make the cause and its immediate response legible in the same action.",
+                     "Simplify the action around its physical connection. Preserve any explicitly scripted exception."),
         "contact":("Separate the contact points against a contrasting surface.",
                    "Offset overlapping contours so the support and attachment can be traced independently."),
         "layout":("Separate overlapping silhouettes at the prescribed scale.",

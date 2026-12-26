@@ -78,6 +78,9 @@ def instruction(scan, legacy=False):
         "An expected silhouette has no facial landmarks to drift. Check actual exposure separately. "
         "Use unclear only when a REQUIRED visible detail cannot be verified. ")
     if spec.get("face_tracks"):
+        if spec.get("rear_only"):
+            guidance+=("For rear_only actors, mark the back of the head or an unreadable contour obscured. "
+                       "Flag a turn exposing facial features even if an unrelated object also fails. ")
         guidance += ("For each face_ field follow only that actor. Independently inspect eyes, cheek contour, "
                      "mouth and jaw in EVERY frame, especially on emergence from behind a foreground object. "
                      "Use visible for readable features including profile, obscured for hidden, back or absent, "
@@ -102,7 +105,10 @@ def instruction(scan, legacy=False):
         "Report visible facts even if they contradict the script. Inspect edges, face exposure, anatomy, cast, wardrobe, "
         "identity drift, shadows leaving their surface, lighting glitches and abrupt jumps. Flag an object appearing "
         "without a visible cause, vanishing, switching hands, floating or losing physical contact for even one frame. "
-        "Allow deliberate motion, reveals, occlusion and scripted lighting changes. Do not infer support. "
+        "Track origins and endpoints against fixed landmarks. Check even steady effects. Flag beams attached "
+        "to fingers, reflections moving independently or props moving without a cause unless the shot calls "
+        "for that particular effect at that time. A moving hand can interrupt fixed light. Allow plausible "
+        "offscreen sources, deliberate motion, reveals, occlusion and scripted lighting changes. Do not infer support. "
         "Mark identity drift only on frames with visible incompatible facial landmarks, not normal changes in "
         "head angle, rain, lighting or a face hidden while bending. Identify the first changed frame. "
         "For hair use other_defect for a visible unexplained length jump or instant restyling. "
@@ -110,7 +116,8 @@ def instruction(scan, legacy=False):
         "Only apply object-specific checks when requested by the shot or output fields. "
         "For a tether trace the collar clasp, every link and the actual fixed junction at a post, not a line passing it. "
         "A chain leaving the picture is offscreen. For grip report anatomical hand, including from behind. "
-        "Check that the umbrella canopy and handle are present and connected throughout. Use unclear for unproven contact. "
+        "For an umbrella trace canopy to shaft to grip to handle on every frame. A hook emerging on the "
+        "opposite side, duplicated handle or canopy rotating independently means detached. Use unclear for unproven contact. "
         "For a projected shadow track its attached base, allowing a scripted white out only at the end. "
         "Use bare_wall only when offered for an initially unlit surface before the shadow starts forming. "
         "Every visible part of a forming shadow must already be anchored. "
@@ -292,6 +299,7 @@ def evaluate(scan,reply,prompt):
     opening_fault = False
     hands = scan["spec"].get("hands")
     grips = {}
+    first_contact_break=None
     for i,window in enumerate(windows):
         numbers = range(i*BATCH+1,min(total,(i+1)*BATCH)+1)
         validate(window,plan,numbers)
@@ -304,6 +312,13 @@ def evaluate(scan,reply,prompt):
             if issue!="ok":
                 reasons.append(issue)
                 issues.setdefault(issue,n)
+            for actor in scan["spec"].get("rear_only",[]):
+                if row["face_"+actor]=="visible":
+                    issues.setdefault("face_exposed",n)
+                    reasons.append("face exposed on "+plan["face_tracks"][actor])
+                    opening_fault |= n==1
+            before_contact=len(reasons)
+            uncertain_grips=0
             tether = plan.get("tether")
             if tether:
                 anchors = {"left_post","right_post","fixed_post"} if tether["side"]=="fixed" else {tether["side"]+"_post"}
@@ -319,19 +334,23 @@ def evaluate(scan,reply,prompt):
                 allowed = {"left_hand","right_hand","both_hands"} if expected=="hand" else {expected}
                 if actual not in allowed or grips.setdefault(key,actual)!=actual:
                     reasons.append(f"{rule['name']} grip {actual}, expected {expected}")
+                    uncertain_grips+=int(actual=="unclear")
                 if rule.get("canopy") and row["canopy_"+key]!="attached":
                     reasons.append("umbrella canopy "+row["canopy_"+key])
+                    uncertain_grips+=int(row["canopy_"+key]=="unclear")
             bare = plan.get("forming") and row.get("base")=="bare_wall" and n<=scan["fps"]*.5
             if plan.get("wall") and not bare and row["base"]!="anchored" and not (
                     row["base"]=="white_out" and plan.get("white_end") and n>total-scan["fps"]*.35):
                 reasons.append("shadow base "+row["base"])
             if reasons:
                 defects.append((n,", ".join(reasons),window))
-                if len(reasons)>int(issue!="ok"):
+                if len(reasons)>before_contact:
                     issues.setdefault("physical_contact",n)
+                    if len(reasons)>before_contact+uncertain_grips and not first_contact_break:
+                        first_contact_break=(n,", ".join(reasons[before_contact:]))
                 # A temporal defect assigned to a whole window does not invalidate a
                 # separately approved still. Rebuild only for concrete opening faults.
-                if n==1 and ("physical_contact" in issues or issue in (
+                if n==1 and (first_contact_break or issue in (
                         "unsupported","wrong_grip","disconnected","shadow_detached","face_exposed","cast","anatomy")):
                     opening_fault = True
     hand_faults,carry = hand_continuity.inspect(hands,windows) if hands else ([],{})
@@ -387,7 +406,15 @@ def evaluate(scan,reply,prompt):
         evidence.append(f"Frame {n}/{total} at {(n-1)/scan['fps']:.3f}s: {reason}. "+window["evidence"])
         corrections.append(str(window.get("correction") or "").strip())
     if "physical_contact" in issues:
+        if first_contact_break and first_contact_break[0]!=issues["physical_contact"]:
+            n,reason=first_contact_break
+            evidence.append(f"Frame {n}/{total}: {reason}.")
+        if not first_contact_break:
+            report["contact_uncertain"]=True
         corrections.insert(int(bool(hand_faults)),physical_logic.direction(plan,True))
+    if "face_exposed" in issues:
+        evidence.append(f"Frame {issues['face_exposed']}/{total}: face exposed in a concealed view.")
+        corrections.insert(0,"Preserve the concealed view throughout the take.")
     report.update(evidence=" ".join(evidence),correction=" ".join(corrections).strip()[:750]
                   or "Maintain visible support, stable geometry and continuous movement through the entire take.")
     return report
@@ -454,6 +481,10 @@ def passed(video):
 
 def failure(report):
     checks = {"frame_continuity":"fail"}
+    if "face_exposed" in report.get("issues",{}):
+        checks["face_visibility"]="fail"
+    if "physical_contact" in report.get("issues",{}):
+        checks["physical_contact"]="uncertain" if report.get("contact_uncertain") else "fail"
     if report.get("opening_fault",1 in report["flagged"]):
         checks["opening_contact"] = "fail"
     if "hand_continuity" in report.get("issues",{}):

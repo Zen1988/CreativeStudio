@@ -205,7 +205,8 @@ def direction(plan, temporal):
                          "Frame slightly off axis if needed, respecting the requested viewpoint. Keep unused hands empty.")
             if rule.get("canopy"):
                 parts.append("Open canopy overhead from frame one. Show the bent elbow, fingers wrapped around the handle "
-                             "near shoulder height and an uninterrupted shaft from the grip to the canopy.")
+                             "near shoulder height and an uninterrupted shaft from the grip to the canopy. "
+                             "Keep the handle below the same fist. The canopy, shaft and handle move as one rigid unit.")
         if temporal:
             if mode=="hold":
                 parts.append("Maintain that grip continuously. The object follows the hand with natural weight and inertia.")

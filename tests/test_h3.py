@@ -3,6 +3,21 @@ from studio import h3
 
 
 class H3Tests(unittest.TestCase):
+    def test_independent_motion_fallback(self):
+        shot=dict(id="s",motion_prompt="Walk away with a held umbrella.",relation="new_scene",duration=5.54)
+        row=dict(id="s",stage="video",decision="repair",guide_sha256="g",sha256="a",video_model="LTX 2.5",
+                 checks={"physical_contact":"fail","face_visibility":"fail","frame_continuity":"fail"})
+        def retry(*rows,**cfg):
+            return h3.retry(dict(reviews=rows),shot,dict(image_pass=True,image={"sha256":"g"}),cfg or {"h3_motion_retries":True})
+        self.assertTrue(retry(row))
+        self.assertFalse(retry(row,h3_dance_retries=True))
+        self.assertFalse(retry(dict(row,checks=dict(row["checks"],opening_contact="fail"))))
+        self.assertFalse(retry(row,dict(row,sha256="b",video_model=h3.NAME)))
+        self.assertFalse(retry(dict(row,decision="uncertain")))
+        single=dict(row,checks={"frame_continuity":"fail"})
+        self.assertFalse(retry(single))
+        self.assertTrue(retry(single,dict(single,sha256="b")))
+
     def test_two_distinct_dance_rejections_from_same_guide(self):
         shot=dict(id="s",motion_prompt="The dancer pivots.",relation="new_scene",duration=5)
         row=dict(id="s",stage="video",decision="repair",guide_sha256="guide",sha256="a",
