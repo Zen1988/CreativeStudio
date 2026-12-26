@@ -85,7 +85,7 @@ def fallback(take,outcome):
     from . import local_repair
     image=take["image"]
     selection=image.get("opening_selection")
-    if not selection or not take.get("opening_spares") or image.get("local_repair"):
+    if not selection or image.get("local_repair") or image.get("repair_attempted"):
         return False
     checks=outcome.get("checks",{})
     if not local_repair.structural(checks):
@@ -93,7 +93,17 @@ def fallback(take,outcome):
     if "tether_slack" in checks and not any(
             checks.get(k)=="fail" for k in ("cast","framing","setting","animal_match")):
         return False
-    next_image=take["opening_spares"].pop(0)
     rejected=[*selection.get("rejected",[]),dict(sha256=image["sha256"],checks=checks,evidence=outcome.get("evidence",""))]
-    take["image"]={**next_image,"opening_selection":dict(selection,selected=next_image["sha256"],rejected=rejected)}
-    return True
+    if take.get("opening_spares"):
+        # Keep the first-ranked source and its exact diagnosis through all checkpoints.
+        take.setdefault("opening_base",dict(image=image,outcome=outcome))
+        next_image=take["opening_spares"].pop(0)
+        take["image"]={**next_image,"opening_selection":dict(selection,selected=next_image["sha256"],rejected=rejected)}
+        return True
+    if saved:=take.pop("opening_base",None):
+        original=saved["image"]
+        take["image"]={**original,"opening_selection":dict(selection,selected=original["sha256"],
+                                                           rejected=rejected,exhausted=True)}
+        outcome.clear()
+        outcome.update(saved["outcome"])
+    return False

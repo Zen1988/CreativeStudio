@@ -179,18 +179,25 @@ def inspect(engine,job,images,spec,temporal):
             # A broad audit may cite light spill while condemning floor space.
             # Resolve geometry separately, leaving lighting and contact untouched.
             second=engine.survey_opening(job,
-                "Inspect the visible physical layout only. Describe the nearest support and usable space, "
-                "then trace a background landmark. Look for a concrete obstruction, impossible intersection, "
-                "duplicate or broken perspective. Judge a narrow space by the movement it needs to allow. "
-                "Leave lighting, atmosphere and color to the separate lighting check. Do not invent "
-                "geometry beyond fog or the camera crop. State what is visible before each verdict.",
-                frame_review.obj(dict(clearance=text,space=choice("plausible","blocked","intersecting"),
-                                      landmark=text,background=choice("plausible","duplicate","impossible"))),images)
+                "Check only solid geometry in this still. In clearance describe the actual gap between solid objects. "
+                "In landmark describe where a visible edge leads. Distinguish ordinary perspective convergence, "
+                "touching surfaces, fog, cast shadows and overlapping silhouettes from solid objects occupying "
+                "the same volume. A crop needs no extra space outside the requested movement. "
+                "For conflict name both solid objects and the precise visible collision, blockage, duplication "
+                "or discontinuity. Write 'none' when there is no visible defect. Choose clear only if the visible "
+                "layout is coherent, conflict for a specific visible defect, unclear if uncertain. "
+                "Use a short sentence per field. Direction: "+authored[:450],
+                frame_review.obj(dict(clearance=text,landmark=text,conflict={"type":"string","maxLength":180},
+                                      geometry=choice("clear","conflict"))),images)
             evidence=[str(second.get(k) or "").strip() for k in ("clearance","landmark")]
+            fault=str(second.get("conflict") or "").strip()
+            verdict="uncertain"
+            detail+=" Geometry recheck. "+" ".join(evidence)+" Reported conflict: "+fault
             if all(len(x)>=12 for x in evidence):
-                detail+=" Geometry recheck. "+" ".join(evidence)
-                if second.get("space")==second.get("background")=="plausible":
+                if second.get("geometry")=="clear" and fault.lower().strip(".")=="none":
                     verdict="pass"
+                elif second.get("geometry")=="conflict" and len(fault)>=12:
+                    verdict="fail"
         checks[name]=(verdict,detail,fix)
     if "connection" in fields and (checks["scene_causality"][0]=="pass" or any(item.get("joint_region") for _,item in images)):
         endpoint=(re.search(r"\b(?:chain|tether|leash)\b|锁链|铁链|链条|狗链",authored,re.I)

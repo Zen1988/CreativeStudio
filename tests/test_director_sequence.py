@@ -97,6 +97,12 @@ class SequenceTests(unittest.TestCase):
         self.assertTrue(choices.fallback(t,dict(checks=dict(framing="fail"))))
         self.assertEqual(t["image"]["sha256"],"first")
         self.assertFalse(choices.begin(self.state,0,t,{},3))
+        self.assertTrue(choices.fallback(t,dict(checks=dict(setting="fail"))))
+        last=dict(checks=dict(cast="fail"))
+        self.assertFalse(choices.fallback(t,last))
+        self.assertEqual(t["image"]["sha256"],"second")
+        self.assertEqual(last["checks"],dict(framing="fail"))
+        self.assertTrue(t["image"]["opening_selection"]["exhausted"])
 
     def test_actual_final_frames_are_used_for_the_opening(self):
         self.takes["shot_001"]=dict(video=dict(sha256="a"))

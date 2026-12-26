@@ -1678,6 +1678,7 @@ def run(studio, job):
                 progress(stage+"checking the next saved composition")
                 advance()
             take.pop("opening_spares",None)
+            take.pop("opening_base",None)
             dispatch.reviewed(state,target)
             second_look = saved_review.needs_second_look(outcome)
             state["reviews"].append({"id":target,"stage":family,
@@ -1714,6 +1715,13 @@ def run(studio, job):
                     and min(scan["flagged"])>=take["video"]["tail_repairs"][-1]["start"]
                     and not local_repair.structural(outcome["checks"])):
                 take["hold"]={"family":"video","reason":"Saved the inspected prefix and continuation for review. "+outcome.get("evidence","")[:300]}
+                advance()
+            if (family=="image" and (take["image"].get("opening_selection") or {}).get("exhausted")
+                    and (take.get("recovery") or attempt+1>=limit)):
+                reason="No option cleared review. Retained the top-ranked opening. "+outcome.get("evidence","")[:350]
+                take["hold"]={"family":"image","reason":reason}
+                state["reviews"][-1]["applied_correction"]=reason
+                progress(stage+"retained the best saved opening for review")
                 advance()
             if (family=="image" and local_repair.retain_tether(shot,approved,outcome)
                     and engine.config.get("image",{}).get("local_repair",True)):
