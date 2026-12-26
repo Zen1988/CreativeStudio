@@ -111,6 +111,10 @@ def queue(studio, project, data):
             family = current["issue"]["family"]
             options["switch"] = {family: select_model(studio.engine, family, data["model"])}
     prior=(current or {}) if data.get("resume") else {}
+    size=data.get("sequence_size",prior.get("sequence_size",0 if data.get("resume") else 10))
+    if type(size) is not int or not 0<=size<=1000:
+        raise ValueError("Select a shot group size from 1 to 1000, or 0 for independent batches.")
+    options["sequence_size"]=size
     options["studio_credit"]=data.get("studio_credit",prior.get("studio_credit",True)) is not False
     options["credit_language"]=data.get("credit_language",prior.get("credit_language","auto"))
     snapshot = {k:v for k,v in project.items() if k != "director"}
@@ -129,7 +133,7 @@ def sign_off(studio, project, data):
     return studio.store.update(project["id"], project["revision"], lambda p:p["director"].update(sign_off=review))
 
 
-def inspect(engine, job, images, description, temporal=False):
+def inspect(engine, job, images, description, temporal=False,animal_views=()):
     checks = ["identity", "anatomy", "cast", "wardrobe", "framing", "setting", "text"]
     if temporal:
         checks += ["action", "continuity", "stability"]
@@ -183,7 +187,7 @@ def inspect(engine, job, images, description, temporal=False):
     rechecks=None
     if not temporal:
         findings=dict(findings) if isinstance(findings,dict) else {}
-        rechecks=evidence_review.group(engine,job,images,description,values,findings,evidence,checks)
+        rechecks=evidence_review.group(engine,job,images,description,values,findings,evidence,checks,animal_views)
         if rechecks:
             evidence=" ".join(f"{k}: {findings[k]}" for k in findings if values.get(k)!="pass") or "Independent visual check. "+str(findings)
     for key in rules:
@@ -224,6 +228,13 @@ def inspect(engine, job, images, description, temporal=False):
     if plan:
         count = sum(label=="Candidate image" or label.startswith("Candidate frame ") for label,_ in images)
         verdict, detail = physical_logic.verify(plan,response.get("physical"),count,temporal)
+        if (not temporal and verdict!="pass" and plan.get("tether") and hasattr(type(engine),"survey_opening")):
+            observed=response.get("physical") or {}
+            checked=physical_logic.recheck_tether(engine,job,[(k,v) for k,v in images if k=="Candidate image"],plan,observed)
+            if checked:
+                rechecks=[*(rechecks or []),dict(subject="tether",first=observed,second=checked)]
+                response={**response,"physical":checked}
+                verdict,detail=physical_logic.verify(plan,checked,count,False)
         values["physical_evidence"] = verdict
         findings = {**(findings if isinstance(findings,dict) else {}),"physical_evidence":detail}
         if (plan.get("tether") or {}).get("opening_slack"):
@@ -281,6 +292,10 @@ def inspect(engine, job, images, description, temporal=False):
                 decision="repair" if verdict=="fail" or decision=="repair" else "uncertain"
                 evidence=detail+" "+evidence
                 correction=(fix+" "+correction).strip()
+    if decision=="pass" and rechecks:
+        correction=""
+        evidence=" ".join(str(findings.get(k,"")) for k in ("animal_match","physical_evidence")
+                          if values.get(k)=="pass").strip() or evidence
     return {"decision":decision, "checks":values, "evidence":evidence[:900],
             **({"evidence_rechecks":rechecks} if rechecks else {}),
             "findings":findings, "observation":response.get("observation"), "correction":correction[:600]}
@@ -402,11 +417,12 @@ def restore_empty_guide(previous, state, shot, take):
 def start(engine, job, project):
     options = job["payload"]["options"]
     if not options.get("resume"):
-        return {"brief":options["brief"], "seconds":options.get("seconds"), "models":{}, "titles":options.get("titles",[]),
+        return {"brief":options["brief"], "sequence_size":options.get("sequence_size",0), "seconds":options.get("seconds"), "models":{}, "titles":options.get("titles",[]),
                 "rows":project.get("storyline",[]), "shots":project["shots"], "takes":{}, "reviews":[]}
     previous = engine.directory({**job, "id":options["resume"]})/"cut.json"
     state = json.loads(previous.read_text(encoding="utf-8"))
     state["models"].update(options.get("switch", {}))
+    state["sequence_size"]=options.get("sequence_size",state.get("sequence_size",0))
     if options.get("notes") and not state.get("blocked"):
         state["brief"] += "\n"+options["notes"]
     target = options.get("retake") or state.get("blocked")
@@ -430,7 +446,9 @@ def start(engine, job, project):
                         restore_empty_guide(previous,state,shot,take)
                 elif take.get("image"):
                     rebuild_guide(take,shot,latest)
-        if shot and take.get("image") and (shot_conditioning.empty_cast(shot)
+        held_cut=state.get("edits",{}).get(target,{})
+        reviewing_pair=held_cut.get("held") and take.get("video_pass")
+        if shot and not reviewing_pair and take.get("image") and (shot_conditioning.empty_cast(shot)
                 or options.get("notes") or shot_conditioning.rear_view(shot)):
             take.pop("image_pass", None)
             take.pop("repair", None)
@@ -449,6 +467,14 @@ def start(engine, job, project):
             # Keep the original cut immutable. The new job must still check the picture and video.
             state["takes"][target] = {"image":image,"references":reference_labels(image,assets),
                                       "audio":take.get("audio"),"fresh":True,"notes":take.get("notes","")}
+        if reviewing_pair and options.get("notes") and not options.get("retake"):
+            i=next(i for i,s in enumerate(state["shots"]) if s["id"]==target)
+            side=(held_cut.get("second_look") or held_cut).get("decision")
+            if (side in ("repair_exit","repair_entry") and i+1<len(state["shots"])
+                    and all(state["takes"][s["id"]].get("video_pass") for s in state["shots"][i:i+2])):
+                held_cut["repairs"]=0
+                record_edit(state,i,held_cut["pair"],dict(decision="repair_exit" if side=="repair_exit" else "repair_entry",
+                            connection=held_cut["connection"],correction=options["notes"]))
         if options.get("retake"):
             index = next(i for i,s in enumerate(state["shots"]) if s["id"]==target)
             state["takes"][target] = {"notes":options["notes"],"fresh":True}
@@ -740,7 +766,7 @@ def work_order(state):
                 yield ready[key]
         return
     blocked = False
-    for index,shot in enumerate(state["shots"]):
+    for index,shot in enumerate(state["shots"][:dispatch.sequence_end(state)]):
         if shot["relation"]=="new_scene" and not edit_continuity.waits_for_exit(state,index):
             blocked = False
         take = state["takes"].get(shot["id"],{})
@@ -761,6 +787,7 @@ def screening(directory, job):
     takes = state["takes"]
     session.update(saved=True, passed=sum(bool(t.get("video_pass")) for t in takes.values()),
                    total=len(state["shots"] or state["rows"]))
+    session["sequence"]=dispatch.sequence_status(state)
     session["production_bible"] = state.get("production_bible",{})
     audit=state.get("face_audit") or {}
     session["face_flags"]={k:v["evidence"] for k,v in audit.get("results",{}).items() if v["status"]=="flag"}
@@ -945,6 +972,7 @@ def run(studio, job):
 
     def summary(message):
         return {"basis":job["payload"]["basis"], "job":job["id"], "message":message,
+                "sequence_size":state.get("sequence_size",0),
                 "studio_credit":job["payload"]["options"].get("studio_credit",True),
                 "credit_language":job["payload"]["options"].get("credit_language","auto"),
                 "brief":state["brief"], "direction":state.get("direction"), "completed":completed,
@@ -1021,22 +1049,81 @@ def run(studio, job):
             length = sum(s["duration"] for s in project["shots"])
             if abs(length-project["music"]["prepared"]["analysis"]["duration"]) > 0.05:
                 raise ValueError("The plan must cover the entire music track. Replan against its timing.")
+        ordered=bool(state.get("sequence_size"))
+        end=dispatch.sequence_end(state)
+        scope={s["id"] for s in state["shots"][:end]}
         def screen_cut(index,pair):
             nonlocal family,target
             left,right = state["shots"][index:index+2]
             family, target = "video",left["id"]
             prior = state.get("edits",{}).get(target,{})
             if prior.get("pair")==pair and prior.get("held"):
-                return
+                if not ordered:
+                    return
+                if prior.get("second_look"):
+                    raise ValueError("Cut needs review. "+prior["connection"])
             progress(f"Reviewing cut · {target} → {right['id']}")
             version="edit-gaze-v1-" if edit_continuity.kind(left,right)=="eyeline match" else "edit-v4-"
             if bridge:=edit_continuity.camera_link(state,index):
                 version="edit-path-"+contracts.digest(bridge)+"-"
-            node = child(job,version+target+"-"+"-".join(pair))
-            result = edit_continuity.review(engine,node,state,index)
+            replay=prior.get("pair")==pair and prior.get("held")
+            node = child(job,version+target+"-"+"-".join(pair)+("-second-look" if replay else ""))
+            result = edit_continuity.review(engine,node,state,index,second_look=True) if replay else edit_continuity.review(engine,node,state,index)
+            if (ordered and not replay and result.get("decision")!="pass"
+                    and hasattr(type(engine),"survey_opening")):
+                other=child(job,version+target+"-"+"-".join(pair)+"-second-look")
+                check=edit_continuity.review(engine,other,state,index,second_look=True)
+                check["second_look"]={k:result.get(k) for k in ("decision","connection","correction")}
+                if check.get("decision")!=result.get("decision") and result.get("decision")!="uncertain":
+                    # Do not select a side for a redraw on incompatible diagnoses.
+                    check["decision"]="uncertain"
+                result=check
+            if replay:
+                # The exact pair already used its repair budget. A dispute may clear it or stop for review.
+                result["second_look"]={k:prior.get(k) for k in ("decision","connection","correction")}
+                if result["decision"]!="pass":
+                    result["decision"]="uncertain"
             record_edit(state,index,pair,result)
             advance()
 
+        def audit_approved():
+            # An older checkpoint may have approved a sparse sample. In sequence
+            # mode verify the actual predecessor before depending on that take.
+            nonlocal family,target
+            if getattr(engine,"scans_every_frame",False) is not True:
+                return
+            for index,shot in enumerate(state["shots"][:end]):
+                target = shot["id"]
+                item = state["takes"].get(target,{})
+                if not item.get("video_pass") or frame_review.passed(item["video"]):
+                    continue
+                if item["video"].get("black_hold") and black_hold.requested(state,index):
+                    continue  # Full-frame pixel verification runs again before titles.
+                family = "video"
+                progress(target+" · auditing previously approved video")
+                previous = state["takes"].get(state["shots"][index-1]["id"],{}).get("video") if index else None
+                scan = scan_take(engine,job,project,index,item,previous)
+                if scan.get("confirm") or (scan["flagged"] and scan.get("face_tracks")):
+                    outcome = review_candidate(engine,child(job,"audit-"+target),review_direction(state,index,project["assets"]),
+                                               project,item,"video",previous,scan)
+                    if outcome["decision"]!="pass":
+                        scan.update(evidence=outcome["evidence"],correction=repair_direction(shot,outcome))
+                if scan["flagged"]:
+                    withdraw_frame_failure(state,index,scan)
+                else:
+                    for row in reversed(state["reviews"]):
+                        if row["id"]==target and row["sha256"]==item["video"]["sha256"]:
+                            row["frame_review"] = scan
+                            break
+                advance()
+
+        if ordered and not any(t.get("after_step") for t in state["takes"].values()):
+            audit_approved()
+        if ordered and hasattr(engine,"review_cut"):
+            for index,pair in edit_continuity.pending(state):
+                if index+1<end:
+                    screen_cut(index,pair)
+            state.pop("screen_next",None)
         if hasattr(engine,"review_cut") and state.get("screen_next"):
             for index,pair in edit_continuity.pending(state):
                 if state["screen_next"] in (state["shots"][index]["id"],state["shots"][index+1]["id"]):
@@ -1047,7 +1134,7 @@ def run(studio, job):
         if state.get("face_audit") and not any(t.get("after_step") for t in state["takes"].values()):
             from . import face_audit
             audit_key=face_audit.next_check(state)
-            if audit_key:
+            if audit_key and audit_key in scope:
                 target,family=audit_key,"image"
                 progress(target+" · rechecking approved opening faces and eyes")
                 face_audit.check(engine,child(job,"face-audit-"+target),state,project,target)
@@ -1061,6 +1148,8 @@ def run(studio, job):
             batch=state.get("batch") or []
             latest=saved_review.review_queue(state,batch)
             for index,row in latest or (() if batch else saved_review.pending(state)):
+                if row["id"] not in scope:
+                    continue
                 target,family = row["id"],row["stage"]
                 item = state["takes"][target]
                 progress(f"{target} · rechecking saved {family} take {row['attempt']} before rendering")
@@ -1086,7 +1175,7 @@ def run(studio, job):
         if (not state.get("batch") and hasattr(type(engine),"prepare_flux_caption")
                 and not any(t.get("after_step") for t in state["takes"].values())):
             from . import still_models
-            for held in state["shots"]:
+            for held in state["shots"][:end]:
                 item=state["takes"].get(held["id"],{})
                 if ((item.get("hold") or {}).get("family")!="image" or item.get("model_recovery")
                         or held["relation"]!="new_scene"
@@ -1215,14 +1304,14 @@ def run(studio, job):
                                if state["takes"].get(n["id"],{}).get("video_pass")}
                     stale = sources and plans.get(a["id"],{}).get("sources")!=sources
                     gaze = edit_continuity.kind(a,b)=="eyeline match"
-                    if (a["id"] not in plans or (stale and (grouped or gaze or edit_continuity.camera_link(state,i)))
+                    if (a["id"] not in plans or (stale and (ordered or grouped or gaze or edit_continuity.camera_link(state,i)))
                             or (gaze and plans[a["id"]].get("kind")!="eyeline match")):
                         progress(f"Planning cut · {a['id']} → {b['id']}")
                         observed = {}
-                        sides = () if edit_continuity.kind(a,b)=="hard cut" else (("A exit",a,-1),("B opening",b,0))
+                        sides = () if not ordered and edit_continuity.kind(a,b)=="hard cut" else (("A exit",a,-1),("B opening",b,0))
                         for side,neighbor,frame in sides:
                             saved = state["takes"].get(neighbor["id"],{})
-                            if saved.get("video_pass") and saved["video"].get("review_frames"):
+                            if saved.get("video_pass") and (ordered or saved["video"].get("review_frames")):
                                 pictures = overlap.pair(engine,saved["video"],directory/"edges",frame==-1)
                                 probe = child(job,"edit-pair-"+side+"-"+saved["video"]["sha256"])
                                 observed[side] = engine.describe_reference(probe,side,"two consecutive frames in order. Locate screen positions, landmarks, contact and direction of motion",pictures)
@@ -1231,6 +1320,24 @@ def run(studio, job):
                         plans[a["id"]] = edit_continuity.plan_boundary(engine,child(job,key),a,b,observed,context)
                         plans[a["id"]]["sources"] = sources
                         advance()
+            if (ordered and index and family=="video" and not take.get("video")
+                    and shot["relation"]!="continue" and hasattr(type(engine),"survey_opening")
+                    and not (engine.directory(node)/"graph.json").exists()):
+                outgoing=state["takes"][state["shots"][index-1]["id"]]["video"]
+                pair=[outgoing["sha256"],take["image"]["sha256"]]
+                signature=contracts.digest([pair,shot["image_prompt"],edit_continuity.boundary_cues(state,index)[0],take.get("notes","")])
+                cached=take.get("entry_check",{})
+                if cached.get("signature")!=signature:
+                    progress(target+" · comparing the opening to the preceding final frames")
+                    result=edit_continuity.opening_match(engine,child(job,"entry-"+signature),state,index)
+                    cached=take["entry_check"]={**result,"signature":signature,"pair":pair}
+                    if result.get("status")=="consistent":
+                        advance()
+                if cached.get("status")!="consistent":
+                    dispatch.reviewed(state,target)
+                    take["hold"]={"family":"image","reason":"Opening cut needs review. "+
+                                  str(cached.get("exit",""))+" "+str(cached.get("entry",""))}
+                    advance()
             # Project snapshots, published designs and manual approvals remain separate from draft takes.
             directed = copy.deepcopy(shot)
             directed["director_opening"]=family=="image"
@@ -1372,6 +1479,13 @@ def run(studio, job):
                 if level and shot_conditioning.empty_cast(shot) and shot["relation"]!="continue" and take.get("motion_checks",{}).get("cast")=="fail":
                     directed["empty_end_guide"] = min(.9, .45+.12*level)
                     directed["push_in"] = shot_conditioning.forward_move(shot["motion_prompt"])
+                elif (ordered and not previous and not projection and not take.get("video")
+                      and getattr(engine,"plans_edits",False) is True and not (engine.directory(node)/"graph.json").exists()):
+                    anchor=edit_continuity.exit_reference(state,index)
+                    if anchor:
+                        directed["surface_target"]=overlap.pair(engine,anchor,directory/"edges",False)[0]
+                        directed["empty_end_guide"]=.48
+                        progress(stage+"matching the surface in the next approved clip")
             else:
                 directed["image_prompt"] += "\n"+directed["repair_notes"]
                 mark = production_bible.cue(production_bible.context(state,index),False)
@@ -1453,7 +1567,7 @@ def run(studio, job):
                                         node["flux_profile"]=base
                         if family=="video" and project.get("mode")=="music" and getattr(engine,"config",{}).get("video"):
                             from . import h3
-                            if (h3.retry(state,directed,take,engine.config["video"])
+                            if (not directed.get("surface_target") and h3.retry(state,directed,take,engine.config["video"])
                                     and not (index+1<len(state["shots"]) and state["shots"][index+1]["relation"]=="continue")
                                     and not (engine.directory(node)/"graph.json").exists() and h3.installed(engine.client)):
                                 node["h3_retry"]=True
@@ -1569,6 +1683,13 @@ def run(studio, job):
                     and not local_repair.structural(outcome["checks"])):
                 take["hold"]={"family":"video","reason":"Saved the inspected prefix and continuation for review. "+outcome.get("evidence","")[:300]}
                 advance()
+            if (family=="image" and local_repair.retain_tether(shot,approved,outcome)
+                    and engine.config.get("image",{}).get("local_repair",True)):
+                reason="Opening retained for tether review. No safe span-only correction. "+outcome.get("evidence","")[:350]
+                take["hold"]={"family":"image","reason":reason}
+                state["reviews"][-1]["applied_correction"]=reason
+                progress(stage+"retained the opening for tether review")
+                advance()
             if (family=="image" and hasattr(type(engine),"survey_opening") and shot["relation"]=="new_scene"
                     and engine.config.get("image",{}).get("local_repair",True)
                     and engine.config.get("image",{}).get("auto_still_models",True)
@@ -1652,37 +1773,13 @@ def run(studio, job):
             if attempt+1 >= limit:
                 exhausted(target,family,outcome["evidence"]+" Next step: "+state["reviews"][-1]["applied_correction"])
             advance()
-        # Existing checkpoints may contain approvals based on sparse samples. Audit them
-        # after in-flight and first-pass work, before repairs and final assembly.
-        if getattr(engine,"scans_every_frame",False) is True:
-            for index,shot in enumerate(state["shots"]):
-                target = shot["id"]
-                item = state["takes"].get(target,{})
-                if not item.get("video_pass") or frame_review.passed(item["video"]):
-                    continue
-                if item["video"].get("black_hold") and black_hold.requested(state,index):
-                    continue  # Full-frame pixel verification runs again before titles.
-                family = "video"
-                progress(target+" · auditing previously approved video")
-                previous = state["takes"].get(state["shots"][index-1]["id"],{}).get("video") if index else None
-                scan = scan_take(engine,job,project,index,item,previous)
-                if scan.get("confirm") or (scan["flagged"] and scan.get("face_tracks")):
-                    outcome = review_candidate(engine,child(job,"audit-"+target),review_direction(state,index,project["assets"]),
-                                               project,item,"video",previous,scan)
-                    if outcome["decision"]!="pass":
-                        scan.update(evidence=outcome["evidence"],correction=repair_direction(shot,outcome))
-                if scan["flagged"]:
-                    withdraw_frame_failure(state,index,scan)
-                else:
-                    for row in reversed(state["reviews"]):
-                        if row["id"]==target and row["sha256"]==item["video"]["sha256"]:
-                            row["frame_review"] = scan
-                            break
-                advance()
+        if not ordered:
+            audit_approved()
         if hasattr(engine,"review_cut"):
             for index,pair in edit_continuity.pending(state):
-                screen_cut(index,pair)
-        for index,shot in enumerate(list(project["shots"])):
+                if index+1<end:
+                    screen_cut(index,pair)
+        for index,shot in enumerate(project["shots"][:end]):
             target = shot["id"]
             item = state["takes"].get(target,{})
             deferred = item.get("deferred")
@@ -1692,7 +1789,7 @@ def run(studio, job):
                 progress(target+" · starting automatic repair")
                 advance()
         for target,item in state["takes"].items():
-            if item.get("hold"):
+            if target in scope and item.get("hold"):
                 family = item["hold"]["family"]
                 raise ValueError(item["hold"]["reason"])
         if completed!=len(project["shots"]):
@@ -1707,7 +1804,7 @@ def run(studio, job):
         atomic_write_json(str(checkpoint), state)
         evidence = str(error)[:1400]
         item = state["takes"].get(target, {})
-        candidate = item.get("rejected") or item.get(family) or {}
+        candidate = item.get(family) or item.get("rejected") or {}
         if evidence.startswith(("Visual review","Vision model","Enable a working local vision")):
             family = "reviewer"
         elif evidence.startswith(("Local planning", "Shared Gemma process exited before completing plan")):
@@ -1971,7 +2068,7 @@ def repair_direction(shot, outcome):
 
 
 def primary_correction(shot,outcome):
-    if any(outcome.get("checks",{}).get(k) in ("fail","uncertain") for k in ("scene_lighting","scene_causality","scene_surroundings","silhouette_match","dramatic_beat","tether_slack")) and outcome.get("correction"):
+    if any(outcome.get("checks",{}).get(k) in ("fail","uncertain") for k in ("scene_lighting","scene_causality","scene_surroundings","prop_connection","silhouette_match","dramatic_beat","tether_slack")) and outcome.get("correction"):
         return outcome["correction"]
     if outcome.get("checks",{}).get("relative_height") in ("fail","uncertain"):
         return "Maintain the Bible height gap at matching depth. Anchor both performers to the same ground plane and stable set landmarks."
@@ -2262,7 +2359,14 @@ def check_take(engine, job, shot, project, take, family, previous):
         spec["cast_limit"] = "Exactly one person per candidate frame, including distant figures. Alternate bible views show the same person."
     if any(r.get("role")=="identity_photo" for r in references):
         spec["match_photo"] = True
-    result = inspect(engine,job,images,spec,temporal)
+    animal_views=[]
+    if not temporal and len(subjects)==1 and not people and spec.get("required_animals"):
+        animal=assets[next(iter(subjects))]
+        for role in ("identity_photo","full_body_profile"):
+            photo=next((r for r in animal.get("images",[]) if r.get("role")==role),None)
+            if photo:
+                animal_views.append((role,photo))
+    result = inspect(engine,job,images,spec,temporal,animal_views)
     if (not temporal and hasattr(type(engine),"survey_opening")
             and (result["decision"]=="pass" or local_repair.problem(result["checks"])
                  or (result["checks"].get("cast")=="pass" and result["checks"].get("framing")=="pass"

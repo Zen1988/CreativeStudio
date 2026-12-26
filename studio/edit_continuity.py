@@ -102,6 +102,26 @@ def shared_surface(left,right):
                 and (shot_conditioning.surface_insert(right) or right.get("match_surface")))
 
 
+def exit_reference(state,i):
+    """Use an existing reverse reference only for a failed approach to the same empty surface."""
+    from . import frame_review
+    if not state.get("sequence_size") or i+1>=len(state["shots"]):
+        return
+    left,right=state["shots"][i:i+2]
+    if (left["relation"]=="continue" or kind(left,right)!="same space" or right.get("edit_reset")
+            or not shared_surface(left,right) or not all(shot_conditioning.empty_cast(s) for s in (left,right))):
+        return
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    if join.get("next")!=right["id"] or join.get("mode")!="same_view":
+        return
+    checks=state["takes"].get(left["id"],{}).get("motion_checks",{})
+    following=state["takes"].get(right["id"],{})
+    clip=following.get("video")
+    if (checks.get("edit_exit")=="fail" and following.get("video_pass") and clip
+            and not clip.get("black_hold") and frame_review.passed(clip)):
+        return clip
+
+
 def needs_source(state,i):
     if not i:
         return False
@@ -627,7 +647,31 @@ def pending(state):
             yield i,pair
 
 
-def review(engine,job,state,i):
+def opening_match(engine,job,state,index):
+    """Check a saved opening against the actual outgoing frames before spending a video render."""
+    from . import frame_review
+    left,right=state["shots"][index-1:index+1]
+    old=state["takes"][left["id"]]["video"]
+    new=state["takes"][right["id"]]["image"]
+    a,b=overlap.pair(engine,old,engine.directory(job),True)
+    prompt=("A1 and A2 are the last two displayed frames of the outgoing clip. B is the proposed opening "
+            "still. Describe concrete evidence on each side. Judge this "+kind(left,right)+
+            ". Check camera axis, posture, prop state, eyeline, weather and location where they must carry. "
+            "Respect a deliberate change of scale, location, time or lighting. Do not require an action to "
+            "finish in the opening frame. Use conflict only for a specific visible mismatch. "
+            "Outgoing action: "+left["motion_prompt"][:480]+
+            " Incoming framing: "+right["image_prompt"][:480]+
+            " Planned connection: "+boundary_cues(state,index)[0][:350])
+    schema=frame_review.obj(dict(exit={"type":"string","minLength":6,"maxLength":220},
+                                 entry={"type":"string","minLength":6,"maxLength":220},
+                                 status={"type":"string","enum":["consistent","conflict","unclear"]}))
+    result=engine.survey_opening(job,prompt,schema,[("A1",a),("A2",b),("B",new)])
+    if any(len(str(result.get(k) or "").strip())<6 for k in ("exit","entry")):
+        result={**result,"status":"unclear"}
+    return result
+
+
+def review(engine,job,state,i,*,second_look=False):
     left,right = state["shots"][i:i+2]
     clips = [state["takes"][s["id"]]["video"] for s in (left,right)]
     cut = kind(left,right)
@@ -722,6 +766,33 @@ def review(engine,job,state,i):
                  "same landmark at the join, direction of motion and subsequent discovery. Fail a reset, "
                  "morph or missing intermediate detail. Name the affected side. Report camera_path as "
                  "consistent, broken or unclear. Planned path: "+path_link)
+    if second_look:
+        prompt=(f"Judge a {cut} at playback speed. A1 to A3 are the outgoing half second ending "
+                "at the last two displayed frames. B1 and B2 are the first two incoming frames, B3 "
+                "follows shortly after. Report concrete visible evidence on both sides. Identify what "
+                "motivates the cut. An intentional change in light, scale, viewpoint or location is valid "
+                "when a visible cue ties these beats together or the script explicitly asks for contrast. "
+                "Require actual contact, coherent geography and motion where the shot calls for continuity. "
+                "Do not invent a dissolve, hold or camera movement. Fail a visible reset, missing action, "
+                "wrong eyeline, inconsistent illumination or unexplained spatial jump. Choose uncertain "
+                "for insufficient evidence. Report handoff as visible only for a motivated cut. "
+                "Outgoing action: "+left["motion_prompt"][:650]+
+                " Incoming framing: "+right["image_prompt"][:450]+
+                " Incoming action: "+right["motion_prompt"][:650]+
+                " Intended bridge: "+str(join.get("bridge",""))[:400])
+        if join.get("mode")=="visual_echo" and join.get("next")==right["id"] and not flow:
+            prompt+=(" This is a visual echo between two distinct camera setups. A change of perspective "
+                     "is scripted. Verify the specific recurring visual cue rather than an uninterrupted camera move.")
+        prompt+=(" Write one sentence each in exit (visible completed or missing action in A), "
+                 "entry (visible start of B) and connection (specific visual link or specific failure). "
+                 "Never give only frame numbers. If the cut works, use handoff visible, decision pass and "
+                 "leave correction empty. Use missing_exit and repair_exit only for a visible fault in A. "
+                 "Use missing_entry and repair_entry only for a visible fault in B.")
+        job={**job,"second_look":True}
+        if path_link:
+            prompt+=" Trace the guided camera path through B4 and B5: "+path_link
+        if flow:
+            prompt+=" Require uninterrupted motion: "+flow["cue"]
     result = engine.review_cut(job,prompt,images)
     if path_link and isinstance(result,dict) and result.get("decision")=="pass" and result.get("camera_path")!="consistent":
         result["decision"]="uncertain"

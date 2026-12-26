@@ -3,10 +3,52 @@ import copy
 from . import edit_continuity
 
 
+def sequence_end(state):
+    """Exclusive end of the released prefix. Only the first unfinished shot may run."""
+    shots=state["shots"]
+    # A retake requested mid-render must let the submitted step checkpoint once.
+    if state.get("sequence_size") and not any(t.get("after_step") for t in state["takes"].values()):
+        for i,s in enumerate(shots):
+            if not state["takes"].get(s["id"],{}).get("video_pass"):
+                return i+1
+    return len(shots)
+
+
+def sequence_status(state):
+    """Display numbered groups without counting split extensions as new shot numbers."""
+    import re
+    size=state.get("sequence_size")
+    shots=state.get("shots",[])
+    if not size or not shots:
+        return None
+    roots=list(dict.fromkeys(re.sub(r"(?:_ext\d+)+$","",s["id"]) for s in shots))
+    index=sequence_end(state)-1
+    if state.get("blocked"):
+        index=next((n for n,s in enumerate(shots) if s["id"]==state["blocked"]),index)
+    active=shots[index]["id"]
+    ordinal=roots.index(re.sub(r"(?:_ext\d+)+$","",active))
+    first=ordinal//size*size
+    return dict(first=first+1,last=min(first+size,len(roots)),active=active)
+
+
+def planning_end(state):
+    """Plan through the active group's exit, including the cut into the next group."""
+    group=sequence_status(state)
+    if not group:
+        return len(state["shots"])
+    import re
+    roots=set()
+    for i,shot in enumerate(state["shots"]):
+        roots.add(re.sub(r"(?:_ext\d+)+$","",shot["id"]))
+        if len(roots)>group["last"]:
+            return i
+    return len(state["shots"])
+
+
 def ready(state):
     # Only the first unfinished shot in a chain can use its actual predecessor.
     waiting = False
-    for i,shot in enumerate(state["shots"]):
+    for i,shot in enumerate(state["shots"][:sequence_end(state)]):
         if shot["relation"]=="new_scene" and not edit_continuity.waits_for_exit(state,i):
             waiting = False
         take = state["takes"].get(shot["id"],{})

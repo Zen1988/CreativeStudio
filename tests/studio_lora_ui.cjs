@@ -21,6 +21,8 @@ for(const prefix of ['director','release']){
   assert(html.includes(`id="${prefix}CreditLanguage"`));
 }
 assert(html.includes('Zen CHAN'));
+assert(html.includes('id="sequenceSize"'));
+assert(html.includes('Shots per group'));
 const custom=vm.runInContext("softwareCreditFields('director',{studio_credit:false,credit_language:'en'})",context);
 assert(custom.includes('value="en" selected'));
 assert(!custom.includes('id="directorCredit" checked'));

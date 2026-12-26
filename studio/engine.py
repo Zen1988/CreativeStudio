@@ -338,6 +338,9 @@ class LiveEngine:
         if not config.get("enabled"):
             raise ValueError("Enable the local vision model for cut review.")
         fields = {k:{"type":"string","maxLength":260} for k in ("exit","entry","connection","correction")}
+        if job.get("second_look"):
+            for key in ("exit","entry","connection"):
+                fields[key]["minLength"]=16
         fields["handoff"] = {"type":"string","enum":["visible","missing_exit","missing_entry","unclear"]}
         if job.get("eyeline_match"):
             for key in ("sightline","illumination"):
@@ -822,7 +825,9 @@ class LiveEngine:
                     request["guide_frame"] = max(1, 2*frames//3)
                 else:
                     request["end_guide"] = shot["empty_end_guide"]
-                if shot.get("push_in") and self.client.request("/object_info/ImageCrop").get("ImageCrop"):
+                if job.get("director") and shot.get("surface_target"):
+                    request["target_image"]=media.verify(shot["surface_target"])
+                elif shot.get("push_in") and self.client.request("/object_info/ImageCrop").get("ImageCrop"):
                     from PIL import Image
                     with Image.open(keyframe["path"]) as im:
                         w,h = im.size

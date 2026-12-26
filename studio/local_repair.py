@@ -471,12 +471,26 @@ def tether_region(size,obs):
     return [x,y,side],[[left,top,w,h,margin]]
 
 
+def retain_tether(shot,assets,outcome):
+    """An unverified tether is not a reason to discard a matched animal and set."""
+    from . import shot_conditioning
+    checks=outcome.get("checks",{})
+    cast=shot.get("incoming",{}).get("cast",[])
+    if ("tether_slack" not in checks or shot.get("relation")!="new_scene" or len(cast)!=1
+            or not shot_conditioning.nonhuman(assets.get(cast[0],{}))
+            or any(checks.get(k)!="pass" for k in ("identity","cast","framing","anatomy","setting"))):
+        return False
+    bad={k for k,v in checks.items() if v in ("fail","uncertain")}
+    return bool(bad & {"tether_slack","physical_evidence","physical_logic","scene_causality"}) and bad<={
+        "tether_slack","physical_evidence","physical_logic","scene_surroundings","scene_causality","scene_lighting"}
+
+
 def tether_plan(engine,job,shot,assets,image,outcome):
     from PIL import Image
     from . import shot_conditioning
     checks=outcome["checks"]
     bad={k for k,v in checks.items() if v in ("fail","uncertain")}
-    if (checks.get("tether_slack")!="fail" or not bad<={"physical_evidence","physical_logic","tether_slack","scene_surroundings"}
+    if (checks.get("tether_slack") not in ("fail","uncertain") or not bad<={"physical_evidence","physical_logic","tether_slack","scene_surroundings","scene_causality"}
             or any(checks.get(k)!="pass" for k in ("identity","cast","framing","anatomy","setting"))
             or len(shot["incoming"]["cast"])!=1):
         return None
@@ -509,8 +523,9 @@ def tether_plan(engine,job,shot,assets,image,outcome):
 def next_plan(engine,job,shot,assets,scene,take,outcome):
     image=take["image"]
     history=image.get("repair_history",[])
-    tether=outcome.get("checks",{}).get("tether_slack")=="fail"
-    if (outcome.get("decision")!="repair" or len(history)>=MAX_STEPS or not eligible(engine,shot,assets,scene,take,tether=tether)):
+    tether=outcome.get("checks",{}).get("tether_slack") in ("fail","uncertain")
+    if (not (outcome.get("decision")=="repair" or (tether and outcome.get("decision")=="uncertain"))
+            or len(history)>=MAX_STEPS or not eligible(engine,shot,assets,scene,take,tether=tether)):
         return None
     if tether:
         plan=tether_plan(engine,job,shot,assets,image,outcome)

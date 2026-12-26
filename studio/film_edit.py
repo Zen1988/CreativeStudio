@@ -194,11 +194,14 @@ def step(engine,job,state,project,progress):
            joins.get(s["id"],{}).get("fingerprint")==fingerprint(beats,i,state,project)}
     for key in set(joins)-valid:
         del joins[key]
-    missing=[i for i,s in enumerate(shots[:-1]) if s["id"] not in valid]
+    from . import dispatch
+    end=dispatch.planning_end(state)
+    missing=[i for i,s in enumerate(shots[:-1]) if i<end and s["id"] not in valid]
     if not missing:
         return False
     i=missing[0]
-    progress(f"Directing the film · {len(shots)-1-len(missing)} / {len(shots)-1} transitions")
+    count=min(end,len(shots)-1)
+    progress(f"Directing the film · {count-len(missing)} / {count} transitions")
     a,b=shots[i:i+2]
     decision=plan(engine,job,state,project,beats,i)
     # Juxtaposition can be instantaneous (an action and its reverse angle).

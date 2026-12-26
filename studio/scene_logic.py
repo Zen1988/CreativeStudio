@@ -114,6 +114,11 @@ def inspect(engine,job,images,spec,temporal):
         question+=("Compare the beginning, middle and end against a fixed background landmark. Report which object "
                    "moves with which effect, including a steady beam that follows fingers. Cite sample numbers. ")
     authored=spec["authored_direction"]
+    if (spec.get("physical_plan") or {}).get("tether"):
+        question+=(" For a tether, distinguish a supported hanging curve from detached, unsupported links. "
+                   "Check for visible clearance to step and any break along the length. A chain in front "
+                   "of a leg naturally occludes fur. Only flag penetration if you can locate an impossible "
+                   "intersection. Assess sunlight independently of any tether concern.")
     if spec.get("prop_scale"):
         fields.update(scale_evidence=text,scale=choice("plausible","wrong_scale"),
                       connection_evidence=text,connection=choice("plausible","disconnected","outside_view"))
@@ -169,6 +174,12 @@ def inspect(engine,job,images,spec,temporal):
         else:
             verdict="uncertain" if uncertain else "pass"
         checks[name]=(verdict,detail,fix)
+    if "connection" in fields and (checks["scene_causality"][0]=="pass" or any(item.get("joint_region") for _,item in images)):
+        endpoint=(re.search(r"\b(?:chain|tether|leash)\b|锁链|铁链|链条|狗链",authored,re.I)
+                  and re.search(r"\b(?:ring|clasp|fitting)\b|扣|环",authored,re.I))
+        if endpoint or separated(checks["scene_causality"][1]):
+            checks["prop_connection"]=check_joint(engine,job,images,authored,
+                                                    conflict=separated(checks["scene_causality"][1]))
     if "performance" in fields:
         # Check the visible cue independently of the planner's interpretation or the later reveal.
         observed=str(obs.get("performance") or "").strip()
@@ -194,13 +205,71 @@ def inspect(engine,job,images,spec,temporal):
     return checks
 
 
+def check_joint(engine,job,images,authored,*,conflict=False):
+    """Separate what the script requires from what the metal or other parts actually touch."""
+    prompt=("Trace the joint between a prop and its end fitting in the candidate. Describe the visible "
+            "path between the two pieces before classifying it. For a chain and ring, start at the ring. "
+            "Follow its short links to the LONG run. A link on the ring alone is insufficient. Name any "
+            "visible ground between them. Ignore support by ground or post. 'joined' requires a visible "
+            "physical join, 'gap' means there is clear space, 'obscured' means you cannot tell. "
+            "Then state the required relationship from the direction. A tether ending in a loose ring "
+            "has a ring attached to the tether even when no animal is present. A deliberately detached "
+            "fitting is separate. Do not infer physical contact from the direction. Direction: "+authored)
+    fields=dict(trace={"type":"string","minLength":8,"maxLength":300},
+                observed=choice("joined","gap","obscured"),required=choice("joined","separate","unspecified"))
+    obs=engine.survey_opening(job,prompt,frame_review.obj(fields),images)
+    trace=str(obs.get("trace") or "").strip()
+    actual,wanted=obs.get("observed"),obs.get("required")
+    # A user-marked fitting can be small in the full frame. Check the same pixels
+    # separately, without supplying the script or earlier verdict to the observer.
+    region=images[0][1].get("joint_region") if len(images)==1 else None
+    if region:
+        import io
+        from PIL import Image
+        from . import media
+        with Image.open(media.verify(images[0][1])) as picture:
+            x,y,r,b=region
+            if not (0<=x<r<=picture.width and 0<=y<b<=picture.height):
+                raise ValueError("Joint review region outside candidate.")
+            data=io.BytesIO()
+            picture.crop(region).save(data,format="PNG")
+        detail=media.save_bytes(engine.directory(job),data.getvalue(),".png","joint.png")
+        question=("Examine this magnified detail alone. Starting at the circular fitting, trace any short "
+                  "attached hardware up to the long run of links. Is there bare ground separating the "
+                  "metal groups? Describe the ground or the exact physical junction. Ignore gaps INSIDE "
+                  "links. Choose gap for separate metal groups, joined for interlocking pieces, obscured "
+                  "for an offscreen or ambiguous contact.")
+        fields=frame_review.obj(dict(trace=fields["trace"],observed=fields["observed"]))
+        close=engine.survey_opening(job,question,fields,[("Detail of the same candidate",detail)])
+        trace=str(close.get("trace") or "").strip()
+        actual=close.get("observed")
+    verdict="uncertain"
+    if len(trace)>=8 and actual in ("joined","gap") and wanted in ("joined","separate","unspecified"):
+        # A second assertion of contact cannot erase an unresolved observation of a gap.
+        if actual=="joined" and (separated(trace) or conflict):
+            verdict="uncertain"
+        elif wanted=="unspecified":
+            verdict="pass"
+        else:
+            verdict="pass" if (actual=="joined") == (wanted=="joined") else "fail"
+    return verdict,f"{trace} Observed {actual}, directed {wanted}.",(
+        "Correct only the junction between the fitting and the main prop. Preserve the surrounding frame.")
+
+
+def separated(text):
+    text=re.sub(r"\b(?:no (?:visible )?gap between|not (?:detached|disconnected|separate) from)\b","",text,flags=re.I)
+    return bool(re.search(r"\b(?:detached from|disconnected from|separate (?:object|from)|not (?:physically )?"
+                          r"(?:connected|attached|linked)|gap between|no (?:visible )?connection)\b|"
+                          r"未连接|没有连接|分离|断开",text,re.I))
+
+
 def confirm(engine,job,images,authored,problems,detail,temporal):
     """An exception needs the specific effect, origin and phase in the actual direction."""
     schema=frame_review.obj(dict(observation={"type":"string","minLength":6,"maxLength":250},
                                  verdict=choice("ordinary","scripted","unexplained"),
                                  quote={"type":"string","maxLength":180}))
     prompt=("Independently inspect the "+("ordered clip samples" if temporal else "opening still")+
-            ". Trace the actual origin, physical connection and result. Check ALL concerns "+str(problems)+
+            ". Trace the actual origin, physical connection and result. Judge ONLY these concerns "+str(problems)+
             ". First observation may be wrong: "+detail+
             " Use ordinary only if you can identify a credible natural cause that resolves every concern. "
             "Use scripted only if the direction explicitly calls for this exact effect from that source at this time. "

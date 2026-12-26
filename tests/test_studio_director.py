@@ -192,12 +192,33 @@ class DirectorTests(unittest.TestCase):
             self.assertNotRegex(s["motion_prompt"],"observer|walking|person|people|走两步|呼吸|第一人称")
             self.assertIn("墙脚的反光",s["motion_prompt"])
 
+    def test_sequential_cut_stops_on_disputed_pair_before_third_render(self):
+        shots=self.studio.initialize_shots(shot_plan(False)["shots"])
+        shots[-1]["relation"]="new_scene"
+        self.store.update(self.pid,2,lambda p:p.update(shots=shots))
+        self.engine.review_cut=True
+        with patch.object(director.edit_continuity,"review",side_effect=[
+            dict(decision="uncertain",connection="Unclear angle",correction=""),
+            dict(decision="repair_entry",connection="Axis changed",correction="Reverse angle")
+        ]) as review:
+            blocked=self.run_job()
+            self.assertEqual(review.call_count,2)
+            self.assertTrue(review.call_args.kwargs["second_look"])
+        self.assertEqual(blocked["issue"]["id"],"shot_1")
+        self.assertTrue(blocked["edits"]["shot_1"]["held"])
+        self.assertEqual([c["shot"]["id"] for c in self.engine.video_calls],["shot_1","shot_2"])
+        with patch.object(director.edit_continuity,"review") as review:
+            same=self.run_job(resume=blocked["job"])
+            review.assert_not_called()
+        self.assertEqual(same["issue"]["id"],"shot_1")
+        self.assertEqual(len(self.engine.video_calls),2)
+
     def test_failed_scene_waits_while_independent_scene_runs_then_recovers(self):
         shots=self.studio.initialize_shots(shot_plan(False)["shots"])
         shots[-1]["relation"]="new_scene"
         self.store.update(self.pid,2,lambda p:p.update(shots=shots))
         self.engine.review_decisions.extend(["pass","action","action","action","pass","pass","pass"])
-        film=self.run_job()
+        film=self.run_job(sequence_size=0)
         self.assertEqual([c["shot"]["id"] for c in self.engine.video_calls],
                          ["shot_1","shot_1","shot_1","shot_3","shot_1","shot_2"])
         self.assertTrue(self.engine.video_calls[-1]["previous"])

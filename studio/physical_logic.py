@@ -105,6 +105,7 @@ def resolve(shot, assets, scene):
     actors = {k:assets[k]["name"] for k in cast if k in assets and assets[k].get("form")!="shadow"}
     props = {k:a for k,a in assets.items() if a["kind"]=="prop"}
     rules, worn = {}, {}
+    tether = tether_rule(image+" "+action,assets,actors)
     for key, asset in props.items():
         name = asset["name"]
         def relevant(text):
@@ -124,6 +125,11 @@ def resolve(shot, assets, scene):
             if len(matches)==1:
                 return matches[0]
             return next(iter(actors)) if len(actors)==1 else ""
+        # A tether lifting under tension is not a hand pickup by its wearer.
+        handling_beat=re.sub(r"\b(?:head|ears?|tail|neck|body|gaze|posture)\s+(?:is\s+)?held\b","",beat,flags=re.I)
+        if (tether and name==tether["name"] and not (start or end or grip(handling_beat))
+                and not re.search(r"\bpicks? up\b|拿起|捡起|撿起|拾起|抓起",beat,re.I)):
+            continue
         transition = "hold"
         if not (start or end) and worn_accessory(name," ".join((image,action,source,design))) and not transfer(beat):
             worn[key]={"name":name,"wearer":owner(design) or owner(opening) or owner(beat)}
@@ -171,7 +177,6 @@ def resolve(shot, assets, scene):
     door = bool(re.search(r"门|門|\bdoor\b",image+action,re.I) and re.search(
         r"(?:门|門).{0,5}(?:推开|打开|開|开)|推[开開]?[门門]|(?:opens?|push(?:es|ing)?).{0,18}\bdoor\b|"
         r"\bpress(?:es|ing)?\b.{0,20}\bdoor\b.{0,18}\b(?:inwards?|open|outwards?)\b",action,re.I))
-    tether = tether_rule(image+" "+action,assets,actors)
     if not rules and not stop and not door and not tether and not worn:
         return {}
     plan = {"props":rules,"actors":actors,"stop":stop,"door":door}
@@ -386,6 +391,7 @@ def survey(plan, count, temporal):
         question = (question if targets or plan.get("worn") or plan.get("door") or plan.get("wall") or plan.get("stop") else "")
         question += (" Trace the chain or leash in each candidate separately. Name the visible fastener at the animal, "
                      "follow every link across the gap and locate the final link and its support. Give both screen positions. "
+                     "A hanging span fastened at both ends is supported, even above ground. Floating means detached. "
                      "A line crossing a post or trailing offscreen is not attached. Use offscreen if it leaves the frame. "
                      "Only report a post if you see the junction. Use left_post or right_post for a clearly sided anchor. "
                      "Report whether the same anchor stays fixed and whether the span pulls taut during the action. ")
@@ -395,6 +401,44 @@ def survey(plan, count, temporal):
                        "pulled toward the anchor is strained. Describe the shape in frame_1 evidence. "
                        "Judge opening_curve independently of later movement.")
     return question, obj(fields)
+
+
+def recheck_tether(engine,job,images,plan,report):
+    """Reassess the tether alone. A freely hanging span is supported at its ends."""
+    if not plan.get("tether") or len(images)!=1:
+        return None
+    from . import frame_review
+    enum=lambda *v: {"type":"string","enum":[*v,"unclear"]}
+    text={"type":"string","minLength":8,"maxLength":210}
+    fields=frame_review.obj(dict(collar_detail=text,near=enum("fastened","loose","hidden"),
+        post_detail=text,far=enum("left_post","right_post","fixed_post","other","free","offscreen"),
+        span_detail=text,span=enum("continuous","gap","floating","hidden"),
+        curve_detail=text,curve=enum("slack","straight","strained")))
+    question=("Inspect only the animal tether in this opening still. Trace from collar fastener to post. "
+              "Choose fastened if a link visibly joins the collar ring, left_post or right_post by which side "
+              "of the image the fastening is on, continuous for an unbroken series of links between both. "
+              "Name the visible link and contact at each end and identify the side of the post. "
+              "Loose means unfastened at the collar, not slack. A hanging chain secured at both ends is "
+              "supported even above ground. Floating means a detached section with no physical support. "
+              "Trace any apparent intersection with a leg. Visible links passing in FRONT of fur are ordinary "
+              "occlusion. A visible break is a gap. Describe the low point relative to both endpoints. "
+              "Slack requires a clear hanging curve with room to step. A straight diagonal is straight. "
+              "Use strained for a pulled neck. Use unclear for any unverified feature.")
+    obs=engine.survey_opening(job,question,fields,images)
+    if any(len(str(obs.get(k+"_detail") or "").strip())<8 for k in ("collar","post","span","curve")):
+        return None
+    sample={k:obs.get(k) for k in ("near","span","far")}
+    sample["evidence"]=" ".join(obs[k+"_detail"] for k in ("collar","post","span","curve"))
+    # An inconclusive answer about a different endpoint does not erase a
+    # documented contact. Never replace a new gap, loose link or hidden end.
+    prior=(report.get("tether") or {}).get("frame_1") or {}
+    if isinstance(prior,dict) and len(str(prior.get("evidence") or "").strip())>=8:
+        retained=[k for k in ("near","far","span") if sample[k]=="unclear"
+                  and prior.get(k) not in (None,"unclear","hidden")]
+        if retained:
+            sample.update({k:prior[k] for k in retained})
+            sample["evidence"]+=" Prior observation ("+", ".join(retained)+"): "+prior["evidence"]
+    return {**report,"tether":{"frame_1":sample},"opening_curve":obs.get("curve")}
 
 
 def verify(plan, report, count, temporal):

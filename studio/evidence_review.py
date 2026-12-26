@@ -22,11 +22,45 @@ def _record(result,key,before,after):
     result.setdefault("evidence_rechecks",[]).append(dict(subject=key,first=before,second=after))
 
 
-def group(engine,job,images,description,values,findings,evidence,checks):
+def group(engine,job,images,description,values,findings,evidence,checks,animal_views=()):
     """Use a different structured question and fresh visual evidence, with the same references."""
     if not hasattr(type(engine),"survey_opening"):
         return
     disputed=[k for k in checks if conflict(values[k],findings.get(k) or (evidence if values[k]=="fail" else ""))]
+    animals=description.get("required_animals") or []
+    animal_only=len(animals)==1 and not description.get("required_people")
+    if (animal_only and "animal_match" in checks and
+            any(values.get(k) in ("fail","uncertain") for k in ("identity","animal_match"))):
+        refs=animal_views or [(k,v) for k,v in images if k.startswith("Bible reference for "+animals[0]+" · ")]
+        candidate=[(k,v) for k,v in images if k=="Candidate image"]
+        if refs and candidate:
+            sentence={"type":"string","minLength":24,"maxLength":180}
+            schema=frame_review.obj(dict(reference_features=sentence,
+                candidate_features=sentence,comparison=sentence,
+                identity={"type":"string","enum":["same","different","unclear"]}))
+            obs=engine.survey_opening(job,
+                "All A pictures are approved views of one animal. B is the film still. Compare the same anatomical side "
+                "when the animal faces opposite directions. In reference_features describe A's coat, muzzle and each ear. "
+                "In candidate_features describe B's coat, muzzle and ears. In comparison describe any visible differences. "
+                "Compare breed, base coat under comparable lighting, muzzle pattern, ear shape and build. "
+                "A turned or hidden tail, expression and warm highlights are not identity changes. "
+                "Use different for a visible incompatible trait, same for matching distinctive features, "
+                "unclear for insufficient evidence. Name the decisive traits in comparison.",schema,[(f"A{i+1}",r) for i,(_,r) in enumerate(refs)]+[("B",candidate[0][1])])
+            traits=[str(obs.get(k) or "").strip() for k in ("reference_features","candidate_features","comparison")]
+            detail=" ".join(traits)
+            verdict={"same":"pass","different":"fail"}.get(obs.get("identity"),"uncertain")
+            if any(len(x)<16 for x in traits) or conflict(verdict,detail):
+                verdict="uncertain"
+            original={k:dict(verdict=values[k],detail=findings.get(k) or evidence) for k in ("identity","animal_match")}
+            for k in original:
+                values[k]=verdict
+                findings[k]=detail
+            return [dict(subject="animal",first=original,second=obs)]+(_group(engine,job,images,description,values,findings,evidence,
+                [k for k in disputed if k not in original]) or [])
+    return _group(engine,job,images,description,values,findings,evidence,disputed)
+
+
+def _group(engine,job,images,description,values,findings,evidence,disputed):
     if not disputed:
         return
     schema=frame_review.obj({"detail":{"type":"string","minLength":6,"maxLength":220},

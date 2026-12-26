@@ -136,6 +136,48 @@ class SceneLogicTests(unittest.TestCase):
         self.assertNotIn("small ring",engine.calls[0][0])
         self.assertIn("small ring",engine.calls[1][0])
 
+    def test_plausible_label_cannot_clear_a_disconnected_fitting(self):
+        self.assertFalse(scene_logic.separated("There is no gap between them. It is not detached from the chain."))
+        obs=dict(self.normal,scale="plausible",scale_evidence="Links are smaller than the paving.",
+                 connection="plausible",connection_evidence="The ring is detached from the main chain.")
+        for observed,required,expected in (("gap","joined","fail"),("gap","separate","pass"),
+                                           ("obscured","joined","uncertain"),("joined","joined","uncertain")):
+            engine=Reviewer(obs,dict(trace=obs["connection_evidence"],observed=observed,required=required))
+            spec=dict(prop_scale=["tether"],authored_direction="Show the end fitting.")
+            checks=scene_logic.inspect(engine,{},[],spec,False)
+            self.assertEqual(checks["prop_connection"][0],expected)
+        engine=Reviewer(dict(obs,connection_evidence="The loop rests on paving."),
+                        dict(trace="An oval link passes through the ring.",observed="joined",required="joined"))
+        spec=dict(prop_scale=["chain"],authored_direction="The chain ends in a ring.")
+        self.assertEqual(scene_logic.inspect(engine,{},[],spec,False)["prop_connection"][0],"pass")
+
+    def test_joint_detail_resolves_contradiction_without_revealing_script(self):
+        from pathlib import Path
+        import tempfile
+        from PIL import Image
+        from studio import media
+        full=dict(trace="The link continues into the long chain.",observed="joined",required="joined")
+        direction="A tether ends in one collar ring."
+        self.assertEqual(scene_logic.check_joint(Reviewer(full),{},[],direction,conflict=True)[0],"uncertain")
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"frame.png"
+            Image.new("RGB",(100,60)).save(path)
+            frame=media.import_file(Path(tmp),str(path),"image")
+            frame["joint_region"]=[10,5,95,50]
+            engine=Reviewer(full,dict(trace="Bare ground separates the ring and chain.",observed="gap"))
+            engine.directory=lambda job:Path(tmp)
+            result=scene_logic.check_joint(engine,{},[("Candidate image",frame)],direction,conflict=True)
+            self.assertEqual(result[0],"fail")
+            prompt,items=engine.calls[1]
+            disputed=Reviewer(full,dict(trace=full["trace"],observed="joined"))
+            disputed.directory=engine.directory
+            result=scene_logic.check_joint(disputed,{},[("Candidate image",frame)],direction,conflict=True)
+            self.assertEqual(result[0],"uncertain")
+            self.assertNotIn(direction,prompt)
+            self.assertNotIn(full["trace"],prompt)
+            with Image.open(media.verify(items[0][1])) as detail:
+                self.assertEqual(detail.size,(85,45))
+
     def test_hair_and_costume_cannot_clear_a_conflicting_outline(self):
         obs=dict(hair="compatible",hair_evidence="Both have low ponytails.",
                  build="compatible",build_evidence="Similar narrow shoulders.",

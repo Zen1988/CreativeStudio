@@ -115,6 +115,16 @@ English projects show **Made with Creative Studio** and **Software by Zen CHAN**
 
 Use **Credit language** in Film director or Release quality gate to override Automatic. Automatic checks the declared project language, song alignment, then the script used in lyrics, dialogue, story or title. It recognizes Chinese, Japanese and Korean scripts and otherwise defaults to English. For languages sharing the Latin alphabet, select the language explicitly if the project has no language tag. Set `label_font` to a font supporting the chosen script. Clear the credit checkbox to omit the automatic overlay. Authored titles stay as written.
 
+### Sequential production
+
+New Director cuts default to groups of ten numbered shots. **Shots per group** sets the planning window. Extensions stay with their parent. The Director plans the outgoing cut into the next group and works on the earliest unfinished shot first. A value of 0 restores independent render batches. Existing saved cuts keep their prior mode unless changed on resume.
+
+For sequential production the Director checks the actual last two frames against the next proposed opening before rendering motion. Continuations use the original motion overlap. After motion review the Director checks the outgoing and incoming frames together before proceeding. Intentional changes of location, framing or light can motivate a cut. An unresolved boundary gets a second look on the saved pair. If it stays unresolved the Director reports the blocker and preserves later work. A render already submitted can finish its current step.
+
+For a failed camera approach to the same empty wall, the Director can also use the next approved clip’s first displayed frame as a soft LTX guide. This requires a planned match to that surface, a complete frame scan and a failed exit. The resulting cut still needs review.
+
+A disputed animal tether gets a separate check of the collar, span, post and slack. The Director can mask a straight span when the endpoints and clearance are verified. If the dog and setting match but a safe patch cannot be isolated, the Director retains the frame for review. A chain rising under tension does not imply a hand pickup.
+
 ### Director repair workflow
 
 The Director tries to keep a good composition. For example, if an actor looks at the camera during a handoff, the first repair can address the eyes. The next can separate the fingers from the cup. The Director reviews the whole frame after each change.
@@ -140,7 +150,7 @@ The Director reads the story and nearby beats when staging a shot. It records wh
 | An empty insert misses an inferred mark | Rechecks the visible action, camera, continuity and ending against the authored direction. A suggested distance or destination cannot add a new script requirement. |
 | A local defect in a generated opening | Selects one actor and one bounded region. SDXL can correct a face, eyes, hand or clothing. A gaze repair can use the matching portrait when pose, glasses and intended direction agree. |
 | A patch changes protected pixels or breaks a passing check | Keeps the prior image. A failed visual check can get one alternate seed from that source. Accepted areas stay protected during subsequent steps. Up to six separate regions can be repaired. |
-| The actor, mask or remaining defect cannot be resolved safely | Retains the composition for review. A held draft cannot advance to video. The Director can work on independent shots. |
+| The actor, mask or remaining defect cannot be resolved safely | Retains the composition for review. A held draft cannot advance to video. Independent work can continue when the group size is 0. |
 | The cast count, framing, layout or other structural checks fail | Allows a fresh composition and, when eligible, a different model. |
 | A complete video scan confirms a later defect | Tries an LTX continuation using the verified prefix. It checks the complete joined clip again. |
 

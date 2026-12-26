@@ -134,7 +134,8 @@ function takePlan(session,clip){
   if(clip.qwen_edit)rows.unshift(['Qwen Image Edit',clip.qwen_edit.model]);
   if(clip.repairing)rows.unshift(['SDXL repair pending',clip.repairing]);
   const patch=clip.local_repair;
-  if(patch)rows.unshift(['SDXL local repair',patch.name+' · '+patch.kind+(patch.portrait?' · portrait guided':'')]);
+  const composite=patch?.method==='guided_composite';
+  if(patch)rows.unshift([composite?'Local composite':'SDXL local repair',patch.name+' · '+patch.kind+(patch.portrait?' · portrait guided':'')]);
   if(clip.repair_history?.length>1)rows.unshift(['Repair sequence',clip.repair_history.map(p=>p.name+' · '+p.kind).join(' → ')]);
   if(flux){
     rows.unshift(['FLUX 3 · '+esc(flux.id),flux.unet_name+' · '+flux.steps+' steps · CFG '+flux.cfg],
@@ -152,7 +153,7 @@ function takePlan(session,clip){
     (clip.flux2_touch?'<details><summary>Exact FLUX 2 texture prompt</summary><pre>'+esc(clip.flux2_touch.prompt)+'</pre></details>':'')+
     (clip.qwen_edit?'<details><summary>Exact Qwen edit prompt</summary><pre>'+esc(clip.qwen_edit.prompt)+'</pre></details>':'')+
     (clip.evidence_rechecks?.length?'<details><summary>First and second observations</summary><pre>'+esc(JSON.stringify(clip.evidence_rechecks,null,2))+'</pre></details>':'')+
-    (patch?'<details><summary>SDXL repair prompt and failed checks</summary><pre>'+esc(patch.prompt+'\n'+Object.values(patch.failed||{}).join('\n'))+'</pre></details>':'');
+    (patch?'<details><summary>'+(composite?'Local repair details':'SDXL repair prompt and failed checks')+'</summary><pre>'+esc(patch.prompt+'\n'+Object.values(patch.failed||{}).join('\n'))+'</pre></details>':'');
 }
 function showBibleAddendum(book){
   const panel=$('#bibleAddendum');
@@ -234,9 +235,10 @@ function showScreening(p){
   const banner=`<div class="row"><strong>${status}</strong>
     <span>${esc(shotText(stage).replace(/take (\d+)\/(\d+)/,'take $1 of $2'))}</span>
     <span class="pill">${count}</span>${session.saved?'<span class="muted">Checkpoint saved</span>':''}</div>
+    ${session.sequence?`<p>Shots ${session.sequence.first}–${session.sequence.last} · In sequence · ${esc(shotLabel(session.sequence.active))}</p>`:''}
     ${session.batch?.length?'<p class="muted">'+session.batch.map(t=>esc(shotLabel(t.id)+(t.repair?' repair':'')+' · '+t.phase)).join(' &nbsp; / &nbsp; ')+'</p>':''}
     ${Object.entries(session.face_flags||{}).map(([id,reason])=>'<details><summary>'+esc(shotLabel(id))+' · Check opening face · clip retained</summary>'+esc(reason)+'</details>').join('')}
-    ${session.deferred?.length?'<p>'+esc(session.deferred.map(shotLabel).join(', '))+' · '+(session.status==='running'?'Set aside for repair. Independent scenes can continue.':'Still needs repair.')+'</p>':''}
+    ${session.deferred?.length?'<p>'+esc(session.deferred.map(shotLabel).join(', '))+' · '+(session.status==='running'&&!session.sequence?'Set aside for repair. Independent scenes can continue.':'Still needs repair.')+'</p>':''}
     ${!p.paused&&session.status==='running'&&['repair','uncertain'].includes(session.clips.filter(r=>!r.earlier).at(-1)?.decision)?'<p>Director is handling the rejected take. No action needed.</p>':''}
     ${interrupted?`<p>${esc(session.error?.startsWith('Submission has no queue')?'ComfyUI lost this render. Studio will check for an existing result before retrying the same take.':session.error)}</p>
       ${button('resume_director','Resume saved take',session.id,'class="primary"')}` : ''}`;
@@ -295,7 +297,7 @@ function showScreening(p){
       if(r.kind==='image'&&r.original_image){
         player.innerHTML=image({path:show?r.original_image:r.path});
         panel.preview=show;
-        preview.textContent=r.local_repair?(show?'Back to SDXL repair':'Compare before repair'):
+        preview.textContent=r.local_repair?(show?(r.local_repair.method==='guided_composite'?'Back to local repair':'Back to SDXL repair'):'Compare before repair'):
           show?'Back to Qwen edit':r.flux2_touch?'Compare FLUX 2 texture':'Compare FLUX original';
         return;
       }
@@ -401,7 +403,7 @@ function directorPanel(p){
   const published=Object.values(p.assets).filter(a=>a.approved).length;
   let html=`<section class="director"><div class="row"><h2>Film director</h2><span class="pill">${published} published bibles</span>
     ${rows.length?`<span>${rows.length} shots</span>`:''}${seconds?`<span>${seconds.toFixed(1)} s</span>`:''}</div>
-    <p class="muted">The director checks frames and clips, changes the approach on retries and returns to difficult shots after independent scenes. Only reviewed clips enter the cut.</p>
+    <p class="muted">The director checks openings, motion and cuts. Sequential groups stop at an unresolved shot and keep later work for review.</p>
     <div id="directorProgress" role="status"></div>`;
   if(!session&&rows.length&&rows.every(r=>r.directed_action)&&p.song_timing_current)html+=musicSequence(rows);
   if(p.opening?.length&&!session){
@@ -431,6 +433,8 @@ function directorPanel(p){
       <p id="screeningEvidence"></p><p class="muted" id="screeningCorrection"></p><div id="screeningReferences"></div></div></div></div>`;
     if(active&&session.status!=='failed')return html+'</section>';
   }
+  html+=`<label>Shots per group<input id="sequenceSize" type="number" min="0" max="1000" step="1" value="${Number(cut?.sequence_size??10)}"></label>
+    <p class="muted">Finish each shot and check the cut before continuing. Extensions stay with the original shot. Set 0 to render independent batches.</p>`;
   html+=softwareCreditFields('director',cut);
   if(cut){
     if(cut.plan_adaptations?.length)html+=`<details><summary>Director plan refinements · ${cut.plan_adaptations.length}</summary>${cut.plan_adaptations.map(item=>{const {src,targets}=adaptationLabels(item);return `<p><b>${esc(item.kind==='split'?`Split ${src} → ${targets}`:`Enriched ${src}`)}</b><br>${esc(item.diagnosis||item.reason)}</p>`;}).join('')}</details>`;
@@ -965,6 +969,7 @@ document.addEventListener('click',async event=>{
     if(b.dataset.resume)extra={resume:renderedProject.director.job,notes:$('#takeNotes').value,retake:$('#retake')?.value,model:$('.director [data-model]')?.value};
   }
   if(action==='direct'||action==='export'){
+    if(action==='direct')extra.sequence_size=Number($('#sequenceSize')?.value??10);
     const prefix=action==='direct'?'director':'release';
     extra.studio_credit=$('#'+prefix+'Credit')?.checked!==false;
     extra.credit_language=$('#'+prefix+'CreditLanguage')?.value||'auto';
