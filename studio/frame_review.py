@@ -328,6 +328,11 @@ def evaluate(scan,reply,prompt):
                 anchors = {"left_post","right_post","fixed_post"} if tether["side"]=="fixed" else {tether["side"]+"_post"}
                 if row["clasp"]!="fastened" or row["span"]!="continuous" or row["anchor"] not in anchors:
                     reasons.append(f"tether {row['clasp']}, {row['span']}, {row['anchor']}")
+                    # An unreadable link blocks motion approval, but does not prove
+                    # that a separately inspected opening has a broken tether.
+                    uncertain_grips+=int(row["clasp"] in {"fastened","unclear"}
+                                         and row["span"] in {"continuous","unclear"}
+                                         and row["anchor"] in anchors|{"unclear"})
                 elif grips.setdefault("anchor",row["anchor"])!=row["anchor"]:
                     reasons.append("tether switched anchors")
             for key,rule in plan.get("props",{}).items():

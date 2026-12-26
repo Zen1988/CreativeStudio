@@ -93,6 +93,27 @@ class FrameTests(unittest.TestCase):
         answer["windows"][1]["frames"]["9"]["span"]="continuous"
         self.assertFalse(review.evaluate(scan,answer,"p")["flagged"])
 
+    def test_unclear_tether_blocks_clip_without_discarding_approved_still(self):
+        scan=candidate({"tether":{"side":"right","name":"chain","taut":True}})
+        def change(rows):
+            for row in rows.values():
+                row["anchor"]="right_post"
+            rows["1"].update(clasp="unclear",span="unclear",anchor="unclear")
+        answer=packet(scan,change)
+        result=review.evaluate(scan,answer,"p")
+        self.assertEqual(result["flagged"],[1])
+        checks=review.failure(result)["checks"]
+        self.assertEqual(checks["physical_contact"],"uncertain")
+        self.assertNotIn("opening_contact",checks)
+        answer["windows"][1]["frames"]["9"]["span"]="gap"
+        result=review.evaluate(scan,answer,"p")
+        self.assertIn("Frame 9/",result["evidence"])
+        self.assertFalse(result["opening_fault"])
+        for key,value in (("clasp","absent"),("anchor","left_post"),("span","gap"),("issue","disconnected")):
+            answer=packet(scan,change)
+            answer["windows"][0]["frames"]["1"][key]=value
+            self.assertTrue(review.evaluate(scan,answer,"p")["opening_fault"])
+
     def test_umbrella_appears_halfway_or_changes_hand(self):
         prop=dict(mode="hold",name="umbrella",first="left_hand",last="left_hand",holder="a",canopy=True)
         scan=candidate(dict(props={"p":prop},actors={"a":"Actor"}),16)

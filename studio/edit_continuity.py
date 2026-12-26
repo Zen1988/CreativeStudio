@@ -653,6 +653,13 @@ def opening_match(engine,job,state,index):
     left,right=state["shots"][index-1:index+1]
     old=state["takes"][left["id"]]["video"]
     new=state["takes"][right["id"]]["image"]
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    cue=join.get("bridge","") if join.get("next")==right["id"] else ""
+    echo=""
+    if cue and join.get("mode")=="visual_echo" and kind(left,right)=="scene change":
+        echo=(" Different locations are intentional. Judge the recurring visual cue across two distinct sets. "
+              "Do not require the same buildings or fixtures. Identify what carries over visibly. "
+              "If the planned cue is absent or contradicted, report the mismatch. Cue: "+cue[:360])
     a,b=overlap.pair(engine,old,engine.directory(job),True)
     prompt=("A1 and A2 are the last two displayed frames of the outgoing clip. B is the proposed opening "
             "still. Describe concrete evidence on each side. Judge this "+kind(left,right)+
@@ -661,14 +668,12 @@ def opening_match(engine,job,state,index):
             "finish in the opening frame. Use conflict only for a specific visible mismatch. "
             "Outgoing action: "+left["motion_prompt"][:480]+
             " Incoming framing: "+right["image_prompt"][:480]+
-            " Planned connection: "+boundary_cues(state,index)[0][:350])
+            " Planned connection: "+boundary_cues(state,index)[0][:350]+echo)
     schema=frame_review.obj(dict(exit={"type":"string","minLength":6,"maxLength":220},
                                  entry={"type":"string","minLength":6,"maxLength":220},
                                  status={"type":"string","enum":["consistent","conflict","unclear"]}))
     result=engine.survey_opening(job,prompt,schema,[("A1",a),("A2",b),("B",new)])
     if not entry_evidence(result):
-        join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
-        cue=join.get("bridge","") if join.get("next")==right["id"] else ""
         text={"type":"string","minLength":16,"maxLength":210}
         fields=frame_review.obj(dict(outgoing_detail=text,incoming_detail=text,connection=text,
                                      status=schema["properties"]["status"]))
@@ -679,7 +684,7 @@ def opening_match(engine,job,state,index):
                "direction and physical state are credible across the cut. For the same view require matching "
                "landmarks and motion. Use consistent for a supported cut, conflict for a visible contradiction "
                "and unclear for insufficient evidence. Type: "+kind(left,right)+". Planned cue: "+cue[:360]+
-               " Outgoing: "+left["motion_prompt"][:430]+" Opening: "+right["image_prompt"][:400])
+               " Outgoing: "+left["motion_prompt"][:430]+" Opening: "+right["image_prompt"][:400]+echo)
         second=engine.survey_opening(job,retry,fields,[("Previous penultimate frame",a),
                         ("Previous last frame",b),("Proposed next opening",new)])
         result=dict(exit=second.get("outgoing_detail",""),entry=second.get("incoming_detail",""),

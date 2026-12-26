@@ -121,6 +121,23 @@ class SequenceTests(unittest.TestCase):
         with patch.object(edit_continuity.overlap,"pair",return_value=["frame1","frame2"]):
             self.assertEqual(edit_continuity.opening_match(engine,{},self.state,1)["status"],"unclear")
 
+    def test_visual_echo_across_locations_checks_the_cue_on_both_reads(self):
+        self.takes["shot_001"]=dict(video=dict(sha256="a"))
+        self.takes["shot_001_ext1"]=dict(image=dict(sha256="b"))
+        self.state["production_bible"]=dict(joins=dict(shot_001=dict(
+            mode="visual_echo",next="shot_001_ext1",bridge="Amber pools of light on the right")))
+        engine=Mock()
+        for relation in ("new_scene","continue"):
+            self.shots[1]["relation"]=relation
+            engine.survey_opening.reset_mock()
+            engine.survey_opening.side_effect=[{},dict(outgoing_detail="Warm light on the right.",
+                incoming_detail="The window is dark.",connection="No light carries across.",status="conflict")]
+            with patch.object(edit_continuity.overlap,"pair",return_value=["frame1","frame2"]):
+                checked=edit_continuity.opening_match(engine,{},self.state,1)
+            self.assertEqual(checked["status"],"conflict")
+            for call in engine.survey_opening.call_args_list:
+                self.assertEqual("Different locations are intentional" in call.args[1],relation=="new_scene")
+
     def test_actual_final_frames_are_used_for_the_opening(self):
         self.takes["shot_001"]=dict(video=dict(sha256="a"))
         self.takes["shot_001_ext1"]=dict(image=dict(sha256="b"))
