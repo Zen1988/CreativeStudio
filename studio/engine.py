@@ -901,6 +901,7 @@ class LiveEngine:
                 "lip_sync": "not automatically verified"}
 
     def export(self, job: dict, clips: list, music: str = "") -> dict:
+        from . import typography
         directory = self.directory(job)
         listing = directory / "clips.txt"
         # All paths come from studio-managed media, but escape FFmpeg concat syntax.
@@ -908,8 +909,30 @@ class LiveEngine:
         atomic_write_text(str(listing), text)
         target = directory / "film.mp4"
         command = [self.ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing)]
+        payload=job.get("payload",{})
+        options=payload.get("options",{})
+        snapshot=payload.get("snapshot",{})
+        language=typography.credit_language({**snapshot,"shots":job.get("film_shots",snapshot.get("shots",[]))},
+                                             options.get("credit_language","auto"))
+        credit=typography.studio_credit(job.get("film_seconds",0),job.get("film_titles",[]),
+                                        options.get("studio_credit",True),language)
         if music:
-            command += ["-i", music, "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+            command += ["-i",music]
+        if credit:
+            video=next(s for s in media.probe(clips[0],self.ffprobe)["streams"] if s["codec_type"]=="video")
+            layer=directory/"studio_credit.png"
+            typography.studio_layer(layer,video["width"],video["height"],getattr(self,"config",{}),credit["text"])
+            label=2 if music else 1
+            # Concat may offset the picture by AAC priming on the discarded clip audio.
+            video_input="[0:v:0]setpts=PTS-STARTPTS[base];[base]" if music else "[0:v:0]"
+            overlay=(f"{video_input}[{label}:v:0]overlay=x=W-w-W*0.035:y=H-h-H*0.05:"
+                     f"enable='gte(t,{credit['start']})*lt(t,{credit['end']})'[credited]")
+            command += ["-i",str(layer),"-filter_complex",overlay,"-map","[credited]"]
+        else:
+            command += ["-map","0:v:0"]
+            if music:
+                command += ["-vf","setpts=PTS-STARTPTS"]
+        command += ["-map","1:a:0","-shortest"] if music else ["-map","0:a:0?"]
         command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(target)]
         media.run(command, timeout=600)
-        return {"path": str(target)}
+        return {"path":str(target),"studio_credit":credit}

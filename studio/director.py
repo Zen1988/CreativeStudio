@@ -110,6 +110,9 @@ def queue(studio, project, data):
         if data.get("model"):
             family = current["issue"]["family"]
             options["switch"] = {family: select_model(studio.engine, family, data["model"])}
+    prior=(current or {}) if data.get("resume") else {}
+    options["studio_credit"]=data.get("studio_credit",prior.get("studio_credit",True)) is not False
+    options["credit_language"]=data.get("credit_language",prior.get("credit_language","auto"))
     snapshot = {k:v for k,v in project.items() if k != "director"}
     return studio.store.enqueue(project["id"], "direct", {"snapshot":snapshot, "basis":fingerprint,
                                                          "target":"", "options":options})
@@ -942,6 +945,8 @@ def run(studio, job):
 
     def summary(message):
         return {"basis":job["payload"]["basis"], "job":job["id"], "message":message,
+                "studio_credit":job["payload"]["options"].get("studio_credit",True),
+                "credit_language":job["payload"]["options"].get("credit_language","auto"),
                 "brief":state["brief"], "direction":state.get("direction"), "completed":completed,
                 "total":total, "models":state["models"], "reviews":state["reviews"], "edits":state.get("edits",{}),
                 "observations":state.get("observations",{}),"production_bible":state.get("production_bible",{}),
@@ -1728,7 +1733,8 @@ def run(studio, job):
                          "summary":beat.get("summary",shot["motion_prompt"])})
         elapsed += shot["duration"]
     music = media.verify(project["music"]["prepared"]) if project["mode"]=="music" else ""
-    output = engine.export(job, clips, music)
+    output = engine.export({**job,"film_seconds":elapsed,"film_titles":state.get("titles",[]),
+                            "film_shots":state["shots"]}, clips, music)
     ost_cues = []
     if project["mode"] in {"dialogue", "silent"} and project.get("ost_palette") and hasattr(engine, "ffmpeg"):
         ost_cues = ost_score.map_shots_to_cues(state["shots"], state.get("rows") or [], project["ost_palette"])

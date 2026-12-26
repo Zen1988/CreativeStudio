@@ -16,6 +16,14 @@ p.trainer_status={ready:true,default_family:'flux3'};
 context.projectFixture=p;
 vm.runInContext('draw(projectFixture)',context);
 const html=get('#production').innerHTML;
+for(const prefix of ['director','release']){
+  assert(html.includes(`id="${prefix}Credit" checked`));
+  assert(html.includes(`id="${prefix}CreditLanguage"`));
+}
+assert(html.includes('Zen CHAN'));
+const custom=vm.runInContext("softwareCreditFields('director',{studio_credit:false,credit_language:'en'})",context);
+assert(custom.includes('value="en" selected'));
+assert(!custom.includes('id="directorCredit" checked'));
 assert(html.includes('data-action="save_lora_dataset"'));
 assert(html.includes('data-action="train_lora"'));
 assert(html.includes('value="flux3" selected'));

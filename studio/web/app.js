@@ -385,6 +385,13 @@ function musicSequence(rows){
       <div>${esc([...lyrics.values()].join(' / ')||'Instrumental')}</div></article>`).join('')}</div></details>
     <p>Direct and render full film uses this sequence. Individual clip approval is optional in director mode.</p></div>`;
 }
+function softwareCreditFields(prefix,cut){
+  const choices={auto:'Automatic',en:'English',zh:'简体中文','zh-hant':'繁體中文',ja:'日本語',ko:'한국어',ms:'Bahasa Melayu',id:'Bahasa Indonesia',fr:'Français',es:'Español',pt:'Português',de:'Deutsch'};
+  const options=Object.entries(choices).map(([code,label])=>`<option value="${code}" ${cut?.credit_language===code?'selected':''}>${label}</option>`).join('');
+  return `<div class="row"><label><input type="checkbox" id="${prefix}Credit" ${cut?.studio_credit===false?'':'checked'}>Credit Creative Studio and its developer Zen CHAN</label>
+    <label>Credit language<select id="${prefix}CreditLanguage">${options}</select></label></div>`;
+}
+
 function directorPanel(p){
   const session=p.screening;
   const active=session&&session.status!=='completed';
@@ -424,6 +431,7 @@ function directorPanel(p){
       <p id="screeningEvidence"></p><p class="muted" id="screeningCorrection"></p><div id="screeningReferences"></div></div></div></div>`;
     if(active&&session.status!=='failed')return html+'</section>';
   }
+  html+=softwareCreditFields('director',cut);
   if(cut){
     if(cut.plan_adaptations?.length)html+=`<details><summary>Director plan refinements · ${cut.plan_adaptations.length}</summary>${cut.plan_adaptations.map(item=>{const {src,targets}=adaptationLabels(item);return `<p><b>${esc(item.kind==='split'?`Split ${src} → ${targets}`:`Enriched ${src}`)}</b><br>${esc(item.diagnosis||item.reason)}</p>`;}).join('')}</details>`;
     if(Object.keys(cut.observations||{}).length)html+=`<details><summary>What the director saw in the references</summary>${Object.entries(cut.observations).map(([id,text])=>`<p><b>${esc(p.assets[id]?.name||id)}</b> · ${esc(text)}</p>`).join('')}</details>`;
@@ -724,7 +732,7 @@ function draw(p){
     if(s.accepted)out+='</details>';
   }
   const release=p.release_audit;
-  out+=`<section><h2>Release quality gate</h2><p>${release?.ready?'All clips have current recorded reviews. Ready to assemble.':`${release?.issues?.length??p.shots.length} clips need review or correction before release.`}</p><p class="muted">Generated does not mean quality approved. Reviews are tied to the exact file, prompts, keyframe and audio. Changes invalidate the review. An unavailable automatic reviewer is never counted as a pass.</p>${release?.issues?.length?`<details><summary>Release blockers</summary><ul>${release.issues.map(issue=>`<li>${esc(shotLabel(issue.shot_id))}: ${esc(issue.reason)}</li>`).join('')}</ul></details>`:''}${button('export','Export film & production manifest','',release?.ready?'':'disabled')}${p.export?`<video controls src="${esc(mediaUrl(p.export.path))}"></video><a href="${esc(mediaUrl(p.export.manifest_path))}">Production manifest</a>`:''}</section>`;
+  out+=`<section><h2>Release quality gate</h2><p>${release?.ready?'All clips have current recorded reviews. Ready to assemble.':`${release?.issues?.length??p.shots.length} clips need review or correction before release.`}</p><p class="muted">Generated does not mean quality approved. Reviews are tied to the exact file, prompts, keyframe and audio. Changes invalidate the review. An unavailable automatic reviewer is never counted as a pass.</p>${release?.issues?.length?`<details><summary>Release blockers</summary><ul>${release.issues.map(issue=>`<li>${esc(shotLabel(issue.shot_id))}: ${esc(issue.reason)}</li>`).join('')}</ul></details>`:''}${softwareCreditFields('release')}${button('export','Export film & production manifest','',release?.ready?'':'disabled')}${p.export?`<video controls src="${esc(mediaUrl(p.export.path))}"></video><a href="${esc(mediaUrl(p.export.manifest_path))}">Production manifest</a>`:''}</section>`;
   $('#production').innerHTML=out+'</details>';
   showScreening(p);
   const draft=sessionStorage.getItem('design-draft-'+current);
@@ -955,6 +963,11 @@ document.addEventListener('click',async event=>{
     extra={brief:$('#filmBrief').value,seconds:Number($('#filmSeconds')?.value||60),
       title_text:$('#titleText').value.trim(),title_start:Number($('#titleStart').value),title_end:Number($('#titleEnd').value),title_look:$('#titleLook').value};
     if(b.dataset.resume)extra={resume:renderedProject.director.job,notes:$('#takeNotes').value,retake:$('#retake')?.value,model:$('.director [data-model]')?.value};
+  }
+  if(action==='direct'||action==='export'){
+    const prefix=action==='direct'?'director':'release';
+    extra.studio_credit=$('#'+prefix+'Credit')?.checked!==false;
+    extra.credit_language=$('#'+prefix+'CreditLanguage')?.value||'auto';
   }
   if(action==='sign_off')extra.reviewed=$('#filmReviewed').checked;
   if(action==='import_training_image')extra.path=field('training_path');

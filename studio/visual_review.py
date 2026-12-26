@@ -126,7 +126,8 @@ def instructions(spec, temporal):
         rules["prop_scale"]=("Compare the same prop in use with the candidate. Cite a nearby physical scale cue "
             "in each view, accounting for lens, depth and crop. Check dimensions and construction, including "
             "link gauge against collar hardware, paving or bricks. Allow a closer view and scripted changes of "
-            "state. Reject an implausibly enlarged substitute or a closed coil hiding a required loose end. "
+            "state. Trace any required end fitting into the last link. Check that the end is in frame and "
+            "attached when directed. Reject an implausibly enlarged substitute or a closed coil hiding a required loose end. "
             "Do not import the earlier cast. If scale cannot be established, report uncertain.")
     if spec.get("rain_carry"):
         rules["weather_continuity"]=("Locate visible falling rain, splashes or runoff beyond any shelter. Check "
@@ -141,7 +142,7 @@ def instructions(spec, temporal):
             "Compare the role to the linked body reference by visible proportions, hair shape and "
             "silhouette through motion. Check wardrobe against the role reference separately. "
             "For resemblance only, name specific matching or conflicting visible cues in the linked reference, "
-            "such as where the hair is gathered, loose strands, the neck and shoulder line, and a scripted gesture. "
+            "including any comparable head and jaw contour, hair gathering, loose strands, neck and shoulder line. "
             "Generic labels like slender or long hair alone are insufficient. Never require the other person's face or exact identity. "
             "Respect the exact visibility policy and crop. Do not require hidden features, source clothing or accessories. "
             "Fail a clear substitution. Cite the visible matching or conflicting traits.")

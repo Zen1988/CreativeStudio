@@ -107,6 +107,14 @@ These are the filenames for the example configuration. Put them under the corres
 
 For **FLUX 3**, select `flux3-image-klein-int8-convrot.safetensors` with `qwen3vl_4b_bf16.safetensors` and the FLUX 2 VAE. The built-in video path supports the LTX 2.5 diffusion model with separate video and audio VAEs, two sampling passes and a 2× latent upscaler.
 
+### Automatic film credits
+
+Director cuts and manual film exports include a short two-line software credit by default. It appears in the lower right near the end, within the existing running time. It leaves the soundtrack, shot timing and the creator's own credits intact. Raw takes do not show final lettering. An authored title that already credits Creative Studio and Zen CHAN suppresses the extra overlay.
+
+English projects show **Made with Creative Studio** and **Software by Zen CHAN**. Simplified Chinese projects show **本片使用 Creative Studio 生成** and **软件开发：Zen CHAN**.
+
+Use **Credit language** in Film director or Release quality gate to override Automatic. Automatic checks the declared project language, song alignment, then the script used in lyrics, dialogue, story or title. It recognizes Chinese, Japanese and Korean scripts and otherwise defaults to English. For languages sharing the Latin alphabet, select the language explicitly if the project has no language tag. Set `label_font` to a font supporting the chosen script. Clear the credit checkbox to omit the automatic overlay. Authored titles stay as written.
+
 ### Director repair workflow
 
 The Director tries to keep a good composition. For example, if an actor looks at the camera during a handoff, the first repair can address the eyes. The next can separate the fingers from the cup. The Director reviews the whole frame after each change.
@@ -116,7 +124,7 @@ The Director reads the story and nearby beats when staging a shot. It records wh
 | What the Director finds | What it does |
 | --- | --- |
 | Verdict contradicts visible evidence | Requests an independent visual check. When the subject is unambiguous it compares a face crop with the approved portrait and checks gaze separately against the scene. Both observations remain available for review. |
-| A silhouette suggests a familiar performer | Compares the linked hair shape, posture and gesture. A disputed profile gets a separate check for facial detail inside the outline. A concealed rear view that turns into a readable profile triggers portrait comparison even if a prop also failed. |
+| A silhouette suggests a familiar performer | Compares the visible head and jaw contour, neck, shoulders, hair shape, posture and gesture with the linked performer. A matching ponytail alone cannot clear a conflicting profile. A disputed profile gets a separate check for facial detail inside the outline. A concealed rear view that turns into a readable profile triggers portrait comparison even if a prop also failed. |
 | A light, shadow or moving object lacks a cause | Traces its source, support and movement in the candidate alone. A second check allows credible natural causes or a specific scripted effect. Exposure requirements apply to the current shot, so a later insert may reveal more. |
 | Surroundings conflict with the action | Checks clearance, depth, scale, landmarks and background people across the frame. The clip scan also checks for brief collisions, duplication and sliding scenery. Intentional crops and shallow focus are valid. |
 | A look leads to a new angle | An eyeline match waits for the filmed look. The next camera shows what the observer sees. Review checks the sightline, nearby landmarks and light source through the cut. An ordered reaction needs visible evidence of the cue before the response. |

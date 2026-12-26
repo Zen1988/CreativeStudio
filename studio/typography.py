@@ -3,6 +3,92 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 
+STUDIO_CREDITS = {
+    "en": "Made with Creative Studio\nSoftware by Zen CHAN",
+    "zh": "本片使用 Creative Studio 生成\n软件开发：Zen CHAN",
+    "zh-hant": "本片使用 Creative Studio 生成\n軟體開發：Zen CHAN",
+    "ja": "Creative Studio で制作\nソフトウェア開発：Zen CHAN",
+    "ko": "Creative Studio로 제작\n소프트웨어 개발: Zen CHAN",
+    "ms": "Dihasilkan dengan Creative Studio\nPerisian oleh Zen CHAN",
+    "id": "Dibuat dengan Creative Studio\nPengembang perangkat lunak: Zen CHAN",
+    "fr": "Réalisé avec Creative Studio\nLogiciel développé par Zen CHAN",
+    "es": "Creado con Creative Studio\nSoftware desarrollado por Zen CHAN",
+    "pt": "Criado com Creative Studio\nSoftware desenvolvido por Zen CHAN",
+    "de": "Erstellt mit Creative Studio\nSoftware von Zen CHAN",
+}
+
+
+def credit_language(project, override="auto"):
+    """Prefer the declared language of the work. Render prompts are often translated."""
+    import re
+    music=(project.get("music") or {}) if project.get("mode")=="music" else {}
+    for label in (override,project.get("language"),(music.get("alignment") or {}).get("language")):
+        lang=str(label or "").strip().lower().replace("_","-")
+        if lang in ("","auto","unknown","und"):
+            continue
+        if lang.startswith(("zh-hant","zh-tw","zh-hk","zh-mo")):
+            return "zh-hant"
+        code={"english":"en","chinese":"zh","mandarin":"zh","中文":"zh"}.get(lang,lang.split("-")[0])
+        return code if code in STUDIO_CREDITS else "en"
+    dialogue=" ".join(str(line.get("text","")) for s in project.get("shots",[])
+                      for line in s.get("dialogue",[]) if isinstance(line,dict))
+    for source in (music.get("lyrics"),dialogue,project.get("story"),project.get("title")):
+        text=str(source or "")
+        if not any(c.isalpha() for c in text):
+            continue
+        if re.search("[ぁ-ヿ]",text):
+            return "ja"
+        if re.search("[가-힣]",text):
+            return "ko"
+        han=len(re.findall("[一-鿿]",text))
+        if han and han*3>=len(re.findall("[A-Za-z]",text)):
+            return "zh-hant" if re.search("[這個來說體見開發裡邊鏡臺點們過還從]",text) else "zh"
+        return "en"
+    return "en"
+
+
+def studio_credit(seconds, titles, enabled=True, language="en"):
+    """Reserve a quiet corner within the existing runtime, preferring the last open interval."""
+    if not enabled or seconds<=0:
+        return None
+    for cue in titles:
+        text="".join(cue.get("text","").casefold().split())
+        if "creativestudio" in text and "zenchan" in text:
+            return None
+    end=seconds-min(.5,seconds*.1)
+    gaps=[]
+    cursor=0.
+    for cue in sorted(titles,key=lambda c:c["start"]):
+        start=min(end,cue["start"])
+        if cursor<start:
+            gaps.append((cursor,start))
+        cursor=max(cursor,cue["end"])
+    if cursor<end:
+        gaps.append((cursor,end))
+    # If the entire timeline has centered lettering, keep the two-line credit in the corner.
+    lo,hi=max([gap for gap in gaps if gap[1]-gap[0]>=min(1.5,end)] or [(0.,end)],key=lambda g:(min(3,g[1]-g[0]),g[1]))
+    return dict(text=STUDIO_CREDITS[language],language=language,start=max(lo,hi-3),end=hi)
+
+
+def studio_layer(target,width,height,config,text):
+    """Render a small high-contrast signature independent of the calligraphy font."""
+    from . import platform_utils
+    font_path=platform_utils.resolve_font("sans",config)
+    try:
+        font=ImageFont.truetype(font_path,54)
+    except OSError:
+        if not text.isascii():
+            raise ValueError("Set label_font to a font supporting the software credit language.")
+        font=ImageFont.load_default()
+    bounds=ImageDraw.Draw(Image.new("L",(1,1))).multiline_textbbox((0,0),text,font=font,spacing=10,align="right")
+    canvas=Image.new("RGBA",(round(bounds[2]-bounds[0])+20,round(bounds[3]-bounds[1])+20))
+    ImageDraw.Draw(canvas).multiline_text((10-bounds[0],10-bounds[1]),text,font=font,fill="white",align="right",
+                        spacing=10,stroke_width=3,stroke_fill=(0,0,0,210))
+    ink=canvas.crop(canvas.getbbox())
+    ratio=min(width*.28/ink.width,height*.077/ink.height)
+    ink.resize((max(1,round(ink.width*ratio)),max(1,round(ink.height*ratio))),Image.Resampling.LANCZOS).save(target)
+
+
 def render_title(text, target, font_path, layout="horizontal"):
     if not Path(font_path).is_file():
         raise ValueError("Chinese calligraphy font was not found. Configure calligraphy_font in Studio settings.")

@@ -108,7 +108,7 @@ class SceneLogicTests(unittest.TestCase):
             reply=dict(path=path,evidence="Examined the gap between hand and table.")
             result=self.inspect(Reviewer(self.ray,dispute,reply))
             self.assertEqual(result["checks"]["scene_lighting"],status)
-        first=dict(hair="compatible",hair_evidence="Matching low tie.",build="conflict",
+        first=dict(outline="outside_view",hair="compatible",hair_evidence="Matching low tie.",build="conflict",
                    build_evidence="Shoulders look compact in the tighter crop.")
         for second,status in ((dict(first,build="compatible"),"pass"),(first,"fail"),({},"uncertain")):
             result=scene_logic.resemblance(Reviewer(first,second),{},("A",{}),[],dict(performers=["A"],
@@ -124,6 +124,29 @@ class SceneLogicTests(unittest.TestCase):
         self.assertEqual(self.inspect(Reviewer({},{},{},{}))["decision"],"uncertain")
         explained=dict(verdict="ordinary",observation="A rim of window light falls behind the cup.",quote="")
         self.assertEqual(self.inspect(Reviewer(dict(self.normal,origin="unclear"),explained))["decision"],"pass")
+
+    def test_support_is_not_proof_of_attachment(self):
+        obs=dict(self.normal,scale="plausible",scale_evidence="Links are smaller than the paving.",
+                 connection="disconnected",connection_evidence="The ring lies beside a separate chain.")
+        spec=dict(prop_scale=["tether"],authored_direction="One tether ends in a small ring.")
+        engine=Reviewer(obs,dict(self.unexpected,observation="The chain leaves the frame without reaching the ring."))
+        checks=scene_logic.inspect(engine,{},[],spec,False)
+        self.assertEqual(checks["scene_causality"][0],"fail")
+        self.assertEqual(checks["scene_surroundings"][0],"pass")
+        self.assertNotIn("small ring",engine.calls[0][0])
+        self.assertIn("small ring",engine.calls[1][0])
+
+    def test_hair_and_costume_cannot_clear_a_conflicting_outline(self):
+        obs=dict(hair="compatible",hair_evidence="Both have low ponytails.",
+                 build="compatible",build_evidence="Similar narrow shoulders.",
+                 outline_evidence="The long pointed chin in profile differs from the short round contour.")
+        for shape,expected in (("conflict","fail"),("outside_view","pass"),("unclear","uncertain")):
+            engine=Reviewer(dict(obs,outline=shape))
+            status,_,fix=scene_logic.resemblance(engine,{},("A",{}),[],
+                dict(performers=["A"],authored_direction="Hidden face."),False)
+            self.assertEqual(status,expected)
+            self.assertIn("jaw",fix)
+        self.assertTrue(local_repair.structural({"performer_match":"fail"}))
 
     def test_silhouette_has_its_own_reference_and_check(self):
         body=dict(role="full_body_back")

@@ -405,7 +405,7 @@ def finish(studio,job,image):
 
 
 STRUCTURAL={"cast","framing","screen_layout","setting","set_scale","relative_height","blocking","proportions","scene_surroundings",
-            "face_visibility","scripted_visibility","scene_lighting","scene_causality","silhouette_match",
+            "face_visibility","scripted_visibility","scene_lighting","scene_causality","silhouette_match","performer_match",
             "camera","edit_entry","opening_turn","build_match","prop_scale","weather_continuity"}
 HANDS={"opening_hand_scale","hand_and_limb_integrity","opening_contact","opening_grip"}
 MAX_STEPS=6

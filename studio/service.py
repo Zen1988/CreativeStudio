@@ -1120,7 +1120,8 @@ class Studio:
         if kind == "export":
             release_report=release_control.require_ready(project)
             music = media.verify(project["music"]["prepared"]) if project["mode"] == "music" else ""
-            result = self.engine.export(job, [media.verify(s["accepted"]) for s in project["shots"]], music)
+            seconds=sum(float(s["duration"]) for s in project["shots"])
+            result = self.engine.export({**job,"film_seconds":seconds}, [media.verify(s["accepted"]) for s in project["shots"]], music)
             ost_cues = []
             if project["mode"] in {"dialogue", "silent"} and project.get("ost_palette") and hasattr(self.engine, "ffmpeg"):
                 ost_cues = ost_score.map_shots_to_cues(project["shots"], project.get("storyline") or [], project["ost_palette"])

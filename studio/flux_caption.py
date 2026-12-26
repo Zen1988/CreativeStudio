@@ -14,7 +14,7 @@ def constraints(shot,assets,references):
         role=next((a for a in assets.values() if (a.get("performer") or {}).get("resemblance")
                    and ref in a["performer"]["images"]),None)
         if role and not owner:
-            labels.append(f"Reference {n}: {role['performer']['name']} supplies the hair outline, shoulders and build "
+            labels.append(f"Reference {n}: {role['performer']['name']} supplies the head and jaw contour, hair outline, neck, shoulders and build "
                           f"of {role['name']} only. Keep the scripted costume, pose and exposure. One performer.")
             locks.append(shot_conditioning.performer_cue(role))
         elif owner:

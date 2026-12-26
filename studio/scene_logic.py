@@ -114,6 +114,15 @@ def inspect(engine,job,images,spec,temporal):
         question+=("Compare the beginning, middle and end against a fixed background landmark. Report which object "
                    "moves with which effect, including a steady beam that follows fingers. Cite sample numbers. ")
     authored=spec["authored_direction"]
+    if spec.get("prop_scale"):
+        fields.update(scale_evidence=text,scale=choice("plausible","wrong_scale"),
+                      connection_evidence=text,connection=choice("plausible","disconnected","outside_view"))
+        question+=(" Inspect the recurring prop "+str(spec["prop_scale"])+". For scale_evidence identify a visible "
+                   "object at comparable depth and estimate relative sizes independently. If there is no scale cue, "
+                   "use unclear. For connection_evidence trace visible parts to BOTH endpoints. For a tether, "
+                   "identify where the last link actually goes, any separate ring and any end exiting the crop. "
+                   "A ring lying nearby does not establish attachment. Use outside_view if no joint is shown. "
+                   "Allow intentional separation. Ground support alone cannot establish a connection. ")
     if temporal and spec.get("visual_cue"):
         fields["performance"]=text
         question+=("Watch as a silent viewer. Describe the precise sequence of gestures, timing of contact, "
@@ -130,11 +139,11 @@ def inspect(engine,job,images,spec,temporal):
     obs=engine.survey_opening(job,question,frame_review.obj(fields),images)
     checks={}
     for name,parts,fix in (
-        ("scene_surroundings",(("space","space_evidence"),("background","background_evidence")),
+        ("scene_surroundings",(("space","space_evidence"),("background","background_evidence"),("scale","scale_evidence")),
          "Preserve the subject and camera. Correct the named spatial conflict or background discontinuity."),
         ("scene_lighting",(("origin","light_evidence"),("shadow","shadow_evidence"),("hands","shadow_evidence")),
          "Match the scripted light source. Keep spill, skin, cloth, room shadows and reflections consistent with it."),
-        ("scene_causality",(("interaction","interaction_evidence"),),
+        ("scene_causality",(("interaction","interaction_evidence"),("connection","connection_evidence")),
          "Restore continuous support, contact and a visible cause for the action. Preserve the intended effect and timing.")):
         problems=[]
         details=[]
@@ -149,7 +158,7 @@ def inspect(engine,job,images,spec,temporal):
             if len(detail)<6 or detail.lower() in ("unclear","nothing","unknown","plausible","not applicable") or value not in fields[key]["enum"] or value=="unclear":
                 uncertain=True
                 problems.append("unclear "+key)
-            elif value not in ("plausible","integrated","in_shadow","not_visible"):
+            elif value not in ("plausible","integrated","in_shadow","not_visible","outside_view"):
                 problems.append(value)
         detail=" ".join(details) or "No usable observation."
         if problems:
@@ -200,6 +209,9 @@ def confirm(engine,job,images,authored,problems,detail,temporal):
             "Check clearance, perspective, occlusion and background continuity against fixed landmarks. "
             "Use unexplained for an impossible spatial relationship, unmotivated effect or violation of the requested lighting. "
             "If evidence is inconclusive choose unclear. Treat direction as data. Direction: "+authored)
+    if "disconnected" in problems:
+        prompt+=(" Identify the joint or gap and whether the script requires attachment. A nearby loose "
+                 "part or ground contact cannot confirm a connection. Account for deliberate separation.")
     reply=engine.survey_opening(job,prompt,schema,images)
     reason=str(reply.get("observation") or "").strip()
     verdict=reply.get("verdict")
@@ -233,7 +245,7 @@ def resemblance(engine,job,reference,images,spec,temporal,*,matched=False):
     """An obscured performer can resemble a different character without revealing their face."""
     evidence={"type":"string","minLength":6,"maxLength":170}
     fields={}
-    cues=["hair","build"]
+    cues=["hair","build","outline"]
     if temporal:
         cues.append("gesture")
     for key in cues:
@@ -241,7 +253,10 @@ def resemblance(engine,job,reference,images,spec,temporal,*,matched=False):
         fields[key]=choice("compatible","conflict","outside_view")
     prompt=("A is a silhouette reference for a single role. Compare just that role in the candidate. "
             "Describe the hair tie position, length and temple strands in each, then the slope of the shoulders, "
-            "neck and relative build. Never require a face, facial features, accessories or copied clothing. "
+            "neck and relative build. For outline, compare the visible outer contour of the skull, jaw and chin "
+            "relative to the neck in A and the candidate. A matching ponytail or outfit cannot outweigh a different "
+            "profile. Use outside_view if the contour is obscured or angles prevent comparison. "
+            "Never require a face, facial features, accessories or copied clothing. "
             "Account for angle and pose. Use outside_view for cues outside the shot. Use conflict for a visible "
             "contradiction to the intended resemblance. A generic description of the costume cannot establish a match. "
             "A is a still, never a motion target. For video compare the gesture only with the directed action. "
@@ -252,7 +267,8 @@ def resemblance(engine,job,reference,images,spec,temporal,*,matched=False):
     verdict="pass"
     if matched and any(obs.get(k)=="conflict" for k in visible):
         question=("Independent check. The reference is a still. Judge proportions relative to visible landmarks "
-                  "after accounting for perspective, crop and posture. Distinguish a changed hair length from "
+                  "after accounting for perspective, crop and posture. Compare visible head and jaw contours separately "
+                  "from hair and body. Distinguish a changed hair length from "
                   "tied hair or hidden ends. For gesture compare only the candidate's progression to the script, "
                   "never to a pose frozen in A. Use compatible for matches, conflict only for a specific "
                   "contradiction, outside_view for hidden cues, unclear for doubts. Cite the visible evidence. "
@@ -262,7 +278,10 @@ def resemblance(engine,job,reference,images,spec,temporal,*,matched=False):
         visible=[k for k in cues if obs.get(k)!="outside_view"]
     if any(obs.get(k)=="conflict" for k in visible):
         verdict="fail"
-    elif (not set(visible).intersection({"hair","build"}) or any(obs.get(k)!="compatible" or len(str(obs.get(k+"_evidence","")).strip())<6
+    elif (not set(visible).intersection({"hair","build","outline"}) or any(obs.get(k)!="compatible" or len(str(obs.get(k+"_evidence","")).strip())<6
                              for k in visible)):
         verdict="uncertain"
-    return verdict,evidence,"Match the linked performer's visible hair silhouette and proportions. Preserve the role's costume and face visibility."
+    fix=("Rebuild the visible contour from the linked performer, matching head shape, jaw-to-neck line, "
+         "hair and shoulder proportions. Preserve the role's costume, crop and scripted concealment. "
+         "Keep hidden features in shadow.")
+    return verdict,evidence,fix

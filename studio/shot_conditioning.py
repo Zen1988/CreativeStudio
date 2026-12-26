@@ -257,7 +257,7 @@ def solo(shot, assets):
 def performer_cue(asset):
     actor = asset["performer"]
     if actor.get("resemblance"):
-        return (f"{asset['name']} echoes the reference's build, hair silhouette and movement only. "
+        return (f"{asset['name']} echoes the reference's outer head and jaw contour, neck, shoulders, build, hair silhouette and movement. "
                 "Keep this role's own identity, wardrobe, crop and lighting. "+actor.get("direction","")).strip()
     return (f"{asset['name']} is performed by {actor['name']}. One person. Match the performer's build, "
             "hair silhouette and proportions under the role's wardrobe and scripted lighting. "
@@ -425,7 +425,9 @@ def image_inputs(shot, assets, style, reserve=0):
                     extra = ('full_body_front','full_body_three_quarter','full_body_profile')
                 else:
                     extra = ('identity_photo','face_closeup','full_body_three_quarter','full_body_front')
-                if concealed:
+                if concealed and source and asset["performer"].get("resemblance"):
+                    label = f"{asset['name']}: Wardrobe only. Take the silhouette from the linked performer. Follow the scripted lighting."
+                elif concealed:
                     label = f"{asset['name']}: Use only for clothing, proportions and silhouette. Preserve the scripted crop and concealment."
                 elif restage and not nonhuman(asset):
                     # Pair the primary identity with a scale reference, keeping
@@ -452,7 +454,7 @@ def image_inputs(shot, assets, style, reserve=0):
     for source, role, primary in performers:
         if source in references:
             continue
-        label = (f"Body and hair reference for {role['name']} only. Use the costume of reference "
+        label = (f"Body, head contour and hair reference for {role['name']} only. Use the costume of reference "
                  f"{primary}. Follow the shot's framing, lighting and gesture. Render this role once.")
         if len(references) < CAPABILITIES["image_references"]-reserve:
             references.append(source)
