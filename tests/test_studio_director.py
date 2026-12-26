@@ -201,7 +201,7 @@ class DirectorTests(unittest.TestCase):
             dict(decision="uncertain",connection="Unclear angle",correction=""),
             dict(decision="repair_entry",connection="Axis changed",correction="Reverse angle")
         ]) as review:
-            blocked=self.run_job()
+            blocked=self.run_job(sequence_size=2)
             self.assertEqual(review.call_count,2)
             self.assertTrue(review.call_args.kwargs["second_look"])
         self.assertEqual(blocked["issue"]["id"],"shot_1")

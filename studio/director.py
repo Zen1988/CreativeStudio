@@ -14,7 +14,7 @@ from .planning_context import plan_context, PlanningOverflow
 from .store import Conflict
 from . import physical_logic, edit_continuity, staging, scene_blueprint, scene_expansion, scene_music, black_hold, frame_review, repair_memory
 from . import hand_continuity, saved_review, camera_motion, take_flow, production_bible, dispatch, overlap, plan_doctor, voice_gender, ost_score
-from . import opening_review
+from . import opening_review, opening_candidates
 from . import local_repair, evidence_review, tail_repair, story_rhythm
 
 
@@ -765,8 +765,13 @@ def work_order(state):
             if key in ready:
                 yield ready[key]
         return
+    if state.get("sequence_size"):
+        for index,shot,take in dispatch.ready(state):
+            if not take.get("deferred"):
+                yield index,shot
+        return
     blocked = False
-    for index,shot in enumerate(state["shots"][:dispatch.sequence_end(state)]):
+    for index,shot in enumerate(state["shots"]):
         if shot["relation"]=="new_scene" and not edit_continuity.waits_for_exit(state,index):
             blocked = False
         take = state["takes"].get(shot["id"],{})
@@ -843,8 +848,12 @@ def screening(directory, job):
                          still_profile=r.get("still_profile"),
                          qwen_edit=r.get("qwen_edit"),edit_notice=r.get("edit_notice"),
                          local_repair=r.get("local_repair"),repair_history=r.get("repair_history"),
+                         opening_selection=r.get("opening_selection"),
                          evidence_rechecks=r.get("evidence_rechecks"),
                          original_image=saved_path((r.get("local_repair") or r.get("qwen_edit") or {}).get("source"),"image"))
+            if entry.get("opening_selection"):
+                entry["opening_options"]=[dict(option,path=saved_path(option.get("sha256"),"image"))
+                                          for option in entry["opening_selection"]["options"]]
             session["images"].append(entry)
     session["deferred"] = [key for key,t in takes.items() if t.get("deferred") or t.get("hold")]
     for _,shot in work_order(state):
@@ -1050,6 +1059,8 @@ def run(studio, job):
             if abs(length-project["music"]["prepared"]["analysis"]["duration"]) > 0.05:
                 raise ValueError("The plan must cover the entire music track. Replan against its timing.")
         ordered=bool(state.get("sequence_size"))
+        if ordered:
+            state["sequence_reviews"]=hasattr(engine,"review_cut")
         end=dispatch.sequence_end(state)
         scope={s["id"] for s in state["shots"][:end]}
         def screen_cut(index,pair):
@@ -1061,7 +1072,7 @@ def run(studio, job):
                 if not ordered:
                     return
                 if prior.get("second_look"):
-                    raise ValueError("Cut needs review. "+prior["connection"])
+                    return  # Other independent setups in this group can still run.
             progress(f"Reviewing cut · {target} → {right['id']}")
             version="edit-gaze-v1-" if edit_continuity.kind(left,right)=="eyeline match" else "edit-v4-"
             if bridge:=edit_continuity.camera_link(state,index):
@@ -1251,6 +1262,18 @@ def run(studio, job):
             stage = f"{target} · "+("automatic repair · " if recovery else "")
             number = attempt+1+(3 if recovery else 0)
             node = child(job,f"{target}-{family}-{number-1}"+take.get("source_revision",""), "shot_"+family,target)
+            if family=="image" and take.get("opening_pool"):
+                pool=take["opening_pool"]
+                items=pool["items"]
+                if len(items)<pool["size"]:
+                    progress(stage+f"opening option {len(items)+1} of {pool['size']}")
+                    variant=child(job,"variant-"+target+"-"+items[0]["sha256"]+"-"+str(len(items)),"shot_image",target)
+                    items.append(opening_candidates.variant(worker,variant,items[0]))
+                else:
+                    progress(stage+f"comparing {len(items)} opening options")
+                    comparison,ranked=opening_candidates.rank(engine,child(job,"compare-"+node["id"]),state,index,items)
+                    opening_candidates.select(take,comparison,ranked)
+                advance()
             if family=="video" and (take.get("video") or {}).get("pending_tail"):
                 tail=take["video"]["pending_tail"]
                 progress(stage+f"keeping frames 1–{tail['start']-1} · continuing at {tail['start']}")
@@ -1321,6 +1344,7 @@ def run(studio, job):
                         plans[a["id"]]["sources"] = sources
                         advance()
             if (ordered and index and family=="video" and not take.get("video")
+                    and state["takes"].get(state["shots"][index-1]["id"],{}).get("video_pass")
                     and shot["relation"]!="continue" and hasattr(type(engine),"survey_opening")
                     and not (engine.directory(node)/"graph.json").exists()):
                 outgoing=state["takes"][state["shots"][index-1]["id"]]["video"]
@@ -1576,6 +1600,8 @@ def run(studio, job):
                         if family=="image" and take[family].get("flux_profile"):
                             from . import qwen_edit
                             qwen_edit.schedule(engine,directed,approved,take[family],node["payload"]["options"]["seed"])
+                        if family=="image" and ordered and hasattr(type(engine),"survey_opening"):
+                            opening_candidates.begin(state,index,take,engine.config.get("image",{}),limit-attempt)
                     except Pending:
                         # While ComfyUI owns this graph the CPU can cut the next
                         # soundtrack segment. Never submit a second graph or run vision here.
@@ -1608,7 +1634,8 @@ def run(studio, job):
                 advance()
             progress(f"{stage}checking {family} take {attempt+1}/{limit}")
             patched=family=="image" and take["image"].get("local_repair")
-            separate=patched or (family=="image" and take["image"].get("repair_attempted")) or take[family].get("tail_repairs")
+            separate=patched or (family=="image" and (take["image"].get("repair_attempted") or
+                         take["image"].get("opening_selection"))) or take[family].get("tail_repairs")
             review_job = child(job, node["id"]+("-review-local-"+take[family]["sha256"] if separate else "-review-v5"))
             # Judge the planned beat. Retry captions can contain directions that
             # contradict the action, including the requested end state.
@@ -1647,6 +1674,10 @@ def run(studio, job):
                     if plan:
                         take["image"]={**candidate["image"],"pending_repair":plan}
                         advance()
+            if family=="image" and opening_candidates.fallback(take,outcome):
+                progress(stage+"checking the next saved composition")
+                advance()
+            take.pop("opening_spares",None)
             dispatch.reviewed(state,target)
             second_look = saved_review.needs_second_look(outcome)
             state["reviews"].append({"id":target,"stage":family,
@@ -1658,6 +1689,7 @@ def run(studio, job):
                                      "video_model":take[family].get("video_model"),
                                      "flux_profile":take[family].get("flux_profile"),
                                      "flux2_touch":take[family].get("flux2_touch"),
+                                     "opening_selection":take[family].get("opening_selection"),
                                      "local_repair":take[family].get("local_repair"),
                                      "repair_history":take[family].get("repair_history"),
                                      "tail_repairs":take[family].get("tail_repairs"),
@@ -1694,7 +1726,7 @@ def run(studio, job):
                     and engine.config.get("image",{}).get("local_repair",True)
                     and engine.config.get("image",{}).get("auto_still_models",True)
                     and not local_repair.structural(outcome.get("checks",{}))
-                    and (patched or take["image"].get("repair_attempted") or outcome.get("evidence_rechecks")
+                    and (patched or take["image"].get("opening_selection") or take["image"].get("repair_attempted") or outcome.get("evidence_rechecks")
                          or local_repair.eligible(engine,shot,approved,scene,take))):
                 # Keep the verified source. A held image cannot reach motion or automatic model rotation.
                 take["hold"]={"family":"image","reason":"Composition retained. "+outcome.get("evidence","")[:350]}
@@ -1788,8 +1820,16 @@ def run(studio, job):
                 item.pop("deferred")
                 progress(target+" · starting automatic repair")
                 advance()
-        for target,item in state["takes"].items():
-            if target in scope and item.get("hold"):
+        if ordered and state["sequence_reviews"]:
+            for i,pair in edit_continuity.pending(state):
+                if i+1<end:
+                    target=state["shots"][i]["id"]
+                    family="video"
+                    raise ValueError("Cut needs review. "+state["edits"][target]["connection"])
+        for shot in state["shots"][:end]:
+            target=shot["id"]
+            item=state["takes"].get(target,{})
+            if item.get("hold"):
                 family = item["hold"]["family"]
                 raise ValueError(item["hold"]["reason"])
         if completed!=len(project["shots"]):

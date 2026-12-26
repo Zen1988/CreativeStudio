@@ -133,6 +133,8 @@ function takePlan(session,clip){
   if(clip.edit_notice)rows.unshift(['Image edit',clip.edit_notice]);
   if(clip.qwen_edit)rows.unshift(['Qwen Image Edit',clip.qwen_edit.model]);
   if(clip.repairing)rows.unshift(['SDXL repair pending',clip.repairing]);
+  const selection=clip.opening_selection;
+  if(selection)rows.unshift(['Opening selected',selection.options.find(o=>o.sha256===selection.selected)?.label+' of '+selection.options.length+' options']);
   const patch=clip.local_repair;
   const composite=patch?.method==='guided_composite';
   if(patch)rows.unshift([composite?'Local composite':'SDXL local repair',patch.name+' · '+patch.kind+(patch.portrait?' · portrait guided':'')]);
@@ -149,6 +151,8 @@ function takePlan(session,clip){
   if(!rows.length&&!clip.caption)return '';
   return '<div class="scene-meta-tags">'+rows.map(([label,value])=>'<div><b>'+label+'</b>'+esc(value)+'</div>').join('')+'</div>'+
     (clip.caption?'<details><summary>'+(clip.kind==='image'?'Exact image prompt':clip.video_model==='MiniMax H3 Ref2VA'?'Exact H3 prompt':'Exact LTX prompt')+'</summary><pre>'+esc(clip.caption)+'</pre></details>':'')+
+    (selection&&clip.opening_options?.length?'<details><summary>Compare opening options</summary><p>'+esc(selection.reason)+'</p>'+
+      clip.opening_options.map(o=>'<p><b>'+esc(o.label)+(o.sha256===selection.selected?' · Selected':'')+'</b> '+esc(o.detail)+'</p>'+(o.path?image({path:o.path}):'')).join('')+'</details>':'')+
     (clip.raw_image?'<details><summary>FLUX 3 source before texture pass</summary>'+image({path:clip.raw_image})+'</details>':'')+
     (clip.flux2_touch?'<details><summary>Exact FLUX 2 texture prompt</summary><pre>'+esc(clip.flux2_touch.prompt)+'</pre></details>':'')+
     (clip.qwen_edit?'<details><summary>Exact Qwen edit prompt</summary><pre>'+esc(clip.qwen_edit.prompt)+'</pre></details>':'')+
@@ -403,7 +407,7 @@ function directorPanel(p){
   const published=Object.values(p.assets).filter(a=>a.approved).length;
   let html=`<section class="director"><div class="row"><h2>Film director</h2><span class="pill">${published} published bibles</span>
     ${rows.length?`<span>${rows.length} shots</span>`:''}${seconds?`<span>${seconds.toFixed(1)} s</span>`:''}</div>
-    <p class="muted">The director checks openings, motion and cuts. Sequential groups stop at an unresolved shot and keep later work for review.</p>
+    <p class="muted">The director checks openings, motion and cuts. Independent shots can share a render batch within the current group. Linked shots wait for the preceding clip.</p>
     <div id="directorProgress" role="status"></div>`;
   if(!session&&rows.length&&rows.every(r=>r.directed_action)&&p.song_timing_current)html+=musicSequence(rows);
   if(p.opening?.length&&!session){
@@ -434,7 +438,7 @@ function directorPanel(p){
     if(active&&session.status!=='failed')return html+'</section>';
   }
   html+=`<label>Shots per group<input id="sequenceSize" type="number" min="0" max="1000" step="1" value="${Number(cut?.sequence_size??10)}"></label>
-    <p class="muted">Finish each shot and check the cut before continuing. Extensions stay with the original shot. Set 0 to render independent batches.</p>`;
+    <p class="muted">Finish each group and check its cuts before moving on. Extensions stay with the original shot. Set 0 to batch across the whole film.</p>`;
   html+=softwareCreditFields('director',cut);
   if(cut){
     if(cut.plan_adaptations?.length)html+=`<details><summary>Director plan refinements · ${cut.plan_adaptations.length}</summary>${cut.plan_adaptations.map(item=>{const {src,targets}=adaptationLabels(item);return `<p><b>${esc(item.kind==='split'?`Split ${src} → ${targets}`:`Enriched ${src}`)}</b><br>${esc(item.diagnosis||item.reason)}</p>`;}).join('')}</details>`;

@@ -1,65 +1,73 @@
-"""Small, restartable groups of independent shots. ComfyUI owns a single GPU queue."""
+"""Keep compatible renders together within one numbered group. ComfyUI has one GPU queue."""
 import copy
+import re
 from . import edit_continuity
 
 
-def sequence_end(state):
-    """Exclusive end of the released prefix. Only the first unfinished shot may run."""
+def window(state):
+    """Find the first group with unfinished footage or an unresolved internal cut."""
     shots=state["shots"]
-    # A retake requested mid-render must let the submitted step checkpoint once.
-    if state.get("sequence_size") and not any(t.get("after_step") for t in state["takes"].values()):
-        for i,s in enumerate(shots):
-            if not state["takes"].get(s["id"],{}).get("video_pass"):
-                return i+1
-    return len(shots)
+    size=state.get("sequence_size")
+    if not size or not shots:
+        return len(shots),None
+    numbers={}
+    ordinals=[numbers.setdefault(re.sub(r"(?:_ext\d+)+$","",s["id"]),len(numbers)) for s in shots]
+    index=next((i for i,s in enumerate(shots) if not state["takes"].get(s["id"],{}).get("video_pass")),len(shots)-1)
+    if state.get("sequence_reviews"):
+        # An incoming cut belongs to the group containing its right side.
+        pending=next(edit_continuity.pending(state),None)
+        if pending:
+            index=min(index,pending[0]+1)
+    first=ordinals[index]//size*size
+    last=min(first+size,len(numbers))
+    end=next((i for i,n in enumerate(ordinals) if n>=last),len(shots))
+    active=state.get("blocked") or next((k for k in state.get("batch") or []
+                                         if not state["takes"].get(k,{}).get("video_pass")),None)
+    if active not in {s["id"] for i,s in enumerate(shots[:end]) if ordinals[i]>=first}:
+        active=shots[index]["id"]
+    return end,dict(first=first+1,last=last,active=active)
+
+
+def sequence_end(state):
+    return window(state)[0]
 
 
 def sequence_status(state):
-    """Display numbered groups without counting split extensions as new shot numbers."""
-    import re
-    size=state.get("sequence_size")
-    shots=state.get("shots",[])
-    if not size or not shots:
-        return None
-    roots=list(dict.fromkeys(re.sub(r"(?:_ext\d+)+$","",s["id"]) for s in shots))
-    index=sequence_end(state)-1
-    if state.get("blocked"):
-        index=next((n for n,s in enumerate(shots) if s["id"]==state["blocked"]),index)
-    active=shots[index]["id"]
-    ordinal=roots.index(re.sub(r"(?:_ext\d+)+$","",active))
-    first=ordinal//size*size
-    return dict(first=first+1,last=min(first+size,len(roots)),active=active)
+    return window(state)[1]
 
 
 def planning_end(state):
-    """Plan through the active group's exit, including the cut into the next group."""
-    group=sequence_status(state)
-    if not group:
-        return len(state["shots"])
-    import re
-    roots=set()
-    for i,shot in enumerate(state["shots"]):
-        roots.add(re.sub(r"(?:_ext\d+)+$","",shot["id"]))
-        if len(roots)>group["last"]:
-            return i
-    return len(state["shots"])
+    return sequence_end(state)
 
 
 def ready(state):
-    # Only the first unfinished shot in a chain can use its actual predecessor.
-    waiting = False
+    # An already reviewed immediate predecessor is usable even when a more
+    # distant shot is on hold. Its incoming join must still pass before release.
+    waiting=False
     for i,shot in enumerate(state["shots"][:sequence_end(state)]):
         if shot["relation"]=="new_scene" and not edit_continuity.waits_for_exit(state,i):
-            waiting = False
-        take = state["takes"].get(shot["id"],{})
-        if waiting or take.get("video_pass"):
+            waiting=False
+        take=state["takes"].get(shot["id"],{})
+        if take.get("video_pass"):
+            if state.get("sequence_size"):
+                waiting=False
+                if i:
+                    left=state["shots"][i-1]["id"]
+                    prior=state.get("edits",{}).get(left,{})
+                    if prior.get("held") and prior.get("next")==shot["id"]:
+                        waiting=True
             continue
-        waiting = True
+        if waiting:
+            continue
+        waiting=True
         if not take.get("hold") and not take.get("after_step"):
             yield i,shot,take
 
 
 def phase(take):
+    pool=take.get("opening_pool")
+    if pool and len(pool["items"])<pool["size"]:
+        return 1
     family = "video" if take.get("image_pass") else "image"
     if take.get(family):
         return 2  # review after the render group
@@ -106,7 +114,9 @@ def group(state,project,recover):
         # Finish all FLUX renders, then all Qwen edits, then all vision reviews.
         edit=bool((take.get("image") or {}).get("pending_edit") or (take.get("image") or {}).get("pending_repair")
                   or (take.get("video") or {}).get("pending_tail"))
-        return phase(take),bool(take.get("prepared_flux")),not edit,not take.get("priority")
+        pool=take.get("opening_pool")
+        rendering=pool and len(pool["items"])<pool["size"]
+        return not rendering,phase(take),bool(take.get("prepared_flux")),not edit,not take.get("priority")
     state["batch"] = sorted(batch,key=order)
     return state["batch"]
 

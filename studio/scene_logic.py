@@ -173,6 +173,24 @@ def inspect(engine,job,images,spec,temporal):
                 verdict="uncertain"
         else:
             verdict="uncertain" if uncertain else "pass"
+        if (name=="scene_surroundings" and verdict=="fail" and not temporal
+                and "scale" not in fields and re.search(r"architecture is coherent|no (?:visible )?(?:obstruction|duplication|intersection)|"
+                                                   r"enough room|ample clearance|space is coherent",detail,re.I)):
+            # A broad audit may cite light spill while condemning floor space.
+            # Resolve geometry separately, leaving lighting and contact untouched.
+            second=engine.survey_opening(job,
+                "Inspect the visible physical layout only. Describe the nearest support and usable space, "
+                "then trace a background landmark. Look for a concrete obstruction, impossible intersection, "
+                "duplicate or broken perspective. Judge a narrow space by the movement it needs to allow. "
+                "Leave lighting, atmosphere and color to the separate lighting check. Do not invent "
+                "geometry beyond fog or the camera crop. State what is visible before each verdict.",
+                frame_review.obj(dict(clearance=text,space=choice("plausible","blocked","intersecting"),
+                                      landmark=text,background=choice("plausible","duplicate","impossible"))),images)
+            evidence=[str(second.get(k) or "").strip() for k in ("clearance","landmark")]
+            if all(len(x)>=12 for x in evidence):
+                detail+=" Geometry recheck. "+" ".join(evidence)
+                if second.get("space")==second.get("background")=="plausible":
+                    verdict="pass"
         checks[name]=(verdict,detail,fix)
     if "connection" in fields and (checks["scene_causality"][0]=="pass" or any(item.get("joint_region") for _,item in images)):
         endpoint=(re.search(r"\b(?:chain|tether|leash)\b|锁链|铁链|链条|狗链",authored,re.I)

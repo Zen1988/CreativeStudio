@@ -79,6 +79,8 @@ p.director={job:'earlier',message:p.waiting};
 vm.runInContext('draw(projectFixture)',context);
 assert.doesNotMatch(get('#production').innerHTML,/Previous planner error/);
 assert.match(vm.runInContext('takePlan(projectFixture.screening,{blocking:{midpoint:"Crosses the mark"}})',context),/Midpoint.*Crosses the mark/s);
+const choicesPlan=vm.runInContext('takePlan(projectFixture.screening,{opening_selection:{options:[{sha256:"one",label:"A"},{sha256:"two",label:"B"}],selected:"two",reason:"Clear <path>"},opening_options:[{label:"B",sha256:"two",detail:"Open alley"}]})',context);
+assert.match(choicesPlan,/B of 2 options.*Compare opening options.*Clear &lt;path&gt;.*B · Selected.*Open alley/s);
 // Shot numbering and Bible scene numbering diverge as soon as a long scene spans shots.
 p.screening.plans.shot_015_ext1={scene_number:'14',scene_label:'Scene 14 Extension 1',extension_index:1,scene_parts:2};
 p.screening.production_bible.joins={shot_015:{next:'shot_015_ext1',mode:'continuous',bridge:'Keep pulling back.'}};

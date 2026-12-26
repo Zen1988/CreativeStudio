@@ -16,8 +16,8 @@ class SequenceTests(unittest.TestCase):
         self.takes["shot_003"]=dict(priority=True,image={"path":"saved"})
         self.state["batch"]=["shot_003"]
         self.assertEqual(dispatch.planning_end(self.state),3)
-        self.assertEqual(dispatch.group(self.state,{},None),["shot_001_ext1"])
-        self.assertEqual([i for i,_ in director.work_order(self.state)],[1])
+        self.assertEqual(dispatch.group(self.state,{},None),["shot_001_ext1","shot_002"])
+        self.assertEqual([i for i,_ in director.work_order(self.state)],[1,2])
         self.takes["shot_001_ext1"]=dict(video_pass=True)
         self.assertEqual(dispatch.sequence_status(self.state),dict(first=1,last=2,active="shot_002"))
         self.takes["shot_002"]=dict(hold={"family":"image"})
@@ -49,11 +49,54 @@ class SequenceTests(unittest.TestCase):
         self.takes["shot_001"]=dict(deferred={"family":"image"})
         self.takes["shot_003"]=dict(image={"path":"saved"})
         recover=Mock()
-        self.assertEqual(dispatch.group(self.state,{},recover),["shot_001"])
+        self.assertCountEqual(dispatch.group(self.state,{},recover),["shot_001","shot_001_ext1","shot_002"])
         recover.assert_called_once()
         self.state.update(sequence_size=0,batch=[])
         self.takes["shot_001"]=dict(hold={"family":"image"})
         self.assertEqual(dispatch.group(self.state,{},None),["shot_003"])
+
+    def test_held_shot_does_not_strand_an_approved_parent_or_cross_group(self):
+        self.state.update(sequence_size=2,sequence_reviews=True)
+        self.takes["shot_001"]=dict(hold=dict(family="image"))
+        self.takes["shot_001_ext1"]=dict(video_pass=True,video=dict(sha256="a"))
+        self.shots[2]["relation"]="continue"
+        self.assertEqual(dispatch.group(self.state,{},None),["shot_002"])
+        self.takes["shot_002"]=dict(video_pass=True,video=dict(sha256="b"))
+        self.assertEqual(dispatch.group(self.state,{},None),[])
+        self.takes["shot_001"]=dict(video_pass=True,video=dict(sha256="z"))
+        self.assertEqual(dispatch.group(self.state,{},None),[])
+        self.state["edits"]={"shot_001":dict(pair=["z","a"],decision="pass"),
+                             "shot_001_ext1":dict(pair=["a","b"],decision="pass")}
+        self.assertEqual(dispatch.group(self.state,{},None),["shot_003"])
+
+    def test_same_view_and_continuation_wait_while_independent_set_is_ready(self):
+        self.state["production_bible"]=dict(joins=dict(shot_001=dict(mode="same_view",next="shot_001_ext1")))
+        self.assertEqual(dispatch.group(self.state,{},None),["shot_001","shot_002"])
+        self.shots[2]["relation"]="continue"
+        self.assertEqual(dispatch.group(self.state,{},None),["shot_001"])
+
+    def test_opening_choices_keep_minor_repairs_and_charge_new_seeds(self):
+        from studio import opening_candidates as choices
+        image=dict(sha256="first",still_profile=dict(id="sdxl"),render_prompt="Alley",conditioning=dict(references=[]))
+        t=dict(image=image)
+        self.assertFalse(choices.begin(self.state,0,t,dict(opening_candidates=1),3))
+        self.assertFalse(choices.begin(self.state,0,dict(image=dict(image,pending_repair=True)),{},3))
+        self.assertTrue(choices.begin(self.state,0,t,dict(opening_candidates=3),2,reuse=True))
+        pool=t["opening_pool"]
+        self.assertEqual(dispatch.phase(t),1)
+        pool["items"].extend([dict(image,sha256="second"),dict(image,sha256="third")])
+        self.assertEqual(dispatch.phase(t),2)
+        engine=Mock()
+        engine.survey_opening.return_value=dict(A="Obscured foreground",B="Clear sightline",C="Too narrow",best="B",reason="Clear view into alley.")
+        comparison,ranked=choices.rank(engine,{},self.state,0,pool["items"])
+        choices.select(t,comparison,ranked)
+        self.assertEqual(t["attempts"]["image"],1)
+        self.assertEqual(t["image"]["sha256"],"second")
+        self.assertFalse(choices.fallback(t,dict(checks=dict(opening_eyes_1="fail"))))
+        self.assertEqual(t["image"]["sha256"],"second")
+        self.assertTrue(choices.fallback(t,dict(checks=dict(framing="fail"))))
+        self.assertEqual(t["image"]["sha256"],"first")
+        self.assertFalse(choices.begin(self.state,0,t,{},3))
 
     def test_actual_final_frames_are_used_for_the_opening(self):
         self.takes["shot_001"]=dict(video=dict(sha256="a"))

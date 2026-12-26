@@ -84,6 +84,14 @@ class SceneLogicTests(unittest.TestCase):
         result=self.inspect(Reviewer(dict(self.normal,space_evidence="unknown"),{}))
         self.assertEqual(result["decision"],"uncertain")
 
+    def test_light_comment_cannot_reject_a_coherent_passage_without_a_geometry_check(self):
+        observed=dict(self.normal,space="blocked",background_evidence="The architecture is coherent.")
+        verdict=dict(self.unexpected,observation="The lamp seems too dim for the wall.")
+        spatial=dict(space="plausible",background="plausible",clearance="Clear footpath between walls.",
+                     landmark="The doorway and wall align.")
+        self.assertEqual(self.inspect(Reviewer(observed,verdict,spatial))["checks"]["scene_surroundings"],"pass")
+        self.assertEqual(self.inspect(Reviewer(observed,verdict,dict(spatial,space="blocked")))["checks"]["scene_surroundings"],"fail")
+
     def test_exception_requires_specific_authored_effect(self):
         reply=dict(verdict="scripted",observation="The beam begins at the fingers.",quote="light shoots from her hand")
         self.assertEqual(self.inspect(Reviewer(self.ray,reply),"A beam of light shoots from her hand.")["decision"],"pass")

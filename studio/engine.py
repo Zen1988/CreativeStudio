@@ -731,6 +731,9 @@ class LiveEngine:
                         profile=None
                 else:
                     graph=still_models.graph(profile["id"],request)
+                    if profile["id"]=="qwen" and job.get("opening_variant"):
+                        # The saved caption already includes Qwen's composition prefix and picture numbering.
+                        graph["positive"]["inputs"]["prompt"]=instruction
             if profile:
                 atomic_write_json(selection,dict(profile=profile,graph=contracts.digest(graph)))
             else:

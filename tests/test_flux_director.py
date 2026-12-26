@@ -244,6 +244,37 @@ class FluxDirectorTests(unittest.TestCase):
             self.assertIn("giver",saved["render_prompt"])
             self.assertNotIn("flux_profile",saved)
 
+    def test_variant_reuses_caption_and_reference_order_on_restart(self):
+        from studio import opening_candidates
+        from PIL import Image
+        import io
+        buffer=io.BytesIO()
+        Image.new("RGB",(1024,576),"blue").save(buffer,"PNG")
+        worker=Mock(engine=self.engine)
+        self.engine.prepare_flux_caption=Mock(side_effect=AssertionError("second caption"))
+        for key in ("flux2","qwen"):
+            job=dict(self.job,id=str(uuid.uuid4()),payload=dict(options=dict(seed=144)))
+            caption="Picture 1: An alley beside a bucket."
+            source=dict(save_bytes(self.root,buffer.getvalue(),".png","source"),still_profile=dict(id=key),
+                        render_prompt=caption,conditioning=dict(references=self.refs),asset_snapshot={})
+            self.engine.client.graph.side_effect=Pending("render")
+            with self.assertRaises(Pending):
+                opening_candidates.variant(worker,job,source)
+            graph=self.engine.client.graph.call_args.args[1]
+            if key=="qwen":
+                self.assertEqual(graph["positive"]["inputs"]["prompt"],caption)
+                self.assertEqual(graph["sample"]["inputs"]["seed"],144)
+                self.assertEqual(graph["image1"]["inputs"]["image"],self.refs[0]["path"])
+            else:
+                self.assertEqual(graph["caption"]["inputs"]["text"],caption)
+                self.assertEqual(graph["noise"]["inputs"]["noise_seed"],144)
+                self.assertEqual(graph["ref_0"]["inputs"]["image"],self.refs[0]["path"])
+            (self.engine.directory(job)/"candidate.png").write_bytes(buffer.getvalue())
+            worker._managed.side_effect=lambda project,result,kind:result
+            result=opening_candidates.variant(worker,job,source)
+            self.assertEqual(result["render_prompt"],caption)
+            self.assertEqual(result["conditioning"],source["conditioning"])
+
     def test_missing_optional_registry_cannot_break_render_selection(self):
         for key in still_models.NAMES:
             self.assertFalse(still_models.installed(self.engine.client,key))
