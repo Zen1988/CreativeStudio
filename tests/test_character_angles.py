@@ -32,6 +32,26 @@ class ReferenceTests(unittest.TestCase):
             self.items.append(dict(media.save_bytes(self.root,data.getvalue(),".png",angle+".png"),
                 angle=angle,role=angle,source=self.ref["sha256"],workflow="test"))
 
+    def test_simple_prepares_every_design_then_stops_for_review(self):
+        p = self.studio.create(dict(mode="silent", title="Draft", story="Lin visits the cafe.", workflow_mode="simple"))
+        self.assertTrue(p["autobuild"])
+        self.assertEqual(self.studio.next_stage(p)[0], "expand_bible")
+        p.update(full_story_extracted=True, analyzed=True, questions=[{"id":"lighting"}])
+        p["assets"]={"actor":dict(self.asset, approved=None, images=[self.ref]),
+                     "cafe":dict(id="cafe", name="Cafe", kind="location", images=[], approved=None)}
+        self.assertEqual(self.studio.next_stage(p)[:2], ("asset_image","actor"))
+        p["assets"]["actor"]["candidate"]={"views":[self.ref]}
+        self.assertEqual(self.studio.next_stage(p)[:2], ("asset_image","cafe"))
+        p["assets"]["cafe"]["candidate"]={"views":[self.ref]}
+        self.assertEqual(self.studio.next_stage(p)[0], "")
+        p["assets"]["actor"]=self.asset
+        self.assertEqual(self.studio.next_stage(p)[0], "reference_views")
+        p = self.studio.command(p["id"], dict(action="autobuild", revision=p["revision"],
+                                enabled=False, workflow_mode="advanced"))["project"]
+        self.assertFalse(p["autobuild"])
+        self.assertEqual(p["workflow_mode"], "advanced")
+        self.assertFalse(self.studio.auto_next())
+
     def test_published_import_schedules_only_drafts_and_can_opt_out(self):
         data=dict(mode="silent",title="Screen",story="One actor",publish_references=True)
         actor=dict(id="actor",kind="character",form="standard",name="Lin",description="Adult",
@@ -68,6 +88,11 @@ class ReferenceTests(unittest.TestCase):
         dog=copy.deepcopy(self.asset)
         dog["approved"]["design_spec"]=dict(species="dog")
         self.assertIn("animal",ca.graph(dog,"front","flux2")["caption"]["inputs"]["text"])
+        body=dict(self.items[1],role="full_body_profile")
+        dog["approved"]["images"].append(body)
+        g=ca.graph(dog,"right_profile","flux2")
+        self.assertEqual(g["ref_0"]["inputs"]["image"],self.ref["path"])
+        self.assertEqual(g["ref_1"]["inputs"]["image"],body["path"])
         shadow=copy.deepcopy(self.asset)
         shadow["approved"].update(form="shadow",images=[dict(self.ref,role="silhouette_profile")])
         self.assertIn("flat silhouette",ca.graph(shadow,"back","flux2")["caption"]["inputs"]["text"])

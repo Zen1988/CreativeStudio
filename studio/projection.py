@@ -3,6 +3,33 @@ from PIL import Image, ImageFilter, ImageOps, ImageChops, ImageDraw
 from . import media, still_models, workflows
 
 
+def locked_design(project, key):
+    design = project.get("shadow_designs", {}).get(key)
+    asset = project["assets"].get(key) or {}
+    master = asset.get("approved") or {}
+    if (design and asset.get("form") == "shadow" and design.get("approved") is True
+            and design.get("version") == master.get("version")
+            and design.get("source") in {r.get("sha256") for r in master.get("images", [])}
+            and design.get("outline", {}).get("sha256") and design.get("preview", {}).get("sha256")):
+        return design
+
+
+def with_designs(project):
+    assets = project["assets"].copy()
+    for key in project.get("shadow_designs", {}):
+        design = locked_design(project, key)
+        if not design:
+            continue
+        media.verify(design["outline"])
+        media.verify(design["preview"])
+        asset = assets[key]
+        approved = dict(asset["approved"], description=design["description"],
+                        images=[dict(design["preview"], role="silhouette_profile")],
+                        shadow_outline=design["outline"])
+        assets[key] = dict(asset, approved=approved)
+    return dict(project, assets=assets)
+
+
 def render(engine,job,reference,direction,seed):
     prompt=("Extract the creature from the supplied shadow reference as a single pure black silhouette "
             "on a completely flat pure white background. Film shadow matte, widescreen side profile. "
@@ -56,13 +83,22 @@ def candidate(worker,job,shot,assets):
             or config.get("use_custom_loras") or not config.get("auto_still_models",True)):
         return
     reference=next((r for r in actors[0].get("images",[]) if r.get("role")=="silhouette_profile"),None)
-    if not reference or not still_models.installed(engine.client,"flux2"):
+    outline = actors[0].get("shadow_outline")
+    if not reference or (not outline and not still_models.installed(engine.client,"flux2")):
         return
     media.verify(reference)
     media.verify(wall)
     direction=shot["image_prompt"][:320]+" "+shot["motion_prompt"][:280]
-    image=render(engine,job,reference,direction,job["payload"]["options"]["seed"])
-    mask=matte(image["path"])
+    if outline:
+        image = outline
+        with Image.open(media.verify(outline)) as source:
+            # Keep the approved outer contour. Interior highlights never become eyes on the wall.
+            mask = ImageOps.grayscale(source).point(lambda v: 255 if v < 210 else 0)
+        if not .05 < mask.histogram()[255] / (mask.width * mask.height) < .9:
+            raise ValueError("Approved shadow outline is empty or inverted.")
+    else:
+        image=render(engine,job,reference,direction,job["payload"]["options"]["seed"])
+        mask=matte(image["path"])
     if mask is None:
         return
     target=engine.directory(job)/"cast.png"

@@ -54,6 +54,30 @@ class LoraTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'download/configure'):
             lora.require_models({},'flux3')
 
+    def test_batch_review_is_atomic_and_never_trains_or_overwrites(self):
+        from studio.store import Store
+        from studio.service import Studio
+        store = Store(str(self.root / 'store'))
+        p = store.create('Review', 'Cast and location.', 'silent')
+        studio = Studio(store, type('Engine', (), {'config': {}})())
+        second = dict(self.asset, id='room', name='Room', kind='location')
+        p = store.update(p['id'], p['revision'], lambda doc: doc['assets'].update(lin=self.asset, room=second))
+        room = dict(self.data, target='room', trigger='studio_room', images=[
+            dict(v, caption='studio_room, evening') for v in self.data['images'][:4]])
+        request = dict(action='save_lora_datasets', datasets=[dict(self.data, target='lin'), room], revision=p['revision'])
+        room['reviewed_dataset'] = False
+        with self.assertRaisesRegex(ValueError, 'Room'):
+            studio.command(p['id'], request)
+        self.assertIsNone(store.get(p['id'])['assets']['lin']['lora_training'])
+        room['reviewed_dataset'] = True
+        result = studio.command(p['id'], request)['project']
+        self.assertEqual(result['revision'], p['revision'] + 1)
+        for subject in result['assets'].values():
+            self.assertTrue(subject['lora_training']['dataset_reviewed'])
+        self.assertFalse(store.jobs(p['id']))
+        with self.assertRaisesRegex(ValueError, 'already has'):
+            studio.command(p['id'], dict(request, revision=result['revision']))
+
     def test_training_is_a_durable_serialized_job_with_frozen_dataset(self):
         import sys
         from unittest.mock import patch

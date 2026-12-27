@@ -38,7 +38,7 @@ assert(html.includes('data-action="save_lora_dataset"'));
 assert(html.includes('data-action="train_lora"'));
 assert(html.includes('value="flux3" selected'));
 assert(html.includes('data-training-image='));
-assert(html.includes('data-training-reviewed'));
+assert(html.includes('Confirm review &amp; save dataset'));
 assert(html.includes('grid asset-grid'));
 assert(html.includes('class="training-grid"'));
 assert.match(html,/class="training-preview" target="_blank" rel="noopener"/);
@@ -66,6 +66,48 @@ const profileHold=vm.runInContext('directorPanel({...projectFixture,screening:st
 assert.match(profileHold,/Try fresh side profiles/);
 assert.match(profileHold,/Review character views for LoRA/);
 assert.doesNotMatch(profileHold,/Continue checks|Review and continue/);
+const dog={...character,name:'旺财',id:'dog1',training_images:[
+  {...refs[0],sha256:'new1',path:'dog1.jpg',angle:'front',source:'fixture_0',study_version:1},
+  {...refs[1],sha256:'new2',path:'dog2.jpg',angle:'left',source:'fixture_0',study_version:1,excluded:'Wrong coat'},
+  {...refs[2],sha256:'new3',path:'dog3.jpg',angle:'right',source:'fixture_0',study_version:1}
+]};
+const studio={...p,assets:{dog1:dog,test_actor:character},study_reviews:{dog1:{version:1,label:'Yellow dog',aliases:['Wang Cai','yellow dog'],views:{new1:{recommended:true},fixture_0:{recommended:true}}}}};
+const dogGrid=context.studyBoard(studio);
+assert.equal((dogGrid.match(/data-gallery-group="generated"/g)||[]).length,3);
+assert.equal((dogGrid.match(/data-save-gallery/g)||[]).length,2);
+assert.match(dogGrid,/data-batch-set="dog1" checked/);
+assert.match(dogGrid,/data-hash="new1" checked/);
+assert.match(dogGrid,/data-hash="new2" disabled/);
+assert.match(dogGrid,/data-hash="new3" checked/);
+assert.equal(context.trainingOptions(studio,dog).recommended,2);
+assert.equal(context.trainingOptions(studio,dog).eligible,7);
+assert.equal(context.directorRequest(studio,'Show me the yellow dog’s best views').target,'dog1');
+assert.match(context.directorRequest(studio,'Start training Wang Cai').message,/blocked/);
+assert.equal(context.directorRequest(studio,'Generate views for Wang Cai').action,'reference_views');
+assert.equal(context.translatedRequest(studio,{action:'review',subject:'dog1'},'Which photos should I keep?').target,'dog1');
+assert.equal(context.translatedRequest(studio,{action:'unknown',subject:'dog1'},'unknown').action,undefined);
+assert.equal(context.directorRequest({...studio,preparation:[{id:'dog1',fixed_shadow:true}],shadow_designs:{dog1:{label:'test silhouette'}}},'Train Wang Cai').shadow,'dog1');
+assert.equal(context.directorRequest({...studio,director:{current:true}},'Pan up slowly in Shot 23').preview,true);
+dog.lora_training={images:[refs[0]],dataset_reviewed:true,steps:600,family:'flux3',asset_version:1};
+assert.equal(context.trainingOptions(studio,dog).options.filter(v=>v.selected).length,1);
+assert.equal(context.directorRequest(studio,'Can you train the yellow dog’s LoRA?').action,'train_lora');
+assert.equal(context.directorRequest(studio,'Start training Wang Cai').action,'train_lora');
+studio.preparation=[{id:'dog1',name:'旺财',stage:'train'},{id:'test_actor',stage:'review'}];
+assert.equal(context.directorRequest(studio,'Train all saved sets').action,'train_saved');
+assert.equal(context.directorRequest(studio,'Do not train all saved sets').action,undefined);
+assert.equal(context.savedTargets(studio,[{status:'queued',payload:{target:'dog1'}}]).length,0);
+assert.equal(context.savedTargets(studio,[]).length,1);
+const shell=fs.readFileSync('studio/web/index.html','utf8');
+assert.match(shell,/<header>.*data-mode="simple".*data-mode="advanced"/);
+assert.match(shell,/id="chatToggle"/);
+assert.match(get('#chatBody').innerHTML,/data-ask-director/);
+assert.match(context.guide(studio),/class="simple-only"/);
+assert.match(html,/data-start-set>Start now/);
+assert.match(html,/data-train-saved>Queue all reviewed sets/);
+for(const text of ['Is the yellow dog’s LoRA active?', 'Do not train 旺财','Train Wang Cai and test actor','Train everyone','How do I train Wang Cai?','Train Wang Cai later']){
+  assert.equal(context.directorRequest(studio,text).action,undefined,text);
+}
+console.log('Gallery defaults, exclusions, recommendations, saved selections and training requests verified.');
 const actorStudy={...character,training_images:[{...refs[1],angle:'front',source:refs[0].sha256,study_version:1,excluded:'<mismatch>'}]};
 const tray=context.studyBoard({assets:{test_actor:actorStudy}});
 assert.match(tray,/1 drafts/);

@@ -508,30 +508,342 @@ function softwareCreditFields(prefix,cut){
     <label>Credit language<select id="${prefix}CreditLanguage">${options}</select></label></div>`;
 }
 
+function trainingOptions(p,a){
+  const review=p.study_reviews?.[a.id];
+  const report=review?.version===a.approved?.version?review:null;
+  const studies=studyImages(a);
+  const masters=studies.some(v=>v.alternate_design)?[]:(a.approved?.images||[]).filter(v=>v.role!=='design_sheet');
+  const training=a.lora_training||{};
+  const minimum=a.kind==='character'?5:4;
+  const seen=new Set(),angles=new Set(),options=[];
+  for(const ref of [...masters,...studies]){
+    if(seen.has(ref.sha256))continue;
+    seen.add(ref.sha256);
+    const draft=studies.includes(ref);
+    const generated=draft&&!!ref.angle;
+    const code=(draft?'D':'M')+((draft?studies:masters).indexOf(ref)+1);
+    const item=report?.views?.[ref.sha256];
+    const excluded=ref.excluded||item?.excluded;
+    const saved=training.images?.find(v=>v.sha256===ref.sha256);
+    const selected=!excluded&&(Array.isArray(training.images)?!!saved:generated);
+    const angle=(ref.look||'base')+' '+ref.angle;
+    const coverage=generated&&(!ref.look||ref.look==='body')&&!angles.has(angle);
+    if(!excluded&&generated)angles.add(angle);
+    const suggested=!excluded&&(report?!!item?.recommended:coverage);
+    const reason=item?.reason||ref.screening_note||(coverage?'Adds angle coverage. Check visually against the original.':'');
+    options.push({ref,code,generated,selected,suggested,excluded,saved,reason,screened:!!item});
+  }
+  const recommended=options.filter(v=>v.suggested).length;
+  return {options,minimum,recommended,eligible:options.filter(v=>!v.excluded).length,
+    title:report?.label||a.name,note:report?.note||'',screened:!!report};
+}
 function selectionText(count,minimum){
   return count+' selected · '+minimum+' minimum · '+(count<minimum?(minimum-count)+' more needed':count>100?'Maximum 100':'Check captions and confirm below');
 }
+function studyPanel(id){
+  return [...document.querySelectorAll('[data-study-panel]')].find(el=>el.dataset.studyPanel===id);
+}
+function syncGallery(panel){
+  const id=panel.dataset.studyPanel;
+  const boxes=new Map([...panel.querySelectorAll('[data-training-selected]')].map(box=>[box.dataset.hash,box]));
+  for(const input of document.querySelectorAll('[data-gallery-pick]')){
+    if(input.dataset.galleryPick!==id)continue;
+    const box=boxes.get(input.dataset.hash);
+    input.checked=!!box?.checked;
+    input.disabled=!box||box.disabled;
+  }
+  const selected=[...boxes.values()].filter(box=>box.checked).length;
+  for(const counter of document.querySelectorAll('[data-gallery-count]')){
+    if(counter.dataset.galleryCount===id)counter.textContent=selected+' selected';
+  }
+}
+function datasetFields(panel){
+  const value=name=>panel.querySelector('[data-train="'+name+'"]').value;
+  const images=[...panel.querySelectorAll('[data-training-image]')]
+    .filter(row=>row.querySelector('[data-training-selected]:checked:not(:disabled)'))
+    .map(row=>({path:row.dataset.trainingImage,reviewed:true,caption:row.querySelector('[data-training-caption]').value.trim()}));
+  return {family:value('family'),trigger:value('trigger').trim(),steps:Number(value('steps')),
+    rank:Number(value('rank')),resolution:Number(value('resolution')),reviewed_dataset:true,images};
+}
+// One GPU worker consumes the persisted job queue in creation order. Browser
+// controls only submit or withdraw waiting jobs, never terminate a running one.
+let trainingJobs=[],trainingBusy=false;
+function savedTargets(p,jobs){
+  const active=new Set(jobs.filter(j=>['queued','running','uncertain'].includes(j.status)).map(j=>j.payload.target));
+  return (p.preparation||[]).filter(it=>it.stage==='train'&&!active.has(it.id)&&
+    p.assets[it.id]?.lora_training?.dataset_reviewed);
+}
+function studioMode(){
+  return globalThis.localStorage?.getItem('studio-workflow')||renderedProject?.workflow_mode||'advanced';
+}
+function showMode(){
+  const mode=studioMode();
+  if(document.body)document.body.dataset.workflow=mode;
+  for(const btn of document.querySelectorAll('#studioModes [data-mode]')){
+    btn.setAttribute('aria-pressed',String(btn.dataset.mode===mode));
+    btn.disabled=trainingBusy;
+  }
+  const create=$('#create [type=submit]');
+  if(create)create.textContent=mode==='simple'?'Create & prepare video':'Create production';
+}
+function guide(p){
+  const needs=(p.preparation||[]).filter(it=>it.stage!=='ready');
+  const focus=needs.find(it=>it.stage==='publish'||it.stage==='voice')||needs.find(it=>it.stage==='review')||needs[0];
+  const step=(name,note,control)=>'<section class="simple-only"><h3>'+esc(name)+'</h3><p>'+esc(note)+'</p>'+control+'</section>';
+  const go=(label,area,id='')=>'<button type="button" class="primary" data-guide="'+area+'" data-subject="'+esc(id)+'">'+esc(label)+'</button>';
+  if(p.director?.current&&p.director.film)return step('Review your video','Watch the current cut, request a change or download the finished film.',go('Watch video','film'));
+  if(p.paused)return step('Paused','Resume the production to continue.',button('pause','Resume production','','data-paused="false"'));
+  if(p.mode==='music'&&(!p.music.prepared||p.music.lyrics_applicable&&!p.music.alignment?.approved))
+    return step('Soundtrack','Prepare your song and confirm lyric timing.',go('Review soundtrack','music'));
+  if(focus?.stage==='publish'||focus?.stage==='voice')
+    return step('Cast and locations','Check the draft for '+focus.name+'. Studio uses supplied pictures and generates missing designs.',go('Review '+focus.name,'design',focus.id));
+  if(p.preparation_required&&focus){
+    const label=['evaluate','publish_lora'].includes(focus.stage)?'Check trained references':focus.stage==='review'?'Review suggested views':'Prepare your references';
+    return step(label,needs.length+' sets left before filming. Studio keeps the story and camera work together.',go('Review '+focus.name,focus.stage==='review'?'gallery':'design',focus.id));
+  }
+  if(!Object.keys(p.assets).length||Object.values(p.assets).some(a=>!a.approved)||(p.questions||[]).some(q=>!p.answers[q.id]))
+    return step('Prepare your story',p.waiting||'Add your references or let Studio draft the cast and locations.',go('Review story and designs','library'));
+  if(p.director?.current&&p.director.issue)return step('Director needs a decision',p.director.issue.reason,go('Review the cut','film'));
+  if(p.screening&&p.screening.status==='running')return step('Making your video','Follow progress and watch the latest take.',go('Watch progress','film'));
+  return step('Make your video','Studio will plan shots, film the sequence and assemble a cut for you to watch.',button('direct','Make video','','class="primary"'));
+}
+function openSection(el){
+  if(!el)return;
+  for(let node=el;node;node=node.parentElement)if(node.tagName==='DETAILS')node.open=true;
+  el.scrollIntoView({block:'start'});
+}
+function queuePanel(){
+  return '<section class="training-queue"><h3>Preparation &amp; LoRA training queue</h3>'+
+    '<p data-shadow-ready></p><p data-queue-count></p><p data-queue-state role="status"></p>'+
+    '<button type="button" data-hold-training hidden>Return waiting sets to review</button>'+
+    '<p data-mode-info></p><div class="row"><select aria-label="Reviewed dataset" data-ready-sets></select><button type="button" data-start-set>Start now</button><button type="button" data-train-saved>Queue all reviewed sets</button> <a href="#jobs">View queue and logs</a></div><small>Start now adds one set to the next available queue slot. The current run continues.</small></section>';
+}
+function showTrainingQueue(){
+  const p=renderedProject;
+  if(!p)return;
+  const simple=studioMode()==='simple';
+  const pending=trainingJobs.filter(j=>j.kind==='train_lora'&&j.status==='queued');
+  const running=trainingJobs.find(j=>j.kind==='train_lora'&&j.status==='running');
+  const free=savedTargets(p,trainingJobs);
+  for(const bar of document.querySelectorAll('.training-queue')){
+    bar.querySelector('[data-shadow-ready]').textContent=(p.preparation||[]).filter(item=>item.fixed_shadow).map(item=>item.name+' · Approved shadow · Uses the saved outline without a LoRA').join(' · ');
+    const summary=[running?'Training '+p.assets[running.payload.target]?.name:'No current training',pending.length+' waiting'];
+    if(running?.progress)summary.push(running.progress.completed_steps+' / '+running.progress.total_steps+' steps');
+    if(p.paused)summary.push('Project paused');
+    const review=(p.preparation||[]).filter(it=>it.stage==='review').map(it=>it.name);
+    if(review.length)summary.push('Needs review · '+review.join(', '));
+    if(free.length)summary.push('Ready to queue · '+free.map(it=>it.name).join(', '));
+    bar.querySelector('[data-queue-count]').textContent=summary.join(' · ');
+    const start=bar.querySelector('[data-train-saved]');
+    start.disabled=trainingBusy||!p.trainer_status?.ready||p.paused||!free.length;
+    start.textContent='Queue all reviewed sets ('+free.length+')';
+    const one=bar.querySelector('[data-start-set]');
+    const choices=bar.querySelector('[data-ready-sets]');
+    const options=free.map(it=>'<option value="'+esc(it.id)+'">'+esc(it.name)+'</option>').join('');
+    if(choices.dataset.options!==options){
+      const selected=choices.value;
+      choices.innerHTML=options;
+      choices.dataset.options=options;
+      if(free.some(it=>it.id===selected))choices.value=selected;
+    }
+    one.disabled=choices.disabled=start.disabled;
+    const hold=bar.querySelector('[data-hold-training]');
+    hold.hidden=!pending.length;
+    hold.disabled=trainingBusy;
+    hold.textContent='Return '+pending.length+' waiting sets to review';
+    bar.querySelector('[data-mode-info]').textContent=(simple?
+      'Simple · Prepare designs from references or the story, then generate missing views. Confirming a dataset also queues training. ':
+      'Advanced · Review designs, save datasets, train and evaluate separately. ')+
+      (pending.length?'Switching modes keeps queued jobs. Return waiting sets to review only to remove them from the queue. ':'')+
+      'Jobs run one at a time. Review evaluation images before publishing.';
+  }
+  for(const b of document.querySelectorAll('[data-action="save_lora_dataset"]')){
+    b.textContent=simple?'Confirm review, save & train':'Confirm review & save dataset · 确认并保存';
+  }
+}
+function reportQueue(message){
+  notice(message);
+  for(const el of document.querySelectorAll('[data-queue-state],[data-gallery-status]'))el.textContent=message;
+}
+async function trainingSequence(targets,withdraw=false,expected=revision){
+  if(trainingBusy||!targets.length)return;
+  const id=current;
+  let count=0,problem='';
+  trainingBusy=true;
+  showTrainingQueue();
+  try{
+    for(const target of targets){
+      if(id!==current)break;
+      reportQueue((withdraw?'Returning to review · ':'Queuing · ')+(count+1)+' / '+targets.length);
+      await api('/api/command',{project_id:id,revision:expected,action:withdraw?'cancel_job':'train_lora',target});
+      count++;
+    }
+  }catch(error){problem=' · '+error.message;}
+  finally{
+    trainingBusy=false;
+    if(current===id){
+      await refresh(false);
+      reportQueue((withdraw?'Returned to review · ':'Training jobs submitted · ')+count+' / '+targets.length+problem);
+    }
+  }
+}
+async function setStudioMode(mode){
+  if(trainingBusy)return;
+  if(!current||!renderedProject||$('#newProject').open){
+    globalThis.localStorage.setItem('studio-workflow',mode);
+    showMode();
+    showTrainingQueue();
+    showBatch();
+    return;
+  }
+  const id=current;
+  trainingBusy=true;
+  showTrainingQueue();
+  try{
+    const {project}=await api('/api/command',{project_id:id,revision,action:'autobuild',enabled:mode==='simple',workflow_mode:mode});
+    globalThis.localStorage.setItem('studio-workflow',mode);
+    if(current!==id)return;
+    // This changes scheduling only. Keep unsaved captions and selections on screen.
+    revision=lastDrawn=project.revision;
+    Object.assign(renderedProject,{workflow_mode:mode,autobuild:project.autobuild,revision});
+  }catch(error){reportQueue(error.message);}
+  finally{trainingBusy=false;showMode();showTrainingQueue();showBatch();}
+}
+async function queueSaved(){
+  const ready=savedTargets(renderedProject,trainingJobs);
+  const ids=ready.filter(it=>!studyPanel(it.id)?.querySelector('[data-action="train_lora"]')?.disabled).map(it=>it.id);
+  if(ids.length!==ready.length)return reportQueue('Save or discard pending review changes before starting the queue.');
+  return trainingSequence(ids);
+}
+function galleryBatch(){
+  const ready=[],held=[],saved=[];
+  for(const input of document.querySelectorAll('[data-batch-set]')){
+    const id=input.dataset.batchSet;
+    const panel=studyPanel(id),asset=renderedProject.assets[id];
+    if(asset.lora_training?.dataset_reviewed){saved.push(asset.name);continue;}
+    const count=panel.querySelectorAll('[data-training-selected]:checked:not(:disabled)').length;
+    const min=Number(panel.querySelector('[data-training-count]').dataset.minimum);
+    if(!input.checked||count<min||count>100){
+      held.push(asset.name+(input.checked?' ('+count+'/'+min+')':''));
+      continue;
+    }
+    ready.push({id,panel,name:asset.name,count});
+  }
+  return {ready,held,saved};
+}
+function showBatch(){
+  const {ready,held,saved}=galleryBatch();
+  for(const bar of document.querySelectorAll('.gallery-actions')){
+    const submit=bar.querySelector('[data-save-gallery]');
+    submit.disabled=!ready.length;
+    const simple=studioMode()==='simple';
+    submit.textContent=simple?'Confirm, save & train selected sets ('+ready.length+')':'Confirm & save selected sets ('+ready.length+') · 批量确认并保存';
+    bar.querySelector('[data-batch-summary]').textContent=[
+      ready.length?'Save after review · '+ready.map(r=>r.name+' ('+r.count+')').join(', '):'No new sets meet the minimum.',
+      held.length?'Skipped · '+held.join(', '):'',
+      saved.length?saved.length+' already saved. Edit individually to change.':''
+    ].filter(Boolean).join(' · ');
+  }
+}
+async function saveGallery(single=null){
+  const ready=single?[{id:single.dataset.studyPanel,panel:single}]:galleryBatch().ready;
+  const simple=studioMode()==='simple';
+  if(!ready.length)return;
+  const datasets=ready.map(({id,panel})=>({target:id,...datasetFields(panel)}));
+  for(const b of document.querySelectorAll('[data-save-gallery]'))b.disabled=true;
+  const requestProject=current;
+  try{
+    const saved=await api('/api/command',{project_id:current,revision,...(single?
+      {action:'save_lora_dataset',...datasets[0]}:{action:'save_lora_datasets',datasets})});
+    if(current!==requestProject)return;
+    await refresh(true);
+    if(current!==requestProject)return;
+    if(simple&&studioMode()==='simple'&&!trainingBusy)return trainingSequence(datasets.map(row=>row.target),false,saved.project.revision);
+    const message=datasets.length+' reviewed datasets saved. Training has not started.';
+    notice(message);
+    for(const el of document.querySelectorAll('[data-gallery-status]'))el.textContent=message;
+  }catch(error){
+    notice(error.message,true);
+    for(const el of document.querySelectorAll('[data-gallery-status]'))el.textContent=error.message;
+    showBatch();
+  }
+}
+function galleryToolbar(){
+  return '<div class="gallery-actions"><div class="row"><button type="button" class="primary" data-gallery-group="generated">Select all eligible generated views · 全选可用生成图</button>'+
+    '<button type="button" data-gallery-group="suggested">Use recommended views</button><span data-gallery-status role="status">Selection applies to unsaved sets. Excluded views stay off.</span></div><div class="gallery-confirm"><p data-batch-summary></p><button type="button" class="primary" data-save-gallery disabled>Confirm &amp; save selected sets</button><small> I have checked the selected views for identity, structure and defects.</small></div></div>';
+}
 function updateSelection(panel){
+  syncGallery(panel);
+  showBatch();
   const counter=panel.querySelector('[data-training-count]');
-  const count=panel.querySelectorAll('[data-training-selected]:checked').length;
-  counter.textContent=selectionText(count,Number(counter.dataset.minimum));
-  panel.querySelector('[data-training-reviewed]').checked=false;
+  const count=panel.querySelectorAll('[data-training-selected]:checked:not(:disabled)').length;
+  const minimum=Number(counter.dataset.minimum);
+  counter.textContent=selectionText(count,minimum);
+  panel.querySelector('[data-action="save_lora_dataset"]').disabled=count<minimum||count>100;
   panel.querySelector('[data-action="train_lora"]').disabled=true;
 }
+function selectTrainingGroup(panel,group){
+  for(const box of panel.querySelectorAll('[data-training-selected]')){
+    box.checked=!box.disabled&&box.hasAttribute('data-'+group);
+  }
+  updateSelection(panel);
+}
 document.addEventListener('input',event=>{
+  if(event.target.matches('[data-batch-set]'))showBatch();
+  if(event.target.id==='cutInstruction'){chatProposal=null;$('#directorAnswer').textContent='';}
+  if(event.target.matches('[data-gallery-pick]')){
+    const panel=studyPanel(event.target.dataset.galleryPick);
+    const box=[...panel.querySelectorAll('[data-training-selected]')].find(el=>el.dataset.hash===event.target.dataset.hash);
+    if(box&&!box.disabled){box.checked=event.target.checked;updateSelection(panel);}
+    return;
+  }
   const panel=event.target.closest('[data-study-panel]');
   if(panel&&event.target.matches('[data-training-selected],[data-training-caption],[data-train]'))updateSelection(panel);
 });
+function retryPreview(img){
+  const link=img.closest('a');
+  const url=new URL(link.href);
+  url.searchParams.set('retry',String(Date.now()));
+  img.src=url.href;
+}
+document.addEventListener('error',event=>{
+  const img=event.target;
+  if(!img.matches?.('#studyBoard img,.training-preview img'))return;
+  const attempt=Number(img.dataset.attempt||0);
+  if(attempt<2){
+    img.dataset.attempt=String(attempt+1);
+    setTimeout(()=>{if(img.isConnected&&!img.naturalWidth)retryPreview(img);},400*(attempt+1)+Math.random()*800);
+    return;
+  }
+  const link=img.closest('a');
+  if(!link.parentElement.querySelector('[data-retry-preview]')){
+    link.insertAdjacentHTML('afterend','<button type="button" data-retry-preview>Retry preview</button>');
+  }
+  const card=img.closest('[data-training-image]');
+  if(card){
+    const box=card.querySelector('[data-training-selected]');
+    box.checked=false;
+    box.disabled=true;
+    updateSelection(card.closest('[data-study-panel]'));
+  }
+},true);
 document.addEventListener('load',event=>{
   const img=event.target;
-  if(!img.matches?.('.training-preview img'))return;
+  if(!img.matches?.('#studyBoard img,.training-preview img'))return;
+  img.closest('a').parentElement.querySelector('[data-retry-preview]')?.remove();
+  if(!img.matches('.training-preview img'))return;
   const card=img.closest('[data-training-image]');
   const undersized=Math.min(img.naturalWidth,img.naturalHeight)<256;
   card.querySelector('[data-training-size]').textContent=img.naturalWidth+' × '+img.naturalHeight+(undersized?' · Reference only. Minimum 256 px per side.':'');
+  if(!undersized&&card.querySelector('[data-training-selected]').disabled){
+    card.querySelector('[data-training-selected]').disabled=false;
+    syncGallery(card.closest('[data-study-panel]'));
+  }
   if(undersized){
     const box=card.querySelector('[data-training-selected]');
     box.disabled=true;
-    if(box.checked){box.checked=false;updateSelection(card.closest('[data-study-panel]'));}
+    card.querySelector('[data-advice]').textContent='Reference only';
+    if(box.checked){box.checked=false;updateSelection(card.closest('[data-study-panel]'));}else syncGallery(card.closest('[data-study-panel]'));
   }
 },true);
 
@@ -542,7 +854,12 @@ function studyImages(a){
 function prepBoard(p){
   const items=p.preparation||[],on=p.preparation_required;
   const stages={publish:'Publish reference',voice:'Approve voice',views:'Prepare angles',body:'Prepare full body',review:'Review dataset',train:'Train',evaluate:'Evaluate',publish_lora:'Approve LoRA',ready:'Ready'};
-  const rows=items.map(it=>'<div class="row"><b>'+esc(it.name)+'</b><span>'+esc(it.views)+' views'+(it.portrait?' · '+esc(it.body)+' full body':'')+'</span><span>'+esc(stages[it.stage])+'</span></div>').join('');
+  const rows=items.map(it=>{
+    const a=p.assets[it.id], stats=a?.approved?trainingOptions(p,a):null;
+    if(it.fixed_shadow)return '<div class="row"><b>'+esc(it.name)+'</b><span>Approved shadow · Ready without training</span></div>';
+    const review=stats?'<span>'+stats.eligible+' eligible · '+stats.recommended+(stats.screened?' recommended':' angle suggestions')+'</span><button type="button" data-study-open="'+esc(it.id)+'">Review views</button>':'';
+    return '<div class="row"><b>'+esc(stats?.title||it.name)+'</b><span>'+esc(stages[it.stage])+'</span>'+review+'</div>';
+  }).join('');
   return '<details class="prepBoard"><summary>Before filming · '+items.filter(a=>a.stage==='ready').length+' / '+items.length+' ready · '+(on?'Required':'Optional')+'</summary>'+
     '<p>Use supplied references first. With a story, run until review to extract the cast and locations. Compare bright images before confirming a dataset. Train each reviewed set, then evaluate and publish.</p>'+
     '<p>'+({music:'Use the supplied soundtrack. Performers can sing along or stay silent.',dialogue:'Select a voice and approve the audition for each speaking role.',silent:'Silent film. Voice preparation is skipped.'}[p.mode]||'')+'</p>'+rows+
@@ -554,15 +871,30 @@ function studyBoard(p){
   if(!actors.length)return '';
   const groups=actors.filter(a=>!p.assets[p.performance_roles?.[a.id]?.body]?.approved).map(a=>[a,studyImages(a).filter(v=>v.angle)]);
   const count=groups.reduce((sum,[,items])=>sum+items.length,0);
-  let html='<details id="studyBoard"><summary>Cast and location views · '+count+' drafts</summary>'+
-    '<p>Compare each view with its original. New images stay outside the film and training dataset until reviewed. Check faces, markings, light sources and fixed landmarks. Reverse views may invent unseen details.</p>'+
+  let html='<details id="studyBoard" '+(p.preparation_required?'open':'')+'><summary>Cast and location views · '+count+' drafts</summary>'+galleryToolbar()+
+    '<p>Compare each view with its original. Click an image to inspect it. Each character needs 5 views and each location needs 4. Use the set checkbox to defer a subject. Review for LoRA is optional for captions and settings.</p>'+
     button('reference_views','Prepare missing views for the cast and locations');
   for(const [a,items] of groups){
     if(!items.length)continue;
+    const info=trainingOptions(p,a);
+    if(p.preparation?.some(it=>it.id===a.id&&it.fixed_shadow)){
+      const fixed=p.shadow_designs[a.id];
+      html+='<h4>'+esc(info.title)+' · Approved shadow</h4><p>Reuse the approved outline and rain projection. No training required.</p>'+image(fixed.preview);
+      continue;
+    }
+    const advice=new Map(info.options.map(o=>[o.ref.sha256,o]));
     const main=a.approved.images.find(v=>v.sha256===items[0].source);
     const saved=new Set((a.lora_training?.images||[]).map(v=>v.sha256));
-    const thumb=(v,label)=>`<figure><a target="_blank" rel="noopener" href="${esc(mediaUrl(v.path))}"><img loading="lazy" alt="${esc(label)}" src="${esc(mediaUrl(v.path))}"></a><figcaption>${esc(label)}${v.excluded?' · Excluded':saved.has(v.sha256)?' · Selected':''}</figcaption>${v.excluded||v.screening_note?'<small>'+esc(v.excluded||v.screening_note)+'</small>':''}</figure>`;
-    html+=`<div class="row"><h4>${esc(a.name)} · ${a.kind==='location'?'Location':'Cast'}</h4><button type="button" data-study-open="${esc(a.id)}">Review for LoRA</button></div>`;
+    const thumb=(v,label)=>{
+      const o=advice.get(v.sha256);
+      const badge=(!o||v.excluded||o.excluded)?'Excluded':saved.has(v.sha256)?'Saved':o?.suggested?(o.screened?'Recommended':'Angle suggestion'):'Check';
+      const note=v.excluded||o?.excluded||o?.reason;
+      const pick=`<label class="gallery-pick"><input type="checkbox" data-gallery-pick="${esc(a.id)}" data-hash="${esc(v.sha256)}" ${!o||v.excluded||o.excluded?'disabled':o.selected?'checked':''}>${badge}</label>`;
+      return `<figure><a target="_blank" rel="noopener" href="${esc(mediaUrl(v.path))}"><img loading="lazy" alt="${esc(label)}" src="${esc(mediaUrl(v.path))}"></a><figcaption>${esc(o?.code)} · ${esc(label)}</figcaption>${pick}${note?'<small>'+esc(note)+'</small>':''}</figure>`;
+    };
+    html+=`<div class="row"><h4>${esc(info.title)} · ${a.kind==='location'?'Location':'Cast'}</h4><label><input type="checkbox" data-batch-set="${esc(a.id)}" ${a.lora_training?.dataset_reviewed?'disabled':'checked'}>${a.lora_training?.dataset_reviewed?'Saved separately':'Include set in batch'}</label><span data-gallery-count="${esc(a.id)}">${info.options.filter(v=>v.selected).length} selected</span><button type="button" data-gallery-group="generated" data-set="${esc(a.id)}">Select all eligible generated views</button><button type="button" data-gallery-group="suggested" data-set="${esc(a.id)}">Use ${info.screened?'recommended views':'angle suggestions'} (${info.recommended})</button><button type="button" data-study-open="${esc(a.id)}">Review for LoRA</button></div><p>${esc(info.note)}</p>`;
+    const extras=info.options.filter(o=>!o.generated&&o.ref.sha256!==main?.sha256);
+    if(extras.length)html+='<b>Additional references</b><div class="study-row">'+extras.map(o=>thumb(o.ref,o.ref.role.replaceAll('_',' '))).join('')+'</div>';
     for(const group of new Set(items.map(v=>v.look||''))){
       const subset=items.filter(v=>(v.look||'')===group);
       const label=({hair:'Hairstyle',silhouette:'Silhouette',latin:'Latin dance',nightgown:'Satin nightgown',body:'Full body',glasses:'Eyeglasses',wrap:'Ivory wrap · chorus',qipao:'Qipao · dance study',mastiff:'鬼獒 · alternate shadow'})[group]||'Base views';
@@ -570,15 +902,181 @@ function studyBoard(p){
         subset.map(v=>thumb(v,v.angle.replaceAll('_',' '))).join('')+'</div>';
     }
   }
-  return html+'</details>';
+  return html+galleryToolbar()+'</details>';
 }
 
+// Only offer named, reviewable actions. Free-form shot notes use the cut preview.
+function directorRequest(p,instruction){
+  const normalize=value=>String(value||'').normalize('NFKC').toLowerCase().replace(/[’']/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+  const text=normalize(instruction);
+  if(!text)return {message:'Ask about a subject or describe a change to the film.'};
+  const views=/\b(views?|angles?|references?|dataset|drafts?|portraits?)\b/.test(text);
+  const training=/\b(train|training|retrain|loras?|evaluate|evaluation)\b/.test(text);
+  if(!training&&!(views&&/\b(show|review|compare|best|eligible|recommend\w*|prepare|generate|make|create|which)\b/.test(text))){
+    return p.director?.current?{preview:true}:{message:'Open a current cut for shot changes. You can review cast and location views here.'};
+  }
+  const blocked=/\b(dont|do not|no|not|never|stop|cancel|avoid|except|without|skip|unless|if|later|after|before|wait|pause|should|why|how)\b/.test(text);
+  if(/^(?:please |can you )?(?:start training|train|queue|train all|queue all) (?:all )?(?:the )?(?:saved|reviewed|approved) (?:sets|datasets|loras)(?: please)?$/.test(text)){
+    const ready=savedTargets(p,trainingJobs);
+    if(!ready.length)return {message:'No additional saved sets are waiting to start. Check the LoRA training queue.'};
+    return {message:'Train one at a time · '+ready.map(it=>it.name).join(', '),action:'train_saved',label:'Train all saved sets ('+ready.length+')'};
+  }
+  const matches=Object.values(p.assets).filter(a=>{
+    const report=p.study_reviews?.[a.id];
+    const names=[a.name,a.id,a.approved?.design_spec?.species,...(report?.aliases||[])];
+    return names.map(normalize).some(name=>name&&(/[\u3400-\u9fff]/.test(name)?text.includes(name):
+      [' '+name+' ',' '+name+'s '].some(term=>(' '+text+' ').includes(term))));
+  });
+  if(matches.length!==1){
+    const sets=(p.preparation||[]).filter(it=>it.stage==='review');
+    return {message:(sets.length?sets.length+' sets await review. ':'')+'Name one cast member or location for a LoRA request. No job queued.'};
+  }
+  const a=matches[0],body=p.performance_roles?.[a.id]?.body;
+  if(body&&p.assets[body]?.approved)return {target:body,message:'This role shares the original performer. Review '+p.assets[body].name+' instead.'};
+  if(!a.approved)return {message:'Publish the reference for '+a.name+' first.'};
+  if(p.preparation?.some(it=>it.id===a.id&&it.fixed_shadow)){
+    return {message:a.name+' · '+p.shadow_designs[a.id].label+' is locked. Studio reuses the approved outline without training.',shadow:a.id};
+  }
+  const stats=trainingOptions(p,a),dataset=a.lora_training;
+  const reply={target:a.id,message:stats.title+' · '+stats.eligible+' eligible · '+stats.recommended+(stats.screened?' recommended':' angle suggestions')+' · '+stats.minimum+' minimum. '};
+  const status=a.active_lora?'LoRA active. ':a.lora_runs?.length?'Trained. No active LoRA. ':'No active LoRA. ';
+  const train=/\b(train|retrain|(?:start|begin|queue|launch|run|kick off)(?: the| a| lora)* training|(?:start|queue|run) (?:the )?lora)\b/.test(text);
+  const generate=views&&/\b(prepare|generate|make|create)\b/.test(text);
+  const evaluate=/\b(evaluate|test)\b/.test(text)&&training;
+  if(blocked||[train,generate,evaluate].filter(Boolean).length!==1||/\b(and|then|all|or|is|was|has|did|when)\b/.test(text)){
+    reply.message+=status+(dataset?.dataset_reviewed?'Dataset saved. ':'Review and save a dataset before training. ')+stats.note;
+  }else if(generate&&a.kind!=='prop'){
+    reply.action='reference_views';
+    reply.label='Generate views for '+stats.title;
+    if(/\bfull body\b/.test(text))reply.look='body';
+  }else if(evaluate){
+    const run=a.lora_runs?.at(-1);
+    if(!run)reply.message+='Complete a training run before evaluation.';
+    else {reply.action='evaluate_lora';reply.run=run.job_id;reply.label='Evaluate latest run for '+stats.title;}
+  }else if(train){
+    if(!dataset?.dataset_reviewed)reply.message+='Training is blocked. Review the selection and save this dataset first. '+stats.note;
+    else if(!p.trainer_status?.ready)reply.message+='The local trainer is unavailable. Check Setup.';
+    else{
+      reply.action='train_lora';
+      reply.label='Start training '+stats.title;
+      reply.message+='Use the saved dataset of '+dataset.images.length+' images · '+dataset.family+' · '+dataset.steps+' steps.';
+    }
+  }
+  return reply;
+}
+function toggleChat(open){
+  const box=$('#directorChat');
+  box.hidden=!open;
+  $('#chatToggle').setAttribute('aria-expanded',String(open));
+  if(open)$('#cutInstruction')?.focus?.();
+}
+$('#chatToggle').onclick=()=>toggleChat($('#directorChat').hidden);
+$('#chatClose').onclick=()=>toggleChat(false);
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&!$('#directorChat').hidden)toggleChat(false);
+  if(event.target?.id==='cutInstruction'&&event.key==='Enter'&&!event.shiftKey&&!event.isComposing){
+    event.preventDefault();
+    $('#directorChat [data-ask-director]').click();
+  }
+});
+function translatedRequest(p,route,instruction){
+  const id=route.subject;
+  if(route.action==='status')return {message:(p.preparation||[]).filter(it=>it.stage==='ready').length+' sets ready · '+trainingJobs.length+' training or evaluation jobs in progress. '+(p.waiting||'')};
+  if(route.action==='prepare')return {action:'prepare',message:'Draft missing designs and views from the story and references. Stop for review.',label:'Start preparation'};
+  if(route.action==='render')return {action:'render',message:'Use the current film brief and approved references. Studio will check readiness before starting a new cut.',label:'Make video'};
+  if(route.action==='train_saved')return directorRequest(p,'Train all saved sets');
+  if(route.action==='preview_direction'&&p.director?.current)return {preview:true};
+  if(!id||!p.assets[id])return {message:'Name one subject and what you want to do, or describe an edit to a current cut.'};
+  const verb={review:'Show best views for ',train:'Start training ',generate_views:'Generate views for ',evaluate:'Evaluate LoRA for '}[route.action];
+  if(!verb)return {message:'Please clarify the request.'};
+  return directorRequest(p,verb+id);
+}
+let chatProposal=null;
+async function askDirector(confirm=false){
+  const instruction=$('#cutInstruction').value.trim();
+  const answer=$('#directorAnswer');
+  const p=renderedProject;
+  if(!p||p.id!==current||!instruction){answer.textContent='Choose a production and enter your direction.';return;}
+  let reply=directorRequest(p,instruction);
+  if(confirm){
+    if(!chatProposal||chatProposal.revision!==revision||chatProposal.instruction!==instruction||chatProposal.project!==current){
+      answer.textContent='Your project or instruction changed. Send the request again.';
+      return;
+    }
+    reply=chatProposal.reply;
+    chatProposal=null;
+  }else{
+    chatProposal=null;
+    // Common named shortcuts remain responsive while the GPU is busy.
+    if(reply.preview||(!reply.target&&!reply.action&&!reply.shadow)){
+      answer.textContent='Reading your request with the local language model…';
+      try{
+        const route=await api('/api/director-chat',{project_id:current,instruction});
+        if(current!==p.id||answer!==$('#directorAnswer')||instruction!==$('#cutInstruction').value.trim())return;
+        reply=translatedRequest(p,route,instruction);
+      }catch(error){
+        if(answer!==$('#directorAnswer')||instruction!==$('#cutInstruction').value.trim())return;
+        answer.textContent=error.message+' Try a named shortcut or Preview changes for a film note.';
+        return;
+      }
+    }
+  }
+  if(reply.preview){
+    answer.textContent='Sending the change to the Director for a preview…';
+    await command('preview_direction','',{instruction});
+    if(current===p.id)$('#directorAnswer').textContent=$('#message').textContent;
+    return;
+  }
+  if(confirm&&reply.action==='prepare'){
+    await setStudioMode('simple');
+    answer.textContent=renderedProject.autobuild?'Preparing references. Watch progress in Jobs.':$('#message').textContent;
+    return;
+  }
+  if(confirm&&reply.action==='render'){
+    const start=$('.director [data-action="direct"]:not([data-resume])');
+    if(!start||start.disabled){answer.textContent='Wait for the current cut to finish.';return;}
+    toggleChat(false);
+    start.click();
+    return;
+  }
+  if(reply.action==='train_lora'&&renderedProject.preparation?.some(it=>it.id===reply.target&&['ready','evaluate','publish_lora'].includes(it.stage))){
+    reply.message='This dataset already has a completed training run. Review the result before deciding to retrain.';
+    delete reply.action;
+  }
+  if(reply.action==='train_lora'&&trainingJobs.some(j=>j.payload.target===reply.target)){
+    reply.message='This subject already has a training or evaluation job. Check the LoRA training queue.';
+    delete reply.action;
+  }
+  if(reply.action==='train_lora'&&studyPanel(reply.target)?.querySelector('[data-action="train_lora"]')?.disabled){
+    reply.message='Review and save pending dataset changes before training.';
+    delete reply.action;
+  }
+  if(confirm&&reply.action==='train_saved'){
+    if(answer.textContent.indexOf(reply.message)!==0)return askDirector(false);
+    answer.textContent='Check the LoRA training queue below.';
+    return queueSaved();
+  }
+  if(confirm&&reply.action){
+    answer.textContent='Sending request…';
+    const extra=reply.run?{run_id:reply.run}:reply.look?{look:reply.look}:{};
+    await command(reply.action,reply.target,extra);
+    if(current===p.id)$('#directorAnswer').textContent=$('#message').textContent;
+    return;
+  }
+  if(reply.action)chatProposal={instruction,project:current,revision,reply};
+  const active=trainingJobs.find(j=>j.payload.target===reply.target);
+  answer.innerHTML='<p>'+esc(reply.message)+'</p>'+(reply.shadow?image(p.shadow_designs[reply.shadow].preview):'')+
+    (active?'<p>'+esc(active.kind==='train_lora'?'Training':'Evaluation')+' · '+esc(active.status)+(active.queue_position?' #'+Number(active.queue_position):'')+'</p>':'')+
+    (reply.target?'<button type="button" data-study-open="'+esc(reply.target)+'">Review for LoRA</button>':'')+
+    (reply.action?'<button type="button" class="primary" data-confirm-director>'+esc(reply.label)+'</button>':'');
+  answer.scrollIntoView({block:'nearest'});
+}
 function directionEditor(p,cut){
   const draft=p.direction_preview;
-  let html='<section class="cutNote"><h3>Direct a change</h3><p>Describe a shot, a sequence or the whole cut. The Director keeps timing and audio fixed. Previewing does not start a render.</p>';
+  let html='<section class="cutNote"><p>Try “Show me the yellow dog’s best views” or “Start training Wang Cai”. Shot edits open a preview.</p>';
   if(cut.last_direction)html+='<details><summary>Last applied direction</summary><p>'+esc(cut.last_direction)+'</p></details>';
   html+='<label>Direction<textarea id="cutInstruction" rows="4" maxlength="4000" placeholder="In the last chorus, follow one singer from her feet to her face. Reveal her identity only on the last beat.">'+esc(draft?.instruction||'')+'</textarea></label>'+
-    button('preview_direction','Preview changes');
+    '<button type="button" data-ask-director>Send</button>'+(cut.current?button('preview_direction','Preview changes'):'')+'<div id="directorAnswer" role="status"></div>';
   if(draft){
     html+='<h4>'+esc(draft.intent)+'</h4><p>'+esc(draft.instruction)+'</p>';
     for(const key of draft.dirty){
@@ -636,11 +1134,9 @@ function directorPanel(p){
       <p id="screeningEvidence"></p><details id="screeningPanel" hidden></details><p class="muted" id="screeningCorrection"></p><div id="screeningReferences"></div></div></div></div>`;
     if(active&&session.status!=='failed')return html+'</section>';
   }
-  html+=`<label>Shots per group<input id="sequenceSize" type="number" min="0" max="1000" step="1" value="${Number(cut?.sequence_size??10)}"></label>
-    <p class="muted">Finish each group and check its cuts before moving on. Extensions stay with the original shot. Set 0 to batch across the whole film.</p>`;
-  html+=softwareCreditFields('director',cut);
+  html+='<div class="advanced-only"><label>Shots per group<input id="sequenceSize" type="number" min="0" max="1000" step="1" value="'+Number(cut?.sequence_size??10)+'"></label>'+
+    '<p class="muted">Linked shots wait for the preceding clip. Set 0 to batch across the film.</p>'+softwareCreditFields('director',cut)+'</div>';
   if(cut){
-    if(cut.current)html+=directionEditor(p,cut);
     if(cut.plan_adaptations?.length)html+=`<details><summary>Director plan refinements · ${cut.plan_adaptations.length}</summary>${cut.plan_adaptations.map(item=>{const {src,targets}=adaptationLabels(item);return `<p><b>${esc(item.kind==='split'?`Split ${src} → ${targets}`:`Enriched ${src}`)}</b><br>${esc(item.diagnosis||item.reason)}</p>`;}).join('')}</details>`;
     if(Object.keys(cut.observations||{}).length)html+=`<details><summary>What the director saw in the references</summary>${Object.entries(cut.observations).map(([id,text])=>`<p><b>${esc(p.assets[id]?.name||id)}</b> · ${esc(text)}</p>`).join('')}</details>`;
     if(!cut.current)html+='<p>Earlier cut · production inputs have changed.</p>';
@@ -694,7 +1190,17 @@ function draw(p){
   revision=p.revision; lastDrawn=p.revision;
   let out=`<section><div class="row"><h2>${esc(p.title)}</h2><span class="pill">${esc(p.mode)}</span><span class="pill">revision ${p.revision}</span></div>`;
   out+=button('pause',p.paused?'Resume production':'Pause after active work','',`data-paused="${!p.paused}"`);
-  out+='</section>'+directorPanel(p)+prepBoard(p)+studyBoard(p);
+  out+='</section>'+guide(p)+queuePanel()+directorPanel(p)+prepBoard(p)+studyBoard(p);
+  const chat=$('#chatBody');
+  const same=chat.project===p.id;
+  const text=same?$('#cutInstruction')?.value:'';
+  chat.project=p.id;
+  chat.innerHTML=directionEditor(p,p.director||{});
+  chatProposal=null;
+  if(text&&!p.direction_preview)$('#cutInstruction').value=text;
+  if(p.direction_preview)toggleChat(true);
+  $('#chatToggle').hidden=!current;
+  showMode();
   out+=`<details id="library" ${p.screening||p.director||p.opening?.length||p.storyline?.[0]?.directed_action?'':'open'}><summary>Production library · ${Object.values(p.assets).filter(a=>a.approved).length} published bibles · ${p.shots.length} planned shots · Manual controls</summary><section>`;
   out+=button('autobuild','Run automatically until review');
   if(p.image_model)out+=`<p class="muted">当前图像模型：${esc(p.image_model)}</p>`;
@@ -848,14 +1354,13 @@ function draw(p){
     out+='</fieldset>';
     out+=a.approved?`<button disabled>Published · v${esc(a.approved.version)}</button>`:button('approve_asset','Publish design',a.id);
     const performer=p.assets[p.performance_roles?.[a.id]?.body];
-    if(performer?.approved){
+    if(p.preparation?.some(it=>it.id===a.id&&it.fixed_shadow)){
+      out+='<p>Approved shadow · Reuse saved projection and outline directly.</p>'+image(p.shadow_designs[a.id].preview);
+    }else if(performer?.approved){
       out+='<p>Performed by '+esc(performer.name)+' · Shared identity. No separate training.</p>';
     }else if(['character','location','prop'].includes(a.kind)&&a.approved){
       const training=a.lora_training||{},trigger=training.trigger||'studio_'+a.id,trainingFamily=training.family||p.trainer_status?.default_family||'flux2_klein_4b';
       const kindTitle=a.kind==='location'?'场景地点 LoRA 训练 (Location LoRA)':a.kind==='prop'?'道具 LoRA 训练 (Prop LoRA)':'角色 LoRA 训练 (Character LoRA)';
-      const studies=studyImages(a),masters=studies.some(r=>r.alternate_design)?[]:(a.approved.images||[]);
-      const sources=[...masters.filter(r=>r.role!=='design_sheet'),...studies];
-      const unique=[...new Map(sources.map(r=>[r.sha256,r])).values()];
       out+=`<details data-study-panel="${esc(a.id)}"><summary>${kindTitle} · ${a.active_lora?'已绑定版本 · Active':training.dataset_reviewed?'训练集已保存 · Dataset saved':'未发布 · Inactive'}</summary><p class="muted">${p.trainer_status?.ready?'训练器已安装':'训练器尚未就绪'} · 训练与图像生成共用队列。至少选择 ${a.kind==='character'?5:4} 张审核通过的单视角参考图。请排除拼图、变形脸和场景不一致的图片。</p><label>模型架构<select data-train="family"><option value="flux2_klein_4b" ${trainingFamily==='flux2_klein_4b'?'selected':''}>FLUX.2 Klein 4B</option><option value="flux3" ${trainingFamily==='flux3'?'selected':''}>FLUX 3 Image Klein</option></select></label><label>唯一触发词<input data-train="trigger" value="${esc(trigger)}"></label><div class="row"><label>Steps<input type="number" data-train="steps" min="1" max="4000" value="${training.steps||1000}"></label><label>Rank<select data-train="rank">${[4,8,16,32].map(v=>`<option ${v===(training.rank||16)?'selected':''}>${v}</option>`).join('')}</select></label><label>Resolution<select data-train="resolution">${[512,768,1024].map(v=>`<option ${v===(training.resolution||512)?'selected':''}>${v}</option>`).join('')}</select></label></div>`;
       if(a.kind!=='prop')out+=button('reference_views','Generate another set of views',a.id);
       if(a.kind==='character'&&a.form!=='shadow'&&!a.approved.design_spec?.species&&a.approved.images?.some(v=>['identity_photo','face_closeup'].includes(v.role))){
@@ -863,22 +1368,29 @@ function draw(p){
           [['body','Full body'],['hair','Hair up'],['glasses','Glasses'],['qipao','Qipao'],['wrap','Ivory wrap'],['silhouette','Shadow'],['latin','Latin dance'],['nightgown','Satin nightgown']].map(([look,label])=>
             button('reference_views',label,a.id,'data-look="'+look+'"')).join('')+'</div>';
       }
-      const minimum=a.kind==='character'?5:4;
-      const count=unique.filter(v=>!v.excluded&&training.images?.some(i=>i.sha256===v.sha256)).length;
-      out+='<h4>Review images · '+esc(a.name)+'</h4><p>Open a photo to inspect it. Tick only the views you approve. Saving a dataset does not start training.</p>'+
+      const {minimum,options,recommended,title:subject,note,screened}=trainingOptions(p,a);
+      const count=options.filter(v=>v.selected).length;
+      out+='<h4>Review images · '+esc(subject)+'</h4><p>'+esc(note)+'</p>'+
+        '<p>'+(training.images?'Saved choices restored.':'Eligible generated views start checked. Original references are optional.')+
+        ' Open a photo to inspect it. Remove any inconsistent views. Check the save button for the current training mode.</p>'+
+        '<div class="row"><button type="button" data-pick="suggested">Use '+(screened?'recommended views':'angle suggestions')+' ('+recommended+')</button>'+
+        '<button type="button" data-pick="generated">Select all eligible generated views</button><button type="button" data-pick="none">Clear selection</button></div>'+
         '<p class="training-count" aria-live="polite" data-training-count data-minimum="'+minimum+'">'+selectionText(count,minimum)+'</p><div class="training-grid">';
       const excluded=[];
-      for(const ref of unique){
-        const code=studies.includes(ref)?'D'+(studies.indexOf(ref)+1):'M'+(masters.indexOf(ref)+1);
+      for(const choice of options){
+        const {ref,code,generated,suggested,selected,saved,reason}=choice;
         const title=code+' · '+(ref.role||'reference').replaceAll('_',' ');
-        if(ref.excluded){excluded.push('<p>'+esc(title)+' · '+esc(ref.excluded)+'</p>');continue;}
-        const saved=training.images?.find(row=>row.sha256===ref.sha256);
         const url=esc(mediaUrl(ref.path));
-        out+=`<div class="card" data-training-image="${esc(ref.path)}"><a class="training-preview" target="_blank" rel="noopener" href="${url}"><img loading="lazy" src="${url}" alt="${esc(a.name+' '+title)}"><span>${esc(title)} ↗</span></a><label class="training-pick"><input type="checkbox" data-training-selected ${saved?'checked':''}>Include in dataset · 选择此图</label><small data-training-size></small>${ref.screening_note?'<p>'+esc(ref.screening_note)+'</p>':''}<label>训练描述（须包含触发词）<textarea data-training-caption rows="3">${esc(saved?.caption||trigger+', '+(ref.study_description||a.description)+', '+ref.role.replaceAll('_',' '))}</textarea></label></div>`;
+        if(choice.excluded){
+          excluded.push(`<p><input type="checkbox" disabled aria-label="Excluded"><a target="_blank" rel="noopener" href="${url}">${esc(title)} ↗</a> · ${esc(choice.excluded)}</p>`);
+          continue;
+        }
+        const badge=suggested?(choice.screened?'Recommended':'Angle suggestion'):generated?'Eligible · check':'Original or imported';
+        out+=`<div class="card" data-training-image="${esc(ref.path)}"><strong class="${suggested?'success':'muted'}" data-advice>${badge}</strong><a class="training-preview" target="_blank" rel="noopener" href="${url}"><img loading="lazy" src="${url}" alt="${esc(subject+' '+title)}"><span>${esc(title)} ↗</span></a><label class="training-pick"><input type="checkbox" data-hash="${esc(ref.sha256)}" data-training-selected ${selected?'checked':''} ${generated?'data-generated':''} ${suggested?'data-suggested':''}>Include in dataset · 选择此图</label><small data-training-size></small>${reason?'<p>'+esc(reason)+'</p>':''}<label>训练描述（须包含触发词）<textarea data-training-caption rows="3">${esc(saved?.caption||trigger+', '+(ref.study_description||a.description)+', '+ref.role.replaceAll('_',' '))}</textarea></label></div>`;
       }
       out+='</div>';
       if(excluded.length)out+='<details><summary>Excluded · '+excluded.length+'</summary>'+excluded.join('')+'</details>';
-      out+=`<label><input type="checkbox" data-training-reviewed>我已逐张审核所选图片，确认同一主体/场景、无变形、不是拼图</label>${button('save_lora_dataset','保存审核后的训练集',a.id)}${button('train_lora','加入 LoRA 训练队列',a.id,p.trainer_status?.ready&&training.dataset_reviewed?'':'disabled')}<label>导入额外单视角训练图（文件路径）<input data-field="training_path"></label>${button('import_training_image','导入训练图',a.id)}<p class="muted">小于 200 steps 的运行仅用于训练器测试，不能发布。训练权重还必须在当前生成模型上生成四张独立测试图并审核。</p>`;
+      out+=`<p>Confirm that you reviewed all selected single views for identity, structure and defects.</p>${button('save_lora_dataset','Confirm review &amp; save dataset · 确认并保存',a.id,count>=minimum&&count<=100?'class="primary"':'disabled class="primary"')}${button('train_lora','加入 LoRA 训练队列',a.id,p.trainer_status?.ready&&training.dataset_reviewed?'':'disabled')}<label>导入额外单视角训练图（文件路径）<input data-field="training_path"></label>${button('import_training_image','导入训练图',a.id)}<p class="muted">小于 200 steps 的运行仅用于训练器测试，不能发布。训练权重还必须在当前生成模型上生成四张独立测试图并审核。</p>`;
       if(a.active_lora)out+=`<p>已绑定：${esc(a.active_lora.trigger)} · ${esc(a.active_lora.family)} · ${esc(a.active_lora.job_id.slice(0,8))}</p>`;
       for(const run of a.lora_runs||[]){
         out+=`<article data-lora-run="${esc(run.job_id)}"><h4>${esc(run.family)} · ${run.steps} steps · ${esc(run.job_id.slice(0,8))}</h4>${button('evaluate_lora','生成四场景 LoRA 验收图',a.id)}${(run.evaluation?.images||[]).map(row=>`<div><small>${esc(row.test)}</small>${image(row)}</div>`).join('')}<label><input type="checkbox" data-lora-review="identity">四张图均保持批准的主体/场景身份</label><label><input type="checkbox" data-lora-review="anatomy">结构/人体无明显变形</label><label><input type="checkbox" data-lora-review="consistency">不同角度、光线和构图符合要求</label>${button('publish_lora','发布并绑定 LoRA',a.id,run.steps>=200&&run.evaluation?.adapter_graph_verified&&run.evaluation?.images?.length===4?'':'disabled')}<p class="muted">绑定后，使用此资产的未接受关键帧需重新生成和审核；已有已接受片段时禁止替换绑定。</p></article>`;
@@ -973,6 +1485,7 @@ function draw(p){
   const release=p.release_audit;
   out+=`<section><h2>Release quality gate</h2><p>${release?.ready?'All clips have current recorded reviews. Ready to assemble.':`${release?.issues?.length??p.shots.length} clips need review or correction before release.`}</p><p class="muted">Generated does not mean quality approved. Reviews are tied to the exact file, prompts, keyframe and audio. Changes invalidate the review. An unavailable automatic reviewer is never counted as a pass.</p>${release?.issues?.length?`<details><summary>Release blockers</summary><ul>${release.issues.map(issue=>`<li>${esc(shotLabel(issue.shot_id))}: ${esc(issue.reason)}</li>`).join('')}</ul></details>`:''}${softwareCreditFields('release')}${button('export','Export film & production manifest','',release?.ready?'':'disabled')}${p.export?`<video controls src="${esc(mediaUrl(p.export.path))}"></video><a href="${esc(mediaUrl(p.export.manifest_path))}">Production manifest</a>`:''}</section>`;
   $('#production').innerHTML=out+'</details>';
+  showBatch();
   showScreening(p);
   const draft=sessionStorage.getItem('design-draft-'+current);
   if(draft){try{const values=JSON.parse(draft),form=document.querySelector('[data-newasset]');for(const [key,value] of Object.entries(values)){const field=form.querySelector(`[data-field="${key}"]`);if(field)field.value=value;}form.open=true;}catch{sessionStorage.removeItem('design-draft-'+current);}}
@@ -996,12 +1509,12 @@ function drawJobs(jobs,screening){
   }
   const active=jobs.find(j=>j.status==='running')||pending[pending.length-1];
   const elapsed=j=>{const seconds=Math.max(0,Math.floor(Date.now()/1000-j.created));return `${Math.floor(seconds/60)}m ${seconds%60}s since queued`;};
-  $('#activity').innerHTML=active?`<b>${esc(active.kind)} · ${esc(active.status)}</b> · ${elapsed(active)}<p>Server checked at ${esc(new Date().toLocaleTimeString())}. ${active.status==='running'?'The worker has claimed this job; this status alone does not prove the model is advancing.':''} This stage does not report a reliable completion percentage.</p><a href="#jobs">View job status and errors ↓</a>`:`<b>No queued or running jobs.</b> · Server checked at ${esc(new Date().toLocaleTimeString())}<a href="#jobs"> · View job history ↓</a>`;
+  $('#activity').innerHTML=active?`<b>${esc(active.kind)} · ${esc(active.status)}</b> · ${elapsed(active)}<p>Server checked at ${esc(new Date().toLocaleTimeString())}. ${active.progress?.completed_steps==null?'Waiting for progress from the worker.':''}</p><a href="#jobs">View job status and errors ↓</a>`:`<b>No queued or running jobs.</b> · Server checked at ${esc(new Date().toLocaleTimeString())}<a href="#jobs"> · View job history ↓</a>`;
   const priority=j=>j.status==='running'?0:j.status==='queued'?1:2;
   const ordered=[...jobs].sort((a,b)=>priority(a)-priority(b)||(priority(a)<2?a.created-b.created:b.created-a.created));
   const isActive=j=>['running','queued','uncertain'].includes(j.status);
   const history=ordered.filter(j=>!isActive(j));
-  const card=j=>`<article class="card"><b>${esc(j.kind)}</b> · ${esc(j.status)}${j.status==='queued'?` · ${j.queue_position?`waiting #${j.queue_position}`:'paused'}`:''} · ${esc(shotLabel(j.payload.target))} · request ${esc(j.id.slice(0,8))}<p>${esc(j.error)}</p>${j.status==='queued'?button('cancel_job','Remove from queue',j.id):''}${j.status==='uncertain'?`<button data-reconcile="${esc(j.id)}">Check for completed result</button><p>If no result can be recovered, check ComfyUI and any planning process before resolving.</p><button data-resolve="${esc(j.id)}">I checked: this job is no longer running</button>`:''}</article>`;
+  const card=j=>`<article class="card"><b>${esc(j.kind)}</b> · ${esc(j.status)}${j.status==='queued'?` · ${j.queue_position?`waiting #${j.queue_position}`:'paused'}`:''} · ${esc(renderedProject?.assets?.[j.payload.target]?.name||shotLabel(j.payload.target))} · request ${esc(j.id.slice(0,8))}<p>${esc(j.error)}</p>${j.status==='queued'?button('cancel_job','Remove from queue',j.id):''}${j.status==='uncertain'?`<button data-reconcile="${esc(j.id)}">Check for completed result</button><p>If no result can be recovered, check ComfyUI and any planning process before resolving.</p><button data-resolve="${esc(j.id)}">I checked: this job is no longer running</button>`:''}</article>`;
   const open=$('#jobHistory')?.open;
   const directorJob=ordered.find(j=>j.id===screening?.id&&isActive(j));
   const details=$('#directorJob')?.open;
@@ -1031,10 +1544,11 @@ function drawAssetStatus(jobs){
 }
 async function refresh(force=false){
   checkConnection();
-  if(!current)return;
+  if(!current){$('#chatToggle').hidden=true;toggleChat(false);return;}
   const requested=current;
   try{ const data=await api('/api/project?id='+current);
     if(requested!==current)return;
+    trainingJobs=data.jobs.filter(j=>['train_lora','evaluate_lora'].includes(j.kind)&&['running','queued','uncertain'].includes(j.status));
     drawJobs(data.jobs,data.project.screening);
     const listening=[...document.querySelectorAll('audio,video')].some(player=>!player.paused&&!player.ended);
     const session=data.project.screening;
@@ -1048,6 +1562,7 @@ async function refresh(force=false){
     for(const b of document.querySelectorAll('.director button[data-action]'))b.disabled=!!running&&b.dataset.action!=='resume_director';
     if($('#retake'))$('#retake').onchange=e=>{$('#directorFilm').currentTime=Number(e.target.selectedOptions[0].dataset.start);};
     drawAssetStatus(data.jobs);
+    showTrainingQueue();
   }catch(error){notice(error.message,true);$('#activity').textContent='Connection lost: live job status is unavailable. '+error.message;}
 }
 $('#copyBible').onclick=async()=>{
@@ -1118,7 +1633,8 @@ $('#create').addEventListener('submit',async event=>{
   if(file&&file!==reviewedFile)return notice('Wait for a valid bible preview before creating the production.',true);
   const story=String(f.get('story')||''), scriptText=String(f.get('script_text')||'').trim();
   if(!story.trim()&&!scriptText)return notice('Provide a story synopsis or paste a script / novel before creating the production.',true);
-  const data={title:f.get('title'),story,script_text:scriptText,mode:f.get('mode'),publish_references:$('#publishReferences').checked,prepare_views:$('#prepareViews').checked,preparation_required:$('#prepRequired').checked,
+  const workflow=studioMode();
+  const data={title:f.get('title'),story,script_text:scriptText,mode:f.get('mode'),workflow_mode:workflow,publish_references:$('#publishReferences').checked,prepare_views:workflow==='simple',preparation_required:workflow==='simple'||$('#prepRequired').checked,
     music:{source:f.get('music_source'),lyrics_applicable:f.get('lyrics_applicable')==='yes',lyrics:f.get('lyrics'),input_path:f.get('music_path'),generation_prompt:f.get('music_prompt')}};
   const submit=form.querySelector('[type=submit]');
   submit.disabled=true;
@@ -1127,6 +1643,7 @@ $('#create').addEventListener('submit',async event=>{
     current=r.project.id;globalThis.localStorage?.setItem('studio-project',current);$('#newProject').open=false;
     if(file){form.reset();$('#prepareViewsRow').hidden=true;reviewedFile=null;$('#biblePreview').textContent='';$('#publishBible').hidden=true;$('#musicIntake').hidden=true;}
     await projects();await refresh(true);notice('Production created.');
+    if(workflow==='simple'&&!r.project.autobuild)await setStudioMode('simple');
   }catch(error){notice(error.message,true);}
   finally{submit.disabled=false;}
 });
@@ -1142,8 +1659,55 @@ $('#refresh').onclick=()=>refresh(true);
 const readScenePlan=card=>Object.fromEntries([...card.querySelectorAll('[data-plan]')].map(el=>[el.dataset.plan,el.value]));
 document.addEventListener('click',async event=>{
   const b=event.target.closest('button');if(!b)return;
+  if(b.hasAttribute('data-ask-director')||b.hasAttribute('data-confirm-director')){
+    b.disabled=true;
+    try{await askDirector(b.hasAttribute('data-confirm-director'));}finally{b.disabled=false;}
+    return;
+  }
+  if(b.hasAttribute('data-retry-preview')){
+    const img=b.parentElement.querySelector('img');
+    img.dataset.attempt='0';
+    retryPreview(img);
+    return;
+  }
+  if(b.hasAttribute('data-start-set')){
+    const target=b.closest('.training-queue').querySelector('[data-ready-sets]').value;
+    if(studyPanel(target)?.querySelector('[data-action="train_lora"]')?.disabled)return reportQueue('Save your edits before training.');
+    if(savedTargets(renderedProject,trainingJobs).some(it=>it.id===target))await trainingSequence([target]);
+    return;
+  }
+  if(b.hasAttribute('data-hold-training')){
+    return trainingSequence(trainingJobs.filter(j=>j.kind==='train_lora'&&j.status==='queued').map(j=>j.id),true);
+  }
+  if(b.dataset.guide){
+    const area=b.dataset.guide;
+    if(area==='design')openSection([...document.querySelectorAll('[data-asset]')].find(el=>el.dataset.asset===b.dataset.subject));
+    else openSection($(({gallery:'#studyBoard',music:'#library',library:'#library',film:'.director'})[area]));
+    return;
+  }
+  if(b.dataset.mode)return setStudioMode(b.dataset.mode);
+  if(b.hasAttribute('data-train-saved'))return queueSaved();
+  if(b.hasAttribute('data-save-gallery'))return saveGallery();
+  if(b.dataset.galleryGroup){
+    let count=0,sets=0;
+    for(const panel of document.querySelectorAll('[data-study-panel]')){
+      const id=panel.dataset.studyPanel;
+      if(b.dataset.set?b.dataset.set!==id:renderedProject.assets[id].lora_training?.dataset_reviewed)continue;
+      if(![...document.querySelectorAll('[data-gallery-count]')].some(el=>el.dataset.galleryCount===id))continue;
+      selectTrainingGroup(panel,b.dataset.galleryGroup);
+      count+=panel.querySelectorAll('[data-training-selected]:checked').length;
+      sets++;
+    }
+    if(!b.dataset.set)for(const el of document.querySelectorAll('.gallery-actions [data-gallery-status]'))el.textContent=count+' selected across '+sets+' unsaved sets. Confirm and save the batch below.';
+    return;
+  }
+  if(b.dataset.pick){
+    selectTrainingGroup(b.closest('[data-study-panel]'),b.dataset.pick);
+    return;
+  }
   if(b.dataset.studyOpen){
-    const panel=[...document.querySelectorAll('[data-study-panel]')].find(el=>el.dataset.studyPanel===b.dataset.studyOpen);
+    toggleChat(false);
+    const panel=studyPanel(b.dataset.studyOpen);
     if(panel){
       for(let el=panel;el;el=el.parentElement)if(el.tagName==='DETAILS')el.open=true;
       panel.scrollIntoView({block:'start'});
@@ -1195,8 +1759,8 @@ document.addEventListener('click',async event=>{
   const target=b.dataset.target, container=b.closest('[data-asset],[data-shot],[data-newasset],[data-storyshot]');
   const field=name=>container?.querySelector(`[data-field="${name}"]`)?.value||'';
   let extra={};
-  if(action==='set_preparation')extra={enabled:b.dataset.enabled==='true'};
   if(action==='preview_direction')extra={instruction:$('#cutInstruction').value.trim()};
+  if(action==='set_preparation')extra={enabled:b.dataset.enabled==='true'};
   if(action==='apply_direction'&&$('#cutInstruction').value.trim()!==renderedProject.direction_preview?.instruction){
     notice('Preview your edited instruction before applying it.',true);return;
   }
@@ -1226,7 +1790,15 @@ document.addEventListener('click',async event=>{
   if(action==='sign_off')extra.reviewed=$('#filmReviewed').checked;
   if(action==='import_training_image')extra.path=field('training_path');
   if(action==='reference_views'&&b.dataset.look)extra={look:b.dataset.look};
-  if(action==='save_lora_dataset')extra={family:container.querySelector('[data-train=family]').value,trigger:container.querySelector('[data-train=trigger]').value.trim(),steps:Number(container.querySelector('[data-train=steps]').value),rank:Number(container.querySelector('[data-train=rank]').value),resolution:Number(container.querySelector('[data-train=resolution]').value),reviewed_dataset:!!container.querySelector('[data-training-reviewed]').checked,images:[...container.querySelectorAll('[data-training-image]')].filter(row=>row.querySelector('[data-training-selected]').checked).map(row=>({path:row.dataset.trainingImage,reviewed:true,caption:row.querySelector('[data-training-caption]').value.trim()}))};
+  if(action==='save_lora_dataset'){
+    const panel=b.closest('[data-study-panel]');
+    if(studioMode()==='simple'){
+      b.disabled=true;
+      try{await saveGallery(panel);}finally{if(b.isConnected)updateSelection(panel);}
+      return;
+    }
+    extra=datasetFields(panel);
+  }
   if(['evaluate_lora','publish_lora'].includes(action)){const run=b.closest('[data-lora-run]');extra={run_id:run.dataset.loraRun};if(action==='publish_lora')extra={...extra,reviewed_identity:run.querySelector('[data-lora-review=identity]').checked,reviewed_anatomy:run.querySelector('[data-lora-review=anatomy]').checked,reviewed_consistency:run.querySelector('[data-lora-review=consistency]').checked};}
   if(action==='align_music')extra.language=$('#musicLanguage')?.value.trim()||'auto';
   if(['save_music_alignment','approve_music_alignment'].includes(action))extra={reviewed_flags:!!$('#reviewSongWarnings')?.checked,lines:[...document.querySelectorAll('[data-lyricid]')].map(row=>({id:row.dataset.lyricid,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value),vocal_gender:row.querySelector('[data-vocal-gender]')?.value||'unknown'})),sections:[...document.querySelectorAll('[data-sectionid]')].map(row=>({id:row.dataset.sectionid,label:row.querySelector('[data-label]').value,start:Number(row.querySelector('[data-start]').value),end:Number(row.querySelector('[data-end]').value)}))};
@@ -1274,4 +1846,4 @@ document.addEventListener('input',event=>{
   const form=event.target.closest('[data-newasset]');if(!form||!current)return;
   sessionStorage.setItem('design-draft-'+current,JSON.stringify(Object.fromEntries([...form.querySelectorAll('[data-field]')].map(el=>[el.dataset.field,el.value]))));
 });
-checkConnection();projects().then(()=>refresh(true)).catch(error=>notice(error.message,true));setInterval(()=>refresh(false),2000);
+showMode();checkConnection();projects().then(()=>refresh(true)).catch(error=>notice(error.message,true));setInterval(()=>refresh(false),2000);

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="studio-token" content="TOKEN_PLACEHOLDER"><title>Creative Studio</title><link rel="stylesheet" href="/style.css"></head>
-<body><header><div><h1>Creative Studio</h1></div><select id="projects" aria-label="Open project"></select><button id="refresh">Refresh</button></header>
+<body><header><div><h1>Creative Studio</h1></div><nav id="studioModes" aria-label="Studio mode"><button type="button" data-mode="simple">Simple</button><button type="button" data-mode="advanced">Advanced</button></nav><select id="projects" aria-label="Open project"></select><button id="refresh">Refresh</button></header>
 <p id="connection" role="status">Checking ComfyUI connection…</p><aside id="message" role="status"></aside>
 <details id="setup"><summary id="setupSummary">Checking tools and models…</summary>
 <div class="row"><button type="button" id="checkSetup">Check again</button>
@@ -15,9 +15,11 @@
 <label>Word or rich text with embedded pictures · up to 32 MB<input type="file" id="bibleFile" accept=".docx,.rtf"></label>
 <div id="biblePreview" aria-live="polite"></div>
 <label id="publishBible" hidden><input id="publishReferences" type="checkbox">I reviewed the pictures and approve the pictured designs for directing. Text-only designs stay in draft.</label>
-<label id="prepareViewsRow" hidden><input type="checkbox" checked id="prepareViews">Prepare individual cast and location views locally after publishing the Bible. Training stays off.</label>
+<p id="prepareViewsRow" hidden>Simple prepares views from published references automatically. Advanced lets you choose when to generate them.</p>
 </div>
 <label>Title<input name="title" required placeholder="My test film"></label>
+
+<p class="muted">Simple uses supplied images or designs cast and locations from the story. Review each design before publishing. Saving a reviewed dataset in Simple also starts training. Switch modes in the production at any time.</p>
 <label><input id="prepRequired" type="checkbox" checked>Prepare and review cast, locations and LoRAs before filming</label>
 <label>Production type<select name="mode"><option value="dialogue">Story with dialogue</option><option value="silent">Silent visual story</option><option value="music">Music video</option></select></label>
 <div id="musicIntake" hidden><h3>Music comes first</h3>
@@ -33,4 +35,6 @@
 </details>
 <button type="submit" class="primary">Create production</button></form></details>
 <section id="activity" role="status" aria-live="polite"></section><main id="production"></main><section id="jobs"></section>
+<button id="chatToggle" aria-label="Director chat" aria-expanded="false" aria-controls="directorChat" type="button"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 14a4 4 0 0 1-4 4H9l-6 4V7a4 4 0 0 1 4-4h9a4 4 0 0 1 4 4Z"/><path d="M7 9h9M7 13h6"/></svg> Director</button>
+<aside id="directorChat" aria-label="Director chat" hidden><div class="row"><h2>Director chat</h2><button type="button" aria-label="Close chat" id="chatClose">×</button></div><div id="chatBody"></div></aside>
 <script type="module" src="/app.js"></script></body></html>

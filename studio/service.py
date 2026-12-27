@@ -139,6 +139,10 @@ class Studio:
                 story = chapters[active - 1]["text"][:12000]
         def initialize(project):
             project["preparation_required"]=data.get("preparation_required") is True
+            if data.get("workflow_mode") == "simple":
+                project.update(workflow_mode="simple", autobuild=True, preparation_required=True)
+            elif data.get("workflow_mode") == "advanced":
+                project["workflow_mode"] = "advanced"
             root = self.store.root / "projects" / project["id"]
             if project["mode"] == "music" and music["source"] == "external":
                 music["input"] = media.import_file(root, music["input_path"], "audio")
@@ -151,7 +155,8 @@ class Studio:
             if data.get("world_continuity"):
                 project["world_continuity"] = copy.deepcopy(data["world_continuity"])
         project=self.store.create(data.get("title", ""), story, data.get("mode", "dialogue"), music, initialize)
-        if (imported and data.get("publish_references") is True and data.get("prepare_views",True)
+        if (imported and data.get("workflow_mode") != "advanced"
+                and data.get("publish_references") is True and data.get("prepare_views",True)
                 and hasattr(self.engine,"client") and character_angles.inputs(project,"")):
             try:
                 self.queue(project,"reference_views","",{})
@@ -159,6 +164,34 @@ class Studio:
                 message="Bible imported. Reference views were not queued. "+str(exc)[:180]
                 project=self.store.update(project["id"],project["revision"],lambda p:p.update(waiting=message))
         return project
+
+    def _save_datasets(self, project, requests, *, batch):
+        """Validate all selections within one store revision. Never queue a job here."""
+        if not isinstance(requests, list) or not requests:
+            raise ValueError("Choose one or more reviewed datasets.")
+        busy = {j["target"] for j in self.store.summaries(project["id"])
+                if j["kind"] in {"train_lora", "evaluate_lora"} and j["status"] in {"queued", "running", "uncertain"}}
+        assets = project["assets"]
+        for row in requests:
+            target = row.get("target") if isinstance(row, dict) else None
+            asset = assets.get(target) if isinstance(target, str) else None
+            if not asset or asset["kind"] not in lora_training.TRAINABLE_KINDS or not asset.get("approved"):
+                raise ValueError("Publish the character, location or prop design before preparing its training dataset.")
+            if character_angles.shared_performer(project, target):
+                raise ValueError("This role shares its performer. Use the original cast dataset.")
+            if target in busy:
+                raise ValueError("Wait for this asset training/evaluation job before editing its dataset or binding.")
+            if batch and (asset.get("lora_training") or {}).get("dataset_reviewed"):
+                raise ValueError(f"{asset['name']} already has a saved dataset. Edit it individually.")
+            try:
+                spec = lora_training.settings(row, asset)
+            except ValueError as exc:
+                raise ValueError(f"{asset['name']} · {exc}") from exc
+            if any(other["id"] != target and spec["trigger"] in {
+                    (other.get("lora_training") or {}).get("trigger"), (other.get("active_lora") or {}).get("trigger")}
+                   for other in assets.values()):
+                raise ValueError("Each asset needs a different LoRA trigger. This trigger belongs to another asset.")
+            asset["lora_training"] = spec
 
     def command(self, project_id: str, data: dict) -> dict:
         project = self.store.get(project_id)
@@ -175,7 +208,7 @@ class Studio:
             return {"job":self.store.resume_director(project_id, job["id"], project["revision"])}
         if action not in {"pause","cancel_job","direct"} and any(
                 j["kind"]=="direct" and j["status"] in {"queued","running","uncertain"}
-                for j in self.store.jobs(project_id)):
+                for j in self.store.summaries(project_id)):
             raise Conflict("A director cut is in progress. Pause it and remove the waiting job before editing the production.")
         if action in ("preview_direction","apply_direction","discard_direction","direct") and any(
                 j["kind"]=="preview_direction" and j["status"] in ("queued","running","uncertain")
@@ -297,7 +330,11 @@ class Studio:
                 tid = str(data.get("target") or data.get("theme_id") or "").strip()
                 p["ost_palette"] = [t for t in ost_score.normalize_palette(p.get("ost_palette") or []) if t["id"] != tid]
                 return
-            if action in {'save_lora_dataset','import_training_image','publish_lora'}:
+            if action in {'save_lora_dataset', 'save_lora_datasets'}:
+                batch = action == 'save_lora_datasets'
+                self._save_datasets(p, data.get('datasets') if batch else [data], batch=batch)
+                return
+            if action in {'import_training_image','publish_lora'}:
                 if character_angles.shared_performer(p,data.get("target")):
                     raise ValueError("This role shares its performer. Use the original cast dataset.")
                 asset=p['assets'].get(data.get('target'))
@@ -310,11 +347,6 @@ class Studio:
                     if any(i['sha256']==item['sha256'] for i in asset.get('training_images',[])):
                         raise ValueError('This training image is already imported.')
                     asset.setdefault('training_images',[]).append({**item,'role':'training_reference'})
-                elif action=='save_lora_dataset':
-                    spec=lora_training.settings(data,asset)
-                    if any(other['id']!=asset['id'] and spec['trigger'] in {(other.get('lora_training') or {}).get('trigger'),(other.get('active_lora') or {}).get('trigger')} for other in p['assets'].values()):
-                        raise ValueError('Each asset needs a different LoRA trigger; this trigger belongs to another asset.')
-                    asset['lora_training']=spec
                 else:
                     if not all(data.get(key) is True for key in ('reviewed_identity','reviewed_anatomy','reviewed_consistency')):
                         raise ValueError('Review identity, anatomy/structure and all four evaluation scenes before publishing a LoRA.')
@@ -468,6 +500,10 @@ class Studio:
                 p["autobuild"]=False
                 return
             if action == "autobuild":
+                if data.get("workflow_mode") in {"simple", "advanced"}:
+                    p["workflow_mode"] = data["workflow_mode"]
+                    if p["workflow_mode"] == "simple":
+                        p["preparation_required"] = True
                 p["autobuild"] = bool(data.get("enabled", True))
                 jobs = self.store.jobs(project_id)
                 p["auto_ack"] = jobs[0]["id"] if jobs else ""
@@ -872,7 +908,7 @@ class Studio:
             asset=project['assets'].get(target)
             if not asset or asset['kind'] not in lora_training.TRAINABLE_KINDS or not asset.get('approved') or not asset.get('lora_training'):
                 raise ValueError('Save a reviewed training dataset for this published asset first.')
-            if any(j['kind'] in {'train_lora','evaluate_lora'} and j['payload'].get('target')==target and j['status'] in {'queued','running','uncertain'} for j in self.store.jobs(project['id'])):
+            if any(j['kind'] in {'train_lora','evaluate_lora'} and j['target']==target and j['status'] in {'queued','running','uncertain'} for j in self.store.summaries(project['id'])):
                 raise ValueError('This asset already has a queued/running training task.')
             if kind=='train_lora':
                 if not lora_training.backend_status(getattr(self.engine,'config',{}).get('lora_training',{}))['ready']:
@@ -1469,6 +1505,8 @@ class Studio:
         return True
 
     def next_stage(self, project: dict) -> tuple:
+        if project.get("workflow_mode") == "simple":
+            return preparation.simple_task(project)
         if project["mode"] == "music" and not project["music"].get("prepared"):
             return "prepare_music", "", ""
         if project["mode"] == "music" and project["music"].get("lyrics_applicable"):
@@ -1549,7 +1587,7 @@ class Studio:
             project = self.store.get(summary["id"])
             if not project.get("autobuild") or project["paused"]:
                 continue
-            jobs = self.store.jobs(project["id"])
+            jobs = self.store.summaries(project["id"])
             if any(j["status"] in {"running", "queued", "uncertain"} for j in jobs):
                 continue
             if jobs and jobs[0]["status"] == "failed" and jobs[0]["id"] != project.get("auto_ack"):

@@ -181,6 +181,11 @@ def make_handler(studio: Studio, token: str):
                     raise ValueError("Request must be a JSON object.")
                 if path == "/api/create":
                     return self.send_json({"project": studio.create(data)}, 201)
+                if path == "/api/director-chat":
+                    from . import director_chat
+                    project = studio.store.get(data["project_id"])
+                    reply = director_chat.route(studio.engine.config, project, data.get("instruction"))
+                    return self.send_json(reply)
                 if path == "/api/command":
                     return self.send_json(studio.command(data["project_id"], data))
                 if path == "/api/resolve":
@@ -213,12 +218,17 @@ def main():
         serve(args)
 
 
+class StudioHTTPServer(ThreadingHTTPServer):
+    # The cast gallery can request several rows at once on the loopback socket.
+    request_queue_size = 64
+
+
 def serve(args):
     store = Store(args.data)
     engine = LiveEngine(store.root, json.loads(Path(args.config).read_text(encoding="utf-8")))
     studio = Studio(store, engine)
     token = secrets.token_urlsafe(32)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(studio, token))
+    server = StudioHTTPServer(("127.0.0.1", args.port), make_handler(studio, token))
     stopped = threading.Event()
 
     def worker():

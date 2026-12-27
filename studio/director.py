@@ -1086,6 +1086,8 @@ def run(studio, job):
         raise Pending("Paused between director steps.")
     if basis(live) != job["payload"]["basis"]:
         raise Conflict("Production changed while directing. Start a fresh cut.")
+    if project.get("shadow_designs"):
+        project = shadow_projection.with_designs(project)
     directory = studio.engine.directory(job)
     checkpoint = directory/"cut.json"
     state = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.exists() else start(studio.engine, job, project)

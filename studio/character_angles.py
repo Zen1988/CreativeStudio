@@ -154,6 +154,11 @@ def sources(asset):
     return ref,back
 
 
+def animal_body(asset,ref):
+    return next((v for role in ("full_body_profile","full_body_front")
+                 for v in asset["approved"]["images"] if v["role"]==role and v["sha256"]!=ref["sha256"]),None)
+
+
 def graph(asset,angle,model,attempt=0):
     ref,back=sources(asset)
     if angle not in angles(asset) or model not in ("flux2","flux3"):
@@ -208,9 +213,14 @@ def graph(asset,angle,model,attempt=0):
             prompt=(direction+" A single full-length photograph of the same person. Preserve the face, hair, "
                     "build, proportions, costume and lighting. Keep both feet in frame. "+facts)
         elif mode=="animal":
-            prompt=(direction+" Same single animal as the reference. Full body, paws and tail visible. "
+            body=animal_body(asset,ref)
+            if body and len(refs)==1:
+                refs.append(body)
+            prompt=(direction+" One animal. Match the head, muzzle and ears to reference 1. "+
+                    ("Reference 2 shows the same animal. Match its coat pattern, build and tail. " if len(refs)>1 else "")+
+                    "Full body, paws and tail visible. "
                     "Natural stance. Keep species, shoulder height, muzzle, ear shape, fur markings and collar. "
-                    "No people or additional animals. "+str(spec.get("body",""))+" "+direction)
+                    "No people or additional animals. "+facts+" "+str(spec.get("body",""))+" "+str(spec.get("outfit",""))+" "+direction)
         else:
             prompt=(direction+" Preserve the exact anonymous silhouette and proportions of the figure in this "
                     "dark room. Keep hair outline, clothing, pose and warm rim light. Entire figure visible, "
@@ -320,6 +330,8 @@ def generate(studio,job,asset,model,attempt=0,progress=None,*,only=None,directio
     from . import director
     ref,back=sources(asset)
     media.verify(ref)
+    if category(asset)=="animal" and (body:=animal_body(asset,ref)):
+        media.verify(body)
     replacements=replacement_studies(asset)
     if replacements:
         media.verify(replacements[0])
