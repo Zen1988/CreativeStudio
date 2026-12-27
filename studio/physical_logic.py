@@ -83,7 +83,8 @@ def tether_rule(text,assets,actors):
 
 def needs_slack(shot,fields):
     """A change of tension needs room to move. A shot already under tension is different."""
-    opening=shot.get("original_image_prompt") or fields.get("image_prompt") or shot["image_prompt"]
+    opening=(shot.get("filmed_entry",{}).get("reveal_prompt") or shot.get("original_image_prompt")
+             or fields.get("image_prompt") or shot["image_prompt"])
     action=(shot.get("original_motion_prompt") or fields.get("motion") or shot["motion_prompt"]).removeprefix(opening)
     if re.search(r"\b(?:no|without|zero) (?:any )?slack\b|没有余量|沒有餘量",opening,re.I):
         return False
@@ -185,6 +186,8 @@ def resolve(shot, assets, scene):
     if tether:
         if needs_slack(shot,fields):
             tether["opening_slack"]=True
+        if shot.get("filmed_entry",{}).get("post_reveal") and shot.get("relation")=="continue":
+            tether["reveal_by"]=19  # First full view at 0.75 seconds, counted from frame one at 24 fps.
         plan["tether"] = tether
     return plan
 
@@ -410,10 +413,11 @@ def recheck_tether(engine,job,images,plan,report):
     from . import frame_review
     enum=lambda *v: {"type":"string","enum":[*v,"unclear"]}
     text={"type":"string","minLength":8,"maxLength":210}
-    fields=frame_review.obj(dict(collar_detail=text,near=enum("fastened","loose","hidden"),
-        post_detail=text,far=enum("left_post","right_post","fixed_post","other","free","offscreen"),
-        span_detail=text,span=enum("continuous","gap","floating","hidden"),
-        curve_detail=text,curve=enum("slack","straight","strained")))
+    # Collect the observations before any free text can exhaust the response budget.
+    fields=frame_review.obj(dict(near=enum("fastened","loose","hidden"),
+        far=enum("left_post","right_post","fixed_post","other","free","offscreen"),
+        span=enum("continuous","gap","floating","hidden"),curve=enum("slack","straight","strained"),
+        collar_detail=text,post_detail=text,span_detail=text,curve_detail=text))
     question=("Inspect only the animal tether in this opening still. Trace from collar fastener to post. "
               "Choose fastened if a link visibly joins the collar ring, left_post or right_post by which side "
               "of the image the fastening is on, continuous for an unbroken series of links between both. "
@@ -425,20 +429,55 @@ def recheck_tether(engine,job,images,plan,report):
               "Slack requires a clear hanging curve with room to step. A straight diagonal is straight. "
               "Use strained for a pulled neck. Use unclear for any unverified feature.")
     obs=engine.survey_opening(job,question,fields,images)
-    if any(len(str(obs.get(k+"_detail") or "").strip())<8 for k in ("collar","post","span","curve")):
-        return None
-    sample={k:obs.get(k) for k in ("near","span","far")}
-    sample["evidence"]=" ".join(obs[k+"_detail"] for k in ("collar","post","span","curve"))
+    sample={k:obs.get(k,"unclear") for k in ("near","span","far")}
+    curve=obs.get("curve","unclear")
+    details=[]
+    for key,field in (("near","collar"),("far","post"),("span","span"),("curve","curve")):
+        detail=str(obs.get(field+"_detail") or "").strip()
+        if len(detail)>=8 and len(detail.split())>=2:
+            details.append(detail)
+        elif key=="curve":
+            curve="unclear"
+        else:
+            sample[key]="unclear"
+    sample["evidence"]=" ".join(details)
     # An inconclusive answer about a different endpoint does not erase a
     # documented contact. Never replace a new gap, loose link or hidden end.
     prior=(report.get("tether") or {}).get("frame_1") or {}
     if isinstance(prior,dict) and len(str(prior.get("evidence") or "").strip())>=8:
-        retained=[k for k in ("near","far","span") if sample[k]=="unclear"
-                  and prior.get(k) not in (None,"unclear","hidden")]
+        retained=[k for k,valid in (("near",{"fastened"}),("far",{"left_post","right_post","fixed_post"}))
+                  if sample[k]=="unclear" and prior.get(k) in valid]
         if retained:
             sample.update({k:prior[k] for k in retained})
             sample["evidence"]+=" Prior observation ("+", ".join(retained)+"): "+prior["evidence"]
-    return {**report,"tether":{"frame_1":sample},"opening_curve":obs.get("curve")}
+    # A hanging span and a detached span have different physical evidence.
+    # Ask for geometry without showing either earlier verdict or the script.
+    attached=sample["near"]=="fastened" and sample["far"] in {"left_post","right_post","fixed_post"}
+    if attached and (sample["span"] in ("unclear","floating") or
+                     (plan["tether"].get("opening_slack") and curve=="unclear")):
+        trace=engine.survey_opening(job,
+            "Study this single image. Starting at the collar, follow each link to the post ring. "
+            "Is there one continuous path, a visible break, or a hidden segment? A suspended U can be connected. "
+            "Compare the lowest point with both attachment heights. Use below_both for a clearly sagging arc, "
+            "direct for a straight line. Does the collar visibly pull on the neck? "
+            "Describe the path, its lowest point and any break in one short sentence. Do not infer hidden links.",
+            frame_review.obj(dict(path=enum("connected","broken","hidden"),low=enum("below_both","direct"),
+                                  neck=enum("relaxed","pulled"),observation=text)),images)
+        proof=str(trace.get("observation") or "").strip()
+        if len(proof.split())>=4:
+            sample["evidence"]=(proof+" "+sample["evidence"]).strip()
+            if trace.get("path")=="broken":
+                sample["span"]="gap"
+            elif trace.get("path")=="connected" and sample["span"] in ("unclear","floating"):
+                sample["span"]="continuous"
+            if curve=="unclear":
+                if trace.get("neck")=="pulled":
+                    curve="strained"
+                elif trace.get("low")=="direct":
+                    curve="straight"
+                elif trace.get("low")=="below_both" and trace.get("neck")=="relaxed":
+                    curve="slack"
+    return {**report,"tether":{**(report.get("tether") or {}),"frame_1":sample},"opening_curve":curve}
 
 
 def verify(plan, report, count, temporal):

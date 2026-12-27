@@ -122,8 +122,21 @@ def exit_reference(state,i):
         return clip
 
 
+def separate_timeline(state,index):
+    """A change of scene or camera alone does not establish elapsed time."""
+    if not index:
+        return False
+    left,right=state["shots"][index-1:index+1]
+    if right.get("relation")!="new_scene":
+        return False
+    if chapter_break(left,right):
+        return True
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    return bool(right.get("edit_reset") and join.get("next")==right["id"] and join.get("mode")=="time_jump")
+
+
 def needs_source(state,i):
-    if not i:
+    if not i or separate_timeline(state,i):
         return False
     left,right=state["shots"][i-1:i+1]
     if kind(left,right)=="eyeline match":
@@ -133,13 +146,85 @@ def needs_source(state,i):
             (join.get("next")==right["id"] and join["mode"]=="same_view" and kind(left,right)!="hard cut"))
 
 
+def post_reveal(state,i):
+    """Only an authored pass and reaction at the shared post can bridge these distinct sets."""
+    from . import story_rhythm
+    if not i or not state.get("sequence_size"):
+        return False
+    left,right=state["shots"][i-1:i+1]
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    if (join.get("next")!=right["id"] or join.get("mode")!="cause_effect"
+            or right.get("camera_bridge") or right.get("duration",0)<2
+            or chapter_break(left,right) or right.get("edit_reset")
+            or join.get("bridge")!=story_rhythm.POST_REVEAL):
+        return False
+    authored=" ".join(s.get(k,"") for s in (left,right)
+                      for k in ("motion_prompt","original_motion_prompt","image_prompt","original_image_prompt"))
+    return bool(not take_flow.CUT.search(authored) and not re.search(
+        r"reverse angle|next night|later that|反打|次晚",authored,re.I)
+        and (story_rhythm.transition(state,i-1) or {}).get("bridge")==story_rhythm.POST_REVEAL)
+
+
+def can_inherit(state,i):
+    """A match in theme alone cannot justify borrowing the camera."""
+    if not i or not state.get("sequence_size"):
+        return False
+    left,right=state["shots"][i-1:i+1]
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    mode=join.get("mode")
+    reveal=post_reveal(state,i)
+    split=bool(right.get("relation")=="cut" and right.get("split_from")
+               and right["split_from"]==left.get("split_from") and not take_flow.CUT.search(
+                   left.get("motion_prompt","")+" "+right.get("original_image_prompt",right["image_prompt"])))
+    if ((right.get("relation")!="new_scene" and not split) or join.get("next")!=right["id"]
+            or (not reveal and mode not in ("same_view","guided_move","visual_echo","match_action"))
+            or kind(left,right) not in ("same space","scene change")
+            or right.get("chapter_start") or right.get("edit_reset") or black_hold.requested(state,i)
+            or (shared_surface(left,right) and (shot_conditioning.projected(right,{}) or right.get("match_surface")))):
+        return False
+    before=left.get("outgoing",{})
+    after=right.get("incoming",{})
+    if not before.get("location_id") or not after.get("location_id"):
+        return False
+    bridge=right.get("camera_bridge") or join.get("bridge","")
+    text=" ".join([left.get("motion_prompt",""),right.get("image_prompt",""),right.get("motion_prompt",""),bridge])
+    if re.search(r"hard cut|cut closer|reverse angle|smash cut|jump cut|fade to|flashback|time.skip|"
+                 r"(?:hours?|days?|years?|months?) later|next (?:day|morning|night)|later that|daybreak|\bday \d+\b|"
+                 r"次日|翌日|隔天|第二天|次晨|天亮|转眼|闪回|反打|硬切|跳切|切近景|切黑",text,re.I):
+        return False
+    if any(before.get(k,{})!=after.get(k,{}) for k in ("held_props","outfits","mechanisms","entity_states")):
+        return False
+    if split and before==after:
+        return True
+    if mode=="visual_echo":
+        # The preceding wide shot may already have travelled to the destination.
+        return bool(arrival(left,right) and shot_conditioning.empty_cast(left)
+                    and shot_conditioning.empty_cast(right) and shot_conditioning.forward_move(right["motion_prompt"]))
+    if reveal:
+        return True
+    if before["location_id"]!=after["location_id"]:
+        return False
+    if mode=="match_action":
+        # A second performer may enter the moving frame. Never drop a visible
+        # subject or switch to a reaction angle just because an action matches.
+        return bool(bridge and before.get("cast") and set(before["cast"])<=set(after.get("cast",[]))
+                    and not take_flow.CUT.search(left["motion_prompt"]+" "+right["image_prompt"]))
+    if mode=="same_view":
+        return before==after and not take_flow.CUT.search(left.get("motion_prompt","")+" "+right["image_prompt"])
+    # The camera can discover people beyond frame, but must never erase a visible actor.
+    return bool(bridge and (before==after or (right.get("camera_bridge")
+                and set(before.get("cast",[]))<=set(after.get("cast",[])))))
+
+
 def waits_for_exit(state,i):
     """A POV needs the filmed gaze for planning, but must never inherit the observer's frame."""
-    return bool(i and (kind(*state["shots"][i-1:i+1])=="eyeline match" or camera_link(state,i-1) or needs_source(state,i)))
+    return bool(i and (kind(*state["shots"][i-1:i+1])=="eyeline match" or camera_link(state,i-1) or needs_source(state,i) or can_inherit(state,i)))
 
 
 def camera_link(state,i):
     left,right=state["shots"][i:i+2]
+    if right.get("filmed_entry") and right.get("camera_bridge"):
+        return right["camera_bridge"]
     if kind(left,right) in ("continuation","hard cut"):
         return ""
     join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
@@ -426,6 +511,8 @@ def boundary_cues(state,index):
     after = protect_endpoint(shots[index],plans.get(shots[index]["id"],{}))
     if before.get("kind")=="arrival":
         before = arrival(shots[index-1],shots[index]) or before
+    if index+1<len(shots) and post_reveal(state,index+1) and can_inherit(state,index+1):
+        after={**after,"exit":"Track past the walkers as they leave the frame. Finish moving around the gatepost, its edge still visible in the foreground."}
     return take_flow.boundary(take_flow.direction(state,index),layout_cue(shots[index],before.get("entry","")),
                               after.get("lead",""),after.get("exit",""))
 
@@ -636,10 +723,10 @@ def finish_exit(studio, node, video, white=False):
 
 
 def pending(state):
-    """An edit is approved only for the exact pair of reviewed clips."""
+    """Require a matching reviewed pair only where the two shots share continuity."""
     for i,(a,b) in enumerate(zip(state["shots"],state["shots"][1:])):
         left,right = [state["takes"].get(s["id"],{}) for s in (a,b)]
-        if not left.get("video_pass") or not right.get("video_pass"):
+        if not left.get("video_pass") or not right.get("video_pass") or separate_timeline(state,i+1):
             continue
         pair = [left["video"]["sha256"],right["video"]["sha256"]]
         prior = state.get("edits",{}).get(a["id"],{})
@@ -647,16 +734,38 @@ def pending(state):
             yield i,pair
 
 
+def opening_context(state,index):
+    """Only the current pair can supply a planned edit or a transition note."""
+    left,right=state["shots"][index-1:index+1]
+    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
+    if join.get("next")!=right["id"]:
+        join={}
+    before,after=(state["takes"][s["id"]] for s in (left,right))
+    cut=kind(left,right)
+    independent=bool(separate_timeline(state,index) and before.get("video_pass") and after.get("image_pass"))
+    return dict(cut=cut,mode=join.get("mode"),cue=join.get("bridge",""),
+                independent=independent,notes=after.get("entry_notes",""))
+
+
+def opening_signature(state,index,pair):
+    left,right=state["shots"][index-1:index+1]
+    return contracts.digest(["entry-v2",pair,left["motion_prompt"],right["image_prompt"],
+                             boundary_cues(state,index)[0],opening_context(state,index)])
+
+
 def opening_match(engine,job,state,index):
     """Check a saved opening against the actual outgoing frames before spending a video render."""
     from . import frame_review
     left,right=state["shots"][index-1:index+1]
+    context=opening_context(state,index)
+    cue=context["cue"]
+    if context["independent"]:
+        return dict(status="independent",connection=cue,mode=context["mode"])
     old=state["takes"][left["id"]]["video"]
     new=state["takes"][right["id"]]["image"]
-    join=state.get("production_bible",{}).get("joins",{}).get(left["id"],{})
-    cue=join.get("bridge","") if join.get("next")==right["id"] else ""
+    note=(" Transition direction: "+context["notes"][:500]) if context["notes"] else ""
     echo=""
-    if cue and join.get("mode")=="visual_echo" and kind(left,right)=="scene change":
+    if cue and context["mode"]=="visual_echo" and kind(left,right)=="scene change":
         echo=(" Different locations are intentional. Judge the recurring visual cue across two distinct sets. "
               "Do not require the same buildings or fixtures. Identify what carries over visibly. "
               "If the planned cue is absent or contradicted, report the mismatch. Cue: "+cue[:360])
@@ -668,12 +777,12 @@ def opening_match(engine,job,state,index):
             "finish in the opening frame. Use conflict only for a specific visible mismatch. "
             "Outgoing action: "+left["motion_prompt"][:480]+
             " Incoming framing: "+right["image_prompt"][:480]+
-            " Planned connection: "+boundary_cues(state,index)[0][:350]+echo)
+            " Planned connection: "+boundary_cues(state,index)[0][:350]+" "+cue[:360]+echo+note)
     schema=frame_review.obj(dict(exit={"type":"string","minLength":6,"maxLength":220},
                                  entry={"type":"string","minLength":6,"maxLength":220},
                                  status={"type":"string","enum":["consistent","conflict","unclear"]}))
     result=engine.survey_opening(job,prompt,schema,[("A1",a),("A2",b),("B",new)])
-    if not entry_evidence(result):
+    if result.get("status") not in ("consistent","conflict") or not entry_evidence(result):
         text={"type":"string","minLength":16,"maxLength":210}
         fields=frame_review.obj(dict(outgoing_detail=text,incoming_detail=text,connection=text,
                                      status=schema["properties"]["status"]))
@@ -684,7 +793,7 @@ def opening_match(engine,job,state,index):
                "direction and physical state are credible across the cut. For the same view require matching "
                "landmarks and motion. Use consistent for a supported cut, conflict for a visible contradiction "
                "and unclear for insufficient evidence. Type: "+kind(left,right)+". Planned cue: "+cue[:360]+
-               " Outgoing: "+left["motion_prompt"][:430]+" Opening: "+right["image_prompt"][:400]+echo)
+               " Outgoing: "+left["motion_prompt"][:430]+" Opening: "+right["image_prompt"][:400]+echo+note)
         second=engine.survey_opening(job,retry,fields,[("Previous penultimate frame",a),
                         ("Previous last frame",b),("Proposed next opening",new)])
         result=dict(exit=second.get("outgoing_detail",""),entry=second.get("incoming_detail",""),
@@ -722,9 +831,10 @@ def review(engine,job,state,i,*,second_look=False):
     directory = engine.directory(job)
     flow = take_flow.direction(state,i+1) if cut=="continuation" else {}
     path_link = camera_link(state,i)
+    action_link=(right.get("filmed_entry") or {}).get("action_phase")
     for side,video in zip(("A","B"),clips):
         duration = float(video["duration"])
-        times = [max(0,duration-.5),None,None] if side=="A" else [None,None,min(.45,duration/2)]
+        times = [max(0,duration-.5),None,None] if side=="A" else [None,None,min(2/24 if action_link else .45,duration/2)]
         edge = iter(overlap.pair(engine,video,directory,side=="A"))
         if (flow or path_link or shared_surface(left,right) or cut=="eyeline match") and side=="B":
             times.extend([duration/2,duration-.08])
@@ -826,7 +936,25 @@ def review(engine,job,state,i,*,second_look=False):
             prompt+=" Trace the guided camera path through B4 and B5: "+path_link
         if flow:
             prompt+=" Require uninterrupted motion: "+flow["cue"]
+    if right.get("filmed_entry") or (right.get("split_from") and can_inherit(state,i)):
+        prompt+=(" Compare the position and scale of the same physical landmarks at A3 and B1. "
+                 "For a continuous move, a new object or a sudden jump back to a wider view "
+                 "is a missing entry even if the textures, color and weather match.")
+    for event in state.get("production_bible",{}).get("light_reveals",[]):
+        if event["shot"]==right["id"]:
+            prompt+=(" A motivated change of illumination is expected. Verify the intended reveal "
+                     "and the continuity of any visible surfaces. Reject a detached floating head. "
+                     "Any lettering is added later. Direction for B: "+event["direction"])
+    if action_link:
+        job={**job,"action_link":True}
+        prompt+=(" A2, A3, B1, B2 and B3 are consecutive frames across one action. Inspect the trajectory "
+                 "and phase of the movement. The action must continue at the same speed and direction without "
+                 "a reset, teleport or duplicated contact. Reaction follows contact. Judge the intended "
+                 "phase at the join, not whether the entire action already finished in A. "
+                 "Last observed phase: "+action_link+". Report action_continuity as consistent, broken or unclear.")
     result = engine.review_cut(job,prompt,images)
+    if action_link and isinstance(result,dict) and result.get("decision")=="pass" and result.get("action_continuity")!="consistent":
+        result["decision"]="uncertain"
     if path_link and isinstance(result,dict) and result.get("decision")=="pass" and result.get("camera_path")!="consistent":
         result["decision"]="uncertain"
     return settle_cut(result,cut,flow,plan,right)

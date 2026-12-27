@@ -64,6 +64,15 @@ class SceneLogicTests(unittest.TestCase):
         return director.inspect(reviewer,{},[("Bible reference for someone",{}),("Candidate image",{"path":"still"})],
                                 dict(authored_direction=direction,**extra))
 
+    def test_grip_comment_needs_a_separate_lighting_check(self):
+        first=dict(self.normal,origin="inconsistent")
+        crossed=dict(self.unexpected,observation="Light is consistent. However the physical interaction seems impossible.")
+        second=dict(source="Window on the left.",spill="Highlights on the same cheek.",defect="none",lighting="coherent")
+        result=self.inspect(Reviewer(first,crossed,second))
+        self.assertEqual(result["checks"]["scene_lighting"],"pass")
+        refused=self.inspect(Reviewer(first,crossed,dict(second,defect="Light comes from fingers.")))
+        self.assertNotEqual(refused["checks"]["scene_lighting"],"pass")
+
     def test_steady_effect_can_veto_a_pass(self):
         engine=Reviewer(self.ray,self.unexpected)
         result=self.inspect(engine)

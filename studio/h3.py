@@ -90,8 +90,8 @@ def graph(request,still,audio,duration):
     sigmas=add("schedule","BasicScheduler",model=model,scheduler="simple",steps=20,denoise=1.)
     samples=add("sample","SamplerCustomAdvanced",noise=noise,guider=guide,
                 sampler=sampler,sigmas=sigmas,latent_image=latent)
-    frames=add("decode","VAEDecode",samples=samples,vae=vae)
+    frames=workflows.decode_video(add,samples,vae,request["width"],request["height"])
     add("result","VHS_VideoCombine",images=frames,frame_rate=24.,loop_count=0,
         filename_prefix=request["output_prefix"],format="video/h264-mp4",pix_fmt="yuv420p",
-        crf=19,save_metadata=True,trim_to_audio=False,pingpong=False,save_output=True)
+        crf=16,save_metadata=True,trim_to_audio=False,pingpong=False,save_output=True)
     return g

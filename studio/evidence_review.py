@@ -83,10 +83,16 @@ def _group(engine,job,images,description,values,findings,evidence,disputed):
     return log["evidence_rechecks"]
 
 
+def age_conflict(obs):
+    return obs.get("age")=="consistent" and bool(re.search(
+        r"\b(?:looks?|appears?|seems?|visibly|noticeably) (?:slightly |much |a bit )?(?:older|younger)\b",
+        str(obs.get("age_evidence","")),re.I))
+
+
 def disputed_face(obs,group_match):
     mismatched=obs.get("identity")=="different"
     wrong=obs.get("gaze")=="wrong_target"
-    return (mismatched and group_match=="pass" or obs.get("alignment")=="misaligned" or
+    return (age_conflict(obs) or mismatched and group_match=="pass" or obs.get("alignment")=="misaligned" or
             obs.get("hair_length") in ("unclear","changed") or
             conflict("fail" if mismatched else "pass",obs.get("contour")) or
             conflict("fail" if wrong else "pass",obs.get("target_evidence")) or
@@ -133,7 +139,7 @@ def close_review(engine,job,key,name,first,fields,pictures,shot):
         f"Two closeups. A is the approved portrait of {name}. B is the enlarged face at position {pos} in this frame. "
         "In contour compare only visible nose profile and chin shape at equivalent angles. In eyes compare lid shape. "
         "Use one short sentence each. Never measure eye spacing across different head turns or in profile. "
-        "Ignore hair, glasses, expression, zoom and foreshortening. identity=same for compatible features, "
+        "Ignore hair, glasses, expression, zoom and foreshortening. identity=same requires two visibly matching landmarks, "
         "different requires an incompatible landmark beyond viewpoint, unclear if insufficient. "
         "Judge geometry in B alone. natural includes ordinary perspective. distorted requires a visible anatomical "
         "defect within B, independent of likeness. Name the defect.",
@@ -148,14 +154,28 @@ def close_review(engine,job,key,name,first,fields,pictures,shot):
         [pictures[-1],("Eye detail of "+name,crop)])
     extra=[]
     for verdict,detail in (("age","age_evidence"),("integration","light_evidence"),("hair_length","hair_evidence"),("build","build_evidence")):
-        if verdict in fields and (first.get(verdict) in (None,"unclear","composited","older","younger","changed","different")
+        if verdict in fields and ((verdict=="age" and age_conflict(first)) or first.get(verdict) in (None,"unclear","composited","older","younger","changed","different")
                                  or str(first.get(detail,"")).strip().lower() in ("","n/a","none","unknown","unclear")):
             extra.extend((detail,verdict))
+    compare_age="age" in extra
+    if compare_age:
+        extra.remove("age")
+        extra.remove("age_evidence")
     other=ask(extra,f"Inspect only {name} at position {pos} from screen left. Describe each visible comparison "
-             "before deciding. Check light across the jaw and neck, age and requested physical details. "
+             "before deciding. Check light across the jaw and neck and requested physical details. "
+             "If angle or lighting prevents comparison use unclear. "
              "hair_length=plausible when tied or tucked at a compatible length, hidden where ends are concealed, "
              "changed only for clearly incompatible lengths. For integration describe the cheek and neck light. "
              "Use unclear if you cannot tell.",[*pictures,("Subject detail",crop)]) if extra else {}
+    if compare_age:
+        # A close-up of the reference often reveals more pores than the wider film image.
+        age=ask(("age","age_evidence"),
+                "A is the approved portrait. B is the film face. Grade ONLY B relative to A. "
+                "Consistent means the same apparent age range. Fine lines, skin detail, light, stubble and "
+                "expression can vary. Older or younger requires a clear age range change in B supported by "
+                "structural differences in cheek volume or jaw. If obscured use unclear. Give one short reason "
+                "starting with B.",[("A portrait",pictures[0][1]),("B film",crop)])
+        other.update(age)
     return {**first,**identity,**gaze,**other}
 
 
@@ -179,17 +199,23 @@ def face(engine,job,result,key,name,group_match,first,fields,pictures,shot):
     schema.update(fields)
     prompt=(f"Independent visual check of {name}. Locate that actor in the opening and count people from screen left. "
             "Compare the jaw, nose, eye spacing and cheek shape with the individual portrait accounting for angle and expression. "
-            "Describe stable landmarks first. Same means compatible landmarks. Different requires a specific incompatible feature. "
+            "Describe stable landmarks first. Same requires two visible matches. Never infer eye spacing in profile. "
+            "Different requires a specific incompatible feature. "
             "Judge age, visible body proportions, hair length and integration separately. A ponytail may hide length. "
             "Describe where the opening eyes point, then compare with the written target. Never copy the portrait gaze. "
             "Use motivated for the requested target, wrong_target for a different visible target and no_target if unspecified. "
             "One visible eye is allowed when the other is obscured. If there is no visual basis choose unclear. "
             "Check your choices agree with your descriptions. Opening direction "+shot["image_prompt"][:970])
+    if "continuity" in fields:
+        from . import face_tracking
+        prompt+=face_tracking.appearance_check(name,shot["earlier_faces"][key])[1]
     second=close_review(engine,job,key,name,first,fields,pictures,shot)
     if second is None:
         second=engine.survey_opening(job,prompt,frame_review.obj(schema),pictures)
     _record(result,"opening_face_"+key,first,second)
     obs={k:second.get(k,"unclear") for k in fields}
+    if age_conflict(obs):
+        obs["age"]="unclear"
     if obs.get("alignment")=="misaligned" and not divergent_pupils(obs.get("target_evidence")):
         obs["alignment"]="unclear"
     if "position" in fields and first.get("position") not in (None,"unclear",obs["position"]):

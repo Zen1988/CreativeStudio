@@ -59,10 +59,15 @@ def fingerprint(beats,i,state,project):
     a,b=state["shots"][i:i+2]
     data=["paired-v2",beats[i:i+2],state.get("direction"),project.get("story"),
           state.get("titles"),b.get("chapter_start")]
+    for event in state.get("production_bible",{}).get("light_reveals",[]):
+        if event["shot"] in (a["id"],b["id"]):
+            data.append(event)
     if a["outgoing"].get("held_props"):
         data.extend([a["outgoing"]["held_props"],take_flow.action(a)[-240:]])
     if cuts.kind(a,{**b,"edit_reset":False})=="eyeline match":
         data.append("eyeline-v1")
+    if cue:=story_rhythm.transition(state,i):
+        data.append(cue)
     if cuts.rain_carry(a,b):
         data.append("rain-v1")
     if b.get("camera_bridge"):
@@ -86,6 +91,9 @@ def plan(engine,job,state,project,beats,i,compact=False):
         if edge:
             result["music_edge"]=edge["edge"]
         return result
+    cue=story_rhythm.transition(state,i)
+    if cue and cue["mode"] in allowed and not right.get("camera_bridge"):
+        return decision(**cue)
     if allowed==["guided_move"] and right.get("camera_bridge"):
         return decision("guided_move","Follow the scripted camera path into the next beat.",right["camera_bridge"])
     spec={"type":"object","additionalProperties":False,"required":["mode","why","bridge"],
@@ -102,6 +110,9 @@ def plan(engine,job,state,project,beats,i,compact=False):
           "titles":[t for t in state.get("titles",[]) if beats[i]["time"]<=t["start"]<
                     beats[i+1]["time"]+beats[i+1]["seconds"]],
           "A_leaving":beats[i],"B_entering":beats[i+1],"allowed_modes":allowed}
+    beats_in_light=state.get("production_bible",{}).get("light_reveals",[])
+    if any(event["shot"] in (left["id"],right["id"]) for event in beats_in_light):
+        data["light_reveals"]=beats_in_light
     if i+2<len(beats) and not cuts.chapter_break(right,state["shots"][i+2]):
         data["next_payoff"]=beats[i+2]
     if edge:
@@ -133,6 +144,10 @@ def plan(engine,job,state,project,beats,i,compact=False):
             "Choose continuous for an uninterrupted take. Use same_view ONLY if B can literally begin with A's "
             "last frame, identical framing, lens, subject positions and scale. A wide to a close-up changes view. "
             "Work backwards from next_payoff. How does the viewer discover the cause before the reaction? "
+            "Use a recurring physical cue already in the story to reveal one new thing on each beat. "
+            "If light_reveals is supplied follow its order. Preserve the unlit interval between reveals. "
+            "Do not repeat an impact at a split. Keep approach, contact and reaction in order. "
+            "A shared texture alone cannot justify switching cameras inside a continuous move. "
             "Use guided_move when one physical detail can lead the camera through two angles in the same space. "
             "In bridge specify the moving cue, shared landing point, then B's path to its subject. Consider an "
             "existing reflection, trail, shadow or gaze. Use only available surfaces and scripted subjects. "
@@ -181,6 +196,10 @@ def step(engine,job,state,project,progress):
         return False
     beats=[beat(state,i) for i in range(len(shots))]
     book=state.setdefault("production_bible",{"sets":{},"discoveries":{},"routes":{}})
+    schedule=story_rhythm.light_reveals(state)
+    if schedule!=book.get("light_reveals",[]):
+        book["light_reveals"]=schedule
+        return True
     joins=book.setdefault("joins",{})
     for left in shots[:-1]:
         key=left["id"]

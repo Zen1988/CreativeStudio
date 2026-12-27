@@ -15,8 +15,10 @@
 <label>Word or rich text with embedded pictures · up to 32 MB<input type="file" id="bibleFile" accept=".docx,.rtf"></label>
 <div id="biblePreview" aria-live="polite"></div>
 <label id="publishBible" hidden><input id="publishReferences" type="checkbox">I reviewed the pictures and approve the pictured designs for directing. Text-only designs stay in draft.</label>
+<label id="prepareViewsRow" hidden><input type="checkbox" checked id="prepareViews">Prepare individual cast and location views locally after publishing the Bible. Training stays off.</label>
 </div>
 <label>Title<input name="title" required placeholder="My test film"></label>
+<label><input id="prepRequired" type="checkbox" checked>Prepare and review cast, locations and LoRAs before filming</label>
 <label>Production type<select name="mode"><option value="dialogue">Story with dialogue</option><option value="silent">Silent visual story</option><option value="music">Music video</option></select></label>
 <div id="musicIntake" hidden><h3>Music comes first</h3>
 <label>Lyrics<select name="lyrics_applicable"><option value="no">Not applicable / instrumental</option><option value="yes">Lyrics apply</option></select></label>

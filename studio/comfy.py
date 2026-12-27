@@ -49,7 +49,7 @@ class Client:
         queue = self.request("/queue")
         return not any(item[1] != job_id for item in queue.get("queue_running", []) + queue.get("queue_pending", []))
 
-    def graph(self, job_id: str, graph: dict, directory: Path) -> dict:
+    def graph(self, job_id: str, graph: dict, directory: Path, *, after_prompt=None) -> dict:
         directory.mkdir(parents=True, exist_ok=True)
         receipt = directory / "outputs.json"
         missing = directory / "missing.json"
@@ -87,7 +87,11 @@ class Client:
         submission = {"prompt_id": job_id, "graph": graph}
         if marker.exists() and not self.director_run:
             raise Uncertain("Submission has no queue/history record. Check ComfyUI before explicitly resolving this job; it will not be resubmitted automatically.")
-        if queued:
+        # A Director reference pass can wait directly behind its own in-flight video.
+        # Never preempt it or enqueue behind an unrelated or additional job.
+        same_parent=(self.director_run and after_prompt and len(queued)==1 and
+                     queued[0][1]==after_prompt and not queue.get("queue_pending") and not marker.exists())
+        if queued and not same_parent:
             raise Pending("Another ComfyUI job is active; GPU work is serialized.")
         if marker.exists():
             saved = json.loads(marker.read_text(encoding="utf-8"))

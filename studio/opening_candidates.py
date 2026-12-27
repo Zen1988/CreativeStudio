@@ -1,6 +1,6 @@
 """Bounded opening comparisons. Keep the renderer warm, then judge the stills together."""
 from PIL import Image
-from . import edit_continuity,frame_review,media,overlap
+from . import edit_continuity,frame_review,media,overlap,workflows
 
 
 def begin(state,index,take,config,remaining,*,reuse=False):
@@ -25,9 +25,11 @@ def begin(state,index,take,config,remaining,*,reuse=False):
 
 
 def variant(worker,node,base):
-    """Same model, prompt, size and verified ingredients. Only the sampling seed changes."""
+    """Keep the renderer and verified ingredients. New widescreen options meet the shot minimum."""
     with Image.open(media.verify(base)) as im:
         size=list(im.size)
+        if im.width*9==im.height*16 and im.width<workflows.SHOT_STILL_SIZE[0]:
+            size=list(workflows.SHOT_STILL_SIZE)
     request={**node,"full_scene_caption":True,"opening_variant":True,"image_size":size}
     if base.get("still_profile"):
         request["still_profile"]=base["still_profile"]
@@ -48,7 +50,7 @@ def rank(engine,node,state,index,items):
     labels=list("ABC"[:len(items)])
     images=list(zip(labels,items))
     previous=state["takes"].get(state["shots"][index-1]["id"],{}) if index else {}
-    if previous.get("video_pass"):
+    if previous.get("video_pass") and not edit_continuity.separate_timeline(state,index):
         end=overlap.pair(engine,previous["video"],engine.directory(node),True)
         images=[("Previous exit 1",end[0]),("Previous exit 2",end[1])]+images
     shot=state["shots"][index]

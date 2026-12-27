@@ -28,6 +28,34 @@ class FaceTrackingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.report()
 
+    def test_visible_blur_also_samples_clear_frames_on_each_side(self):
+        for n in range(37,41):
+            self.reply["windows"][(n-1)//8]["frames"][str(n)]["face_a"]="distorted"
+        self.assertTrue({34,43}.issubset(self.report()["face_tracks"]["a"]["frames"]))
+
+    def test_retry_recovers_slots_from_same_pass_only(self):
+        row=dict(id="a",stage="image",sha256="first",decision="pass",checks=dict(face_match="pass",
+                 opening_face_a="pass"),reviewed_portraits={"a":"portrait"},face_identities={"a":"same"},face_slots={"a":1})
+        take=dict(image=dict(path="x",sha256="first"),image_pass=True)
+        state=dict(takes={"a":take},reviews=[row])
+        face_tracking.restore(state,"a")
+        self.assertEqual(face_tracking.appearances(take)["a"]["slot"],1)
+        for variant in (dict(withdrawn=True),dict(sha256="other"),dict(decision="uncertain")):
+            take["image"].pop("approved_faces",None)
+            state["reviews"]=[dict(row,**variant)]
+            face_tracking.restore(state,"a")
+            self.assertFalse(face_tracking.appearances(take))
+
+    def test_repeated_late_face_changes_keep_the_opening(self):
+        take=dict(image_pass=True,image=dict(sha256="still"))
+        rows=[dict(id="a",stage="video",decision="repair",sha256=k,guide_sha256="still",
+                   checks=dict(face_continuity="fail"),frame_review=dict(sha256=k,frames=112,checked=112,
+                   issues=dict(face_distortion=37),flagged=[37])) for k in ("first","second")]
+        self.assertFalse(director.restage_repeated(dict(reviews=rows),dict(id="a"),take,"still"))
+        self.assertTrue(take["image_pass"])
+        rows[1]["frame_review"]["opening_fault"]=True
+        self.assertTrue(director.restage_repeated(dict(reviews=rows),dict(id="a",image_prompt="street",motion_prompt="walk"),take,"still"))
+
     def test_one_warped_frame_blocks_even_when_general_issue_is_ok(self):
         self.reply["windows"][9]["frames"]["73"]["face_a"]="distorted"
         report=self.report()
@@ -48,8 +76,51 @@ class FaceTrackingTests(unittest.TestCase):
             result=face_tracking.compare(engine,{}, {},self.report(),assets)
         self.assertEqual(result["decision"],"repair")
         self.assertIn("Ho",result["evidence"])
+        combined=face_tracking.combine(dict(checks={},decision="repair",evidence="Smear"),result)
+        self.assertTrue(combined["evidence"].startswith("Identity mismatch reported for Ho."))
         self.assertEqual([call.args[3]["sha256"] for call in engine.survey_face_track.call_args_list],["a","b"])
         self.assertIn((73,73),engine.survey_face_track.call_args_list[0].args[4])
+
+    def test_only_cleared_matching_stills_can_establish_appearance(self):
+        review=dict(decision="pass",checks=dict(face_match="pass",opening_face_a="pass",text="not_applicable"),
+                    reviewed_portraits={"a":"portrait"},face_identities={"a":"same"},face_slots={"a":2})
+        take=dict(image=dict(path="x",sha256="first"),image_pass=True)
+        face_tracking.remember(take,dict(review,decision="uncertain"))
+        self.assertFalse(face_tracking.appearances(take))
+        face_tracking.remember(take,dict(review,face_slots=dict(a=2,b=2)))
+        self.assertFalse(face_tracking.appearances(take))
+        face_tracking.remember(take,review)
+        retry=dict(image=take["image"],image_pass=True)
+        self.assertEqual(face_tracking.appearances(retry)["a"]["slot"],2)
+        face_tracking.remember(retry,dict(review,decision="uncertain"))
+        self.assertFalse(face_tracking.appearances(retry))
+        self.assertEqual(face_tracking.appearances(take)["a"]["slot"],2)
+        self.assertFalse(face_tracking.appearances(dict(take,image=dict(path="y",sha256="new"))))
+        later=dict(image=dict(path="y",sha256="second"),image_pass=True,video_pass=True)
+        face_tracking.remember(later,review)
+        assets={"a":{"approved":{"images":[dict(sha256="portrait")]}}}
+        state=dict(shots=[dict(id=i,incoming=dict(cast=["a"])) for i in range(3)],takes={0:take,1:later})
+        self.assertFalse(face_tracking.earlier_faces(state,1,assets))
+        take["video_pass"]=True
+        self.assertEqual(face_tracking.earlier_faces(state,2,assets)["a"]["sha256"],"first")
+        take["hold"]=True
+        self.assertEqual(face_tracking.earlier_faces(state,2,assets)["a"]["sha256"],"second")
+
+    def test_motion_must_match_both_portrait_and_cleared_opening(self):
+        assets={key:{"images":[{"role":"identity_photo","sha256":key}]} for key in ("a","b")}
+        anchors=dict(a=dict(slot=1,sha256="still",portrait="a"),b=dict(slot=2,sha256="still",portrait="obsolete"))
+        good=dict(eyes="Evenly spaced.",contour="Same jaw.",identity="same",geometry="stable")
+        for value,decision in (("different","repair"),("unclear","uncertain"),("same","pass"),(None,"uncertain")):
+            engine=Mock()
+            first=dict(good,continuity=value,continuity_evidence="At frame 73 the jaw is visible.") if value else good
+            engine.survey_face_track.side_effect=[first,good]
+            with patch.object(frame_review,"comparison_images",side_effect=lambda *args:(args[-1],args[-1])):
+                result=face_tracking.compare(engine,{}, {},self.report(),assets,anchors)
+            self.assertEqual(result["decision"],decision)
+            a,b=engine.survey_face_track.call_args_list
+            self.assertEqual(a.kwargs["anchor"],anchors["a"])
+            self.assertNotIn("anchor",b.kwargs)
+            self.assertEqual(result["face_verdicts"]["b"],"pass")
 
     def test_no_portrait_comparison_for_obscured_performer(self):
         for w in self.reply["windows"]:

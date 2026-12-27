@@ -1,0 +1,47 @@
+{
+  "identity": {
+    "title": "Identity",
+    "direct": "Use the approved anatomy, scale and face at visible angles. Preserve the same build through motion and changes of costume.",
+    "review": "Check visible bone structure and proportions against the master. Age, clothing and hair alone cannot establish identity. Respect hidden faces."
+  },
+  "logic": {
+    "title": "Physical logic",
+    "direct": "Keep contact, weight and attachments physically supported. Give each light or effect a plausible source unless explicitly supernatural.",
+    "review": "Trace supports and light to their sources. Flag detached or duplicated objects, slipping feet or impossible hand positions only with visible evidence."
+  },
+  "surroundings": {
+    "title": "Surroundings",
+    "direct": "Keep the established layout, weather, time, relative sizes and paths through the set.",
+    "review": "Check corners, reflections, passersby, scale, background landmarks and clearance throughout the action."
+  },
+  "projection": {
+    "title": "Projected shadow",
+    "direct": "Use a large single reference as the occluder. Preserve its outer contour. Stretch away from the light and bend the projection at the wall-floor seam. Let the paw shadows extend over the paving. Diffuse the lower legs gradually into wet reflected light, keeping the upper contour distinct. Keep the wall texture inside the shadow.",
+    "review": "Verify contact extends onto the ground, with consistent light direction and soft edges. Flag floating feet, an isolated head, painted eyes or interior fur."
+  },
+  "silhouette": {
+    "title": "Silhouette",
+    "direct": "Separate the limbs from the torso with negative space. Use backlight from the set to describe the pose. Keep the intended outline legible through the turn.",
+    "review": "Check the figure reads by contour and motion. Watch for a bright hand, visible face or mask-like black fill contradicting the planned concealment."
+  },
+  "low_key": {
+    "title": "Selective light",
+    "direct": "Choose a visible clue, a concealed detail and a motivated light source. Let the clue catch an edge of light while retaining a faint sense of space. Save the hidden information for its cue.",
+    "review": "Identify the visible clue and what remains hidden. Report featureless blackout or premature disclosure against the intended timing. Respect a deliberate fade."
+  },
+  "ink_title": {
+    "title": "Calligraphic title",
+    "direct": "Reserve a dark beat and a clear field for the exact approved brush lettering. Add lettering in post. For a blood and ink cue, place a dark oxblood impact on the lower left, larger white brush drops opposite and hold until the fade.",
+    "review": "Check the exact characters and contrast after compositing. Keep counters open and clear all drops before the credits. Expect a blank plate before compositing."
+  },
+  "feature_reveal": {
+    "title": "Feature-only reveal",
+    "direct": "Keep one performer. Follow the light from feet to waist, collar and finally eyes. Change only the registered eyes, nose and mouth at the reveal. Keep the jaw, cheeks, glasses, hair, costume and body continuous.",
+    "review": "Look for a premature reveal, an extra body, a changed jaw or displaced glasses. Judge borrowed features only at the reveal. Match the remaining outline to the performer."
+  },
+  "solo": {
+    "title": "Solo performance",
+    "direct": "One body performs both movement and vocals. Match the supplied track whenever the mouth is visible. Preserve the same gesture and costume across camera moves.",
+    "review": "Count performers and reflections. Check for a duplicated singer or a second body and check that visible mouth motion follows the performance."
+  }
+}

@@ -18,8 +18,14 @@ def window(state):
         pending=next(edit_continuity.pending(state),None)
         if pending:
             index=min(index,pending[0]+1)
+    limit=state.get("through_shot")
+    stop=next((n for n,s in enumerate(shots) if s["id"]==limit),None) if limit else None
+    if limit and stop is None:
+        raise ValueError("The end of the requested shot group changed.")
+    if stop is not None:
+        index=min(index,stop)
     first=ordinals[index]//size*size
-    last=min(first+size,len(numbers))
+    last=min(first+size,len(numbers),ordinals[stop]+1 if stop is not None else len(numbers))
     end=next((i for i,n in enumerate(ordinals) if n>=last),len(shots))
     active=state.get("blocked") or next((k for k in state.get("batch") or []
                                          if not state["takes"].get(k,{}).get("video_pass")),None)
@@ -54,7 +60,7 @@ def ready(state):
                 if i:
                     left=state["shots"][i-1]["id"]
                     prior=state.get("edits",{}).get(left,{})
-                    if prior.get("held") and prior.get("next")==shot["id"]:
+                    if prior.get("held") and prior.get("next")==shot["id"] and not edit_continuity.separate_timeline(state,i):
                         waiting=True
             continue
         if waiting:

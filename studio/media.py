@@ -51,6 +51,38 @@ def save_bytes(root: Path, data: bytes, extension: str, name: str) -> dict:
     return {"path": str(target), "sha256": sha, "name": name}
 
 
+def match_export_size(engine,clips,directory,size):
+    """Normalize mixed old/new footage before concat so the filter clock never resets mid-film."""
+    def picture(path):
+        return next(s for s in probe(str(path),engine.ffprobe)["streams"] if s["codec_type"]=="video")
+    streams=[picture(path) for path in clips]
+    dimensions=[(s["width"],s["height"]) for s in streams]
+    if len(set(dimensions))<=1:
+        return clips
+    normalized=[]
+    for path,src,dim in zip(clips,streams,dimensions):
+        if dim==size:
+            normalized.append(str(path))
+            continue
+        width,height=size
+        p=Path(path)
+        key=hashlib.sha256(str((p.resolve(),p.stat().st_size,p.stat().st_mtime_ns,size)).encode()).hexdigest()
+        target=directory/("export-"+key+".mp4")
+        if not target.exists():
+            temporary=target.with_suffix(".partial.mp4")
+            resize=(f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            run([engine.ffmpeg,"-v","error","-y","-i",str(path),"-map","0:v:0","-map","0:a?",
+                 "-vf",resize,"-c:v","libx264","-crf","14","-pix_fmt","yuv420p","-c:a","copy",
+                 str(temporary)],timeout=600)
+            dst=picture(temporary)
+            if src.get("nb_frames")!=dst.get("nb_frames") or abs(float(src["duration"])-float(dst["duration"]))>.01:
+                raise ValueError("Scaling changed the frame count or timing of a saved clip.")
+            temporary.replace(target)
+        normalized.append(str(target))
+    return normalized
+
+
 def verify(media: dict) -> str:
     path = Path(media["path"])
     if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != media["sha256"]:

@@ -36,6 +36,8 @@ def fields(plan):
         categories["other_faces"]=["none_readable","natural","distorted","check"]
     for actor in plan.get("face_tracks",{}):
         categories["face_"+actor] = ["visible","obscured","distorted","unclear"]
+    if plan.get("tether",{}).get("reveal_by"):
+        categories["tether_view"]=["before_reveal","in_view","unclear"]
     if plan.get("tether"):
         categories.update(clasp=["fastened","loose","absent","unclear"],
                           span=["continuous","gap","floating","missing","unclear"],
@@ -78,6 +80,10 @@ def instruction(scan, legacy=False):
         "Never demand motion before its cue. For concealed faces compare contour and wardrobe only. "
         "An expected silhouette has no facial landmarks to drift. Check actual exposure separately. "
         "Use unclear only when a REQUIRED visible detail cannot be verified. ")
+    if plan.get("tether",{}).get("reveal_by"):
+        guidance+=("Use tether_view=before_reveal only while the gatepost still conceals the subject or "
+                   "it is beyond the frame. Record absent clasp, missing span and offscreen anchor then. "
+                   "Once the animal enters view, check the tether in every frame. ")
     if spec.get("face_tracks"):
         if spec.get("rear_only"):
             guidance+=("For rear_only actors, mark the back of the head or an unreadable contour obscured. "
@@ -119,6 +125,8 @@ def instruction(scan, legacy=False):
         "Allow tying or releasing the same hair, natural motion and hidden ends. Hair alone cannot establish identity drift. "
         "Only apply object-specific checks when requested by the shot or output fields. "
         "For a tether trace the collar clasp, every link and the actual fixed junction at a post, not a line passing it. "
+        "A chain hanging above ground in a U with links secured at both ends is continuous. Only an unsupported "
+        "detached piece is floating. Judge each link independently of whether the dog moves. "
         "A chain leaving the picture is offscreen. For grip report anatomical hand, including from behind. "
         "For an umbrella trace canopy to shaft to grip to handle on every frame. A hook emerging on the "
         "opposite side, duplicated handle or canopy rotating independently means detached. Use unclear for unproven contact. "
@@ -304,6 +312,7 @@ def evaluate(scan,reply,prompt):
     hands = scan["spec"].get("hands")
     grips = {}
     first_contact_break=None
+    tether_first=None
     for i,window in enumerate(windows):
         numbers = range(i*BATCH+1,min(total,(i+1)*BATCH)+1)
         validate(window,plan,numbers)
@@ -324,7 +333,16 @@ def evaluate(scan,reply,prompt):
             before_contact=len(reasons)
             uncertain_grips=0
             tether = plan.get("tether")
+            if tether and tether.get("reveal_by"):
+                obscured=(row["tether_view"]=="before_reveal" and n<min(tether["reveal_by"],total)
+                          and "anchor" not in grips and row["clasp"]=="absent"
+                          and row["span"]=="missing" and row["anchor"]=="offscreen")
+                if obscured:
+                    tether=None
+                elif row["tether_view"]!="in_view":
+                    reasons.append("unverified tether reveal")
             if tether:
+                tether_first=tether_first or n
                 anchors = {"left_post","right_post","fixed_post"} if tether["side"]=="fixed" else {tether["side"]+"_post"}
                 if row["clasp"]!="fastened" or row["span"]!="continuous" or row["anchor"] not in anchors:
                     reasons.append(f"tether {row['clasp']}, {row['span']}, {row['anchor']}")
@@ -370,6 +388,8 @@ def evaluate(scan,reply,prompt):
     report = dict(version=VERSION,context_review=True,sha256=scan["sha256"],frames=total,checked=total,
                   flagged=sorted({n for n,_,_ in defects+hand_faults}),windows=len(windows),
                   issues=issues,opening_fault=opening_fault,hand_end=carry)
+    if tether_first and plan.get("tether",{}).get("reveal_by"):
+        report["tether_first"]=tether_first
     if plan["face_tracks"]:
         from . import face_tracking
         report["face_tracks"] = face_tracking.collect(plan["face_tracks"],windows,total,issues.values())

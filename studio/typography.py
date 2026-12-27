@@ -47,13 +47,14 @@ def credit_language(project, override="auto"):
     return "en"
 
 
-def studio_credit(seconds, titles, enabled=True, language="en"):
+def studio_credit(seconds, titles, *, language="en"):
     """Reserve a quiet corner within the existing runtime, preferring the last open interval."""
-    if not enabled or seconds<=0:
-        return None
+    if seconds<=0:
+        raise ValueError('A positive running time is required for the studio credit.')
     for cue in titles:
         text="".join(cue.get("text","").casefold().split())
-        if "creativestudio" in text and "zenchan" in text:
+        visible=min(seconds,cue["end"])-max(0,cue["start"])
+        if visible>=min(1.5,seconds*.9) and "creativestudio" in text and "zenchan" in text:
             return None
     end=seconds-min(.5,seconds*.1)
     gaps=[]
@@ -136,6 +137,17 @@ def shadow_titles(state):
             for cue in titles:
                 if cue["look"] in ("ink","shadow") and abs(cue["start"]-clock)<1/24:
                     cue["from_projection"] = True
+    strikes=state.get("production_bible",{}).get("light_reveals",[])
+    for cue in titles:
+        if cue["look"]=="ink" and state.get("production_bible",{}).get("ink_title_splash"):
+            cue.setdefault("ink_splash",state["production_bible"]["ink_title_splash"])
+        for event in strikes:
+            if event["beat"]!="title" or event["frame"]!=round(cue["start"]*24):
+                continue
+            cue["lightning"]=True
+            if event.get("background")=="embers":
+                cue.update(background="embers",black_before=min(18,(event["frame"]-strikes[1]["frame"])//4))
+                cue.pop("from_projection",None)
     return titles
 
 
@@ -165,6 +177,32 @@ def ink_transition(frame, layer, directory, count=24):
         out.save(directory/f"ink-{i:03}.png",compress_level=1)
 
 
+def covers(path,text):
+    """Reject missing glyphs, including fonts that return the same visible .notdef box."""
+    try:
+        font=ImageFont.truetype(str(path),96)
+    except OSError:
+        return False
+    def shape(c):
+        mask=font.getmask(c)
+        return mask.size,bytes(mask)
+    missing=shape(chr(0x10ffff))
+    return all(key!=missing and any(key[1]) for key in (shape(c) for c in set(text) if not c.isspace()))
+
+
+def brush_font(text,settings,default):
+    import os
+    from . import platform_utils
+    options=[settings.get("ink_title_font")]
+    if any("\u4e00"<=c<="\u9fff" for c in text):
+        options.append(Path(os.environ.get("WINDIR","C:/Windows"))/"Fonts"/"STXINGKA.TTF")
+    options.extend([default,platform_utils.resolve_font("sans",settings)])
+    for path in options:
+        if path and Path(path).is_file() and covers(path,text):
+            return str(path)
+    raise ValueError("No installed title font covers all characters. Set ink_title_font to a compatible font.")
+
+
 def composite_titles(engine, job, film, cues):
     """Use glyph masks after motion rendering, so lettering survives every frame."""
     from . import media, platform_utils
@@ -181,13 +219,21 @@ def composite_titles(engine, job, film, cues):
     stream = "0:v"
     for i,cue in enumerate(cues,1):
         path = directory/f"title_{i}.png"
-        render_title(cue["text"],path,font,cue["layout"])
+        settings=getattr(engine,"config",{})
+        embers=cue["look"]=="ink" and (cue.get("background")=="embers" or settings.get("ink_title_background")=="embers")
+        ink_font=settings.get("ink_title_font") if cue["look"]=="ink" else None
+        if embers or ink_font:
+            ink_font=brush_font(cue["text"],settings,font)
+        render_title(cue["text"],path,ink_font or font,cue["layout"])
         with Image.open(path) as source_image:
             mask = source_image.getchannel("A")
             if not mask.getbbox():
                 raise ValueError("Title has no visible characters.")
             mask = mask.crop(mask.getbbox())
-            scale = min(width*.7/mask.width, height*(.65 if cue["layout"]=="vertical" else .28)/mask.height)
+            fraction=.65 if cue["layout"]=="vertical" else .43 if ink_font else .28
+            if cue["look"]=="ink":
+                fraction=max(.12,min(.85,float(cue.get("ink_height",.61 if embers else fraction))))
+            scale = min(width*.7/mask.width,height*fraction/mask.height)
             mask = mask.resize((max(1,round(mask.width*scale)),max(1,round(mask.height*scale))),Image.Resampling.LANCZOS)
         layer = Image.new("RGBA",(width,height))
         if cue["look"]=="shadow":
@@ -195,6 +241,22 @@ def composite_titles(engine, job, film, cues):
         layer.paste("white" if cue["look"]=="white" else "black",
                     ((width-mask.width)//2,(height-mask.height)//2,(width-mask.width)//2+mask.width,(height-mask.height)//2+mask.height),mask)
         layer.save(path)
+        if embers:
+            from . import ember_title
+            if cue.get("black_before"):
+                stop=round(cue["start"]*24)
+                first=max(0,stop-cue["black_before"]-8)
+                filters.append(f"[{stream}]fade=out:s={first}:n=8:enable='between(n,{first},{stop-1})'[dark{i}]")
+                stream=f"dark{i}"
+            folder=directory/f"embers-{i}"
+            count=max(1,round((cue["end"]-cue["start"])*24))
+            ember_title.render(layer,folder,count,flash=bool(cue.get("lightning")),
+                               splash=cue.get("ink_splash",settings.get("ink_title_splash",False)))
+            command+=["-framerate","24","-t",str(count/24),"-i",str(folder/"frame-%04d.png")]
+            filters.append(f"[{i}:v]setpts=PTS+{cue['start']}/TB[sparks{i}]")
+            filters.append(f"[{stream}][sparks{i}]overlay=enable='gte(t,{cue['start']})*lt(t,{cue['end']})'[v{i}]")
+            stream=f"v{i}"
+            continue
         if cue.get("from_projection") and cue["start"]>=.5:
             folder=directory/f"ink-{i}"
             folder.mkdir(exist_ok=True)

@@ -5,10 +5,13 @@ from . import qwen_edit, repair_memory, workflows, sdxl, flux3
 
 FLUX2="flux-2-klein-4b-fp8.safetensors"
 ZIMAGE="z_image_turbo_bf16.safetensors"
+KREA="Krea2Realism_V1_INT8_ConvRot.safetensors"
+KREA_ENCODER="qwen3vl_4b_fp8_scaled.safetensors"
+KREA_VAE="qwen_image_vae.safetensors"
 ENCODER="qwen_3_4b.safetensors"
 VAE="flux2-vae.safetensors"
 NAMES={"flux2":"FLUX 2 Klein", "qwen":"Qwen Image Edit · new composition",
-       "zimage":"Z-Image Turbo layout + FLUX 2 Klein"}
+       "zimage":"Z-Image Turbo layout + FLUX 2 Klein", "krea2":"Krea 2 Realism"}
 DEFECTS={"face_match","face_distortion","facial_naturalness","identity","identity_drift",
          "anatomy","proportions","build_match","hand_and_limb_integrity","opening_hand_scale",
          "opening_grip","opening_contact","relative_height","performer_match","animal_match",
@@ -32,6 +35,11 @@ def installed(client,key):
         if not (FLUX2 in models and ENCODER in clip["clip_name"][0]
                 and "flux2" in clip["type"][0] and VAE in vaes and required("Flux2Scheduler")):
             return False
+        if key=="krea2":
+            sampler=required("KSampler")
+            return (KREA in models and KREA_ENCODER in clip["clip_name"][0] and "krea2" in clip["type"][0]
+                    and KREA_VAE in vaes and bool(required("EmptyLatentImage"))
+                    and "euler" in sampler["sampler_name"][0] and "simple" in sampler["scheduler"][0])
         return key=="flux2" or (ZIMAGE in models and "lumina2" in clip["type"][0]
                 and "ae.safetensors" in vaes and bool(required("EmptySD3LatentImage"))
                 and bool(required("ModelSamplingAuraFlow"))
@@ -134,7 +142,8 @@ def choose(engine,state,shot,direction="",base=None,assets=None):
     if not switch:
         options=[first]
     else:
-        options=list(dict.fromkeys([first,"flux3","flux2","zimage","qwen"]))
+        photo=["krea2"] if style in ("realism","asian_live_action") else []
+        options=list(dict.fromkeys([first,"flux3","flux2",*photo,"zimage","qwen"]))
         if base is not None:
             base["selection"]="repeated defects"
     if config.get("qwen_edit",True) is False:
@@ -159,6 +168,8 @@ def choose(engine,state,shot,direction="",base=None,assets=None):
                         style=style,category=kind,rejections=len(strikes),selection="reviewed composition" if plan.get("source") else reason,
                         faults=sorted({f for group in strikes[-2:] for f in group}),tried=tried,sdxl=plan)
     for key in sorted(options,key=tried.count):
+        if key=="krea2" and not (config.get("krea2_realism") or reason=="configured" and first==key):
+            continue
         if key=="sdxl":
             continue
         if key=="flux3":
@@ -192,6 +203,17 @@ def reopen(state,shot,profile):
     take.pop("hold")
     take.pop("prepared_flux",None)
     return True
+
+
+def krea_layout(add,prompt,seed,width,height):
+    model=add("model","UNETLoader",unet_name=KREA,weight_dtype="default")
+    vae=add("vae","VAELoader",vae_name=KREA_VAE)
+    positive,negative=workflows.encode(add,prompt,KREA_ENCODER,"krea2")
+    latent=add("latent","EmptyLatentImage",width=width,height=height,batch_size=1)
+    samples=add("sample","KSampler",model=model,positive=positive,negative=negative,
+                latent_image=latent,seed=seed,steps=6,cfg=1.0,sampler_name="euler",
+                scheduler="simple",denoise=1.0)
+    return add("decode","VAEDecode",samples=samples,vae=vae)
 
 
 def z_layout(add,prompt,seed,width,height):
@@ -253,19 +275,24 @@ def graph(key,request):
         return qwen_graph(prompt,seed,w,h,refs)
     if key=="flux3":
         return workflows.image(dict(**flux3.FILES,prompt=prompt,width=w,height=h,seed=seed,image_ingredients=refs))
-    if key not in ("flux2","zimage"):
+    if key=="krea2" and not refs:
+        result,add=workflows.graph_builder()
+        add("result","PreviewImage",images=krea_layout(add,prompt,seed,w,h))
+        return result
+    if key not in ("flux2","zimage","krea2"):
         raise ValueError("Unknown automatic still model.")
     result=workflows.image(dict(unet_name=FLUX2,clip_name=ENCODER,vae_name=VAE,
                                 prompt=prompt,width=w,height=h,seed=seed,image_ingredients=refs))
-    if key=="zimage":
-        # Turbo is text-only. Use its composition as one extra reference,
+    if key in ("zimage","krea2"):
+        # The layout stage is text-only. Use its composition as one extra reference,
         # retaining every approved portrait and location on the final render.
         def add(key,kind,**inputs):
             if "layout_"+key in result:
                 raise ValueError(f"Duplicate layout node {key}")
             result["layout_"+key]=dict(class_type=kind,inputs=inputs)
             return ["layout_"+key,0]
-        layout=z_layout(add,re.sub(r"\breference\s+\d+:?\s*","",prompt,flags=re.I),seed,w,h)
+        compose=krea_layout if key=="krea2" else z_layout
+        layout=compose(add,re.sub(r"\breference\s+\d+:?\s*","",prompt,flags=re.I),seed,w,h)
         ref=add("reference","VAEEncode",pixels=layout,vae=["vae",0])
         guide=result["guide"]["inputs"]
         for side in ("positive","negative"):

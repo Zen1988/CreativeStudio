@@ -63,9 +63,9 @@ def graph_errors(graph, schema):
 
 
 def samples(config):
-    image = dict(config["image"],prompt="setup",width=1024,height=576,seed=1,
+    image = dict(config["image"],prompt="setup",width=workflows.SHOT_STILL_SIZE[0],height=workflows.SHOT_STILL_SIZE[1],seed=1,
                  image_ingredients=[{"path":"reference.png"}])
-    video = dict(config["video"],i2v_prompt="setup",width=1024,height=576,fps=24,seed=1,
+    video = dict(config["video"],i2v_prompt="setup",width=workflows.VIDEO_CANVAS[0],height=workflows.VIDEO_CANVAS[1],fps=24,seed=1,
                  output_prefix="creative_studio/test")
     return (workflows.image(image), workflows.video(video,"start.png","audio.wav",49),
             workflows.video(video,"start.png","audio.wav",57,"previous.mp4"))

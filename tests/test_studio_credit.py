@@ -28,7 +28,7 @@ class StudioCreditTests(unittest.TestCase):
         credit=typography.studio_credit(10,titles)
         self.assertEqual((credit["start"],credit["end"]),(5,8))
         self.assertEqual(credit["text"],"Made with Creative Studio\nSoftware by Zen CHAN")
-        self.assertIsNone(typography.studio_credit(10,[],False))
+        self.assertTrue(typography.studio_credit(10,[dict(text=credit["text"],start=11,end=15)]))
         for lang,text in typography.STUDIO_CREDITS.items():
             self.assertEqual(typography.studio_credit(10,[],language=lang)["text"],text)
             self.assertIsNone(typography.studio_credit(10,[dict(text=text,start=1,end=4)]))
@@ -43,7 +43,7 @@ class StudioCreditTests(unittest.TestCase):
             subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=black:s=640x360:r=24:d=5",
                             "-f","lavfi","-i","anullsrc=d=5","-c:v","libx264","-c:a","aac",clip],check=True)
             for sound in ("",clip):
-                job={"film_seconds":5,"payload":{"snapshot":{"story":"An English film."}}}
+                job={"film_seconds":5,"payload":{"options":{"studio_credit":False},"snapshot":{"story":"An English film."}}}
                 result=LiveEngine.export(engine,job,[clip],sound)
                 self.assertEqual(result["studio_credit"]["language"],"en")
                 path=result["path"]

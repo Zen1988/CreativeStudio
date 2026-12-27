@@ -72,6 +72,10 @@ def direction(state,index):
         if not mode and not STOP.search(script+" "+action(left)) and not re.search(r"转向|摇镜|变焦|换机位|\b(?:pan|tilt|reverse|settle|stop|crane|orbit)\b",script,re.I):
             mode = path(action(left)) or path(prior.get("camera_move",""))
     setup = {k:prior[k] for k in ("framing","axis","camera_move","light","exit") if prior.get(k)}
+    if filmed:=current.get("filmed_entry"):
+        # Actual movement wins over an earlier plan for a static establishing shot.
+        mode=path(script) or ""
+        setup={"exit":filmed["landmarks"]+" "+filmed["movement"]}
     return {"incoming":incoming,"outgoing":outgoing,"mode":mode,"setup":setup,
             "stop":bool(STOP.search(script)),
             "cue":PATHS.get(mode,""),"action":script}

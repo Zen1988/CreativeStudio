@@ -242,6 +242,14 @@ def collect(actors,windows,total,events=()):
             # detected faults even when the broad scan labelled a face visible.
             for n in set(events) | ({center} if not returns else set()):
                 points.update(p for p in (n-1,n,n+1) if p in visible)
+        # Include clear views on both sides of a smear even if the tracker never marked
+        # the actor absent. A sharp new face can persist after the movement settles.
+        if distorted:
+            clear=[n for n in visible if n not in distorted and n not in unclear]
+            for _,run in groupby(enumerate(distorted),lambda pair:pair[1]-pair[0]):
+                event=[n for _,n in run]
+                points.update([n for n in clear if n<=event[0]-3][-1:])
+                points.update([n for n in clear if n>=event[-1]+3][:1])
         for before,after in returns:
             points.update([before,after])
             points.add(next((n for n in visible if n>=after+3),visible[-1]))
@@ -249,7 +257,86 @@ def collect(actors,windows,total,events=()):
     return tracks
 
 
-def survey(name,numbers):
+def remember(take,review):
+    """Bind each individually cleared actor to this exact still and Bible revision."""
+    if not take.get("image"):
+        return
+    # Motion-only retries copy the guide, but rebuild the take dictionary.
+    # Do not mutate the source guide shared by earlier versions of the cut.
+    image=take["image"]=dict(take["image"])
+    image.pop("approved_faces",None)
+    checks=review.get("checks",{})
+    if (not take.get("image_pass") or not image.get("sha256") or review.get("decision")!="pass"
+            or checks.get("face_match")!="pass" or any(x in ("fail","uncertain") for x in checks.values())):
+        return
+    slots=review.get("face_slots",{})
+    for key,digest in review.get("reviewed_portraits",{}).items():
+        slot=slots.get(key)
+        if (digest and type(slot) is int and slot>0 and list(slots.values()).count(slot)==1
+                and review.get("face_identities",{}).get(key)=="same" and checks.get("opening_face_"+key)=="pass"):
+            image.setdefault("approved_faces",{})[key]=dict(sha256=image["sha256"],portrait=digest,slot=slot)
+
+
+def appearances(take):
+    image=take.get("image") or {}
+    if (not take.get("image_pass") or not image.get("path") or not image.get("sha256")
+            or image["sha256"] in take.get("rejected_portraits",[])):
+        return {}
+    return {k:dict(record,path=image["path"]) for k,record in image.get("approved_faces",{}).items()
+            if record["sha256"]==image["sha256"]}
+
+
+def restore(state,key):
+    """Recover the approved face slots if a saved retry retained only a media reference."""
+    take=state["takes"][key]
+    digest=(take.get("image") or {}).get("sha256")
+    if not digest or not take.get("image_pass") or appearances(take):
+        return
+    for review in reversed(state.get("reviews",[])):
+        if review.get("id")!=key or review.get("stage")!="image" or review.get("sha256")!=digest:
+            continue
+        if not any(review.get(k) for k in ("withdrawn","superseded_by_direction","superseded_by_split")):
+            remember(take,review)
+        break
+
+
+def earlier_faces(state,index,assets):
+    """Retain the first cleared appearance, so gradual changes cannot move the reference."""
+    cast=state["shots"][index].get("incoming",{}).get("cast",[])
+    found={}
+    for shot in state["shots"][:index]:
+        take=state.get("takes",{}).get(shot["id"],{})
+        if not take.get("video_pass") or take.get("hold"):
+            continue
+        for key,record in appearances(take).items():
+            if key not in cast or key in found:
+                continue
+            pictures=(assets.get(key,{}).get("approved") or {}).get("images",[])
+            if any(r.get("sha256")==record["portrait"] for r in pictures):
+                found[key]=record
+    return found
+
+
+def appearance_check(name,anchor):
+    label=f"Approved still · {name} is person {anchor['slot']} from screen left in this still only"
+    prompt=(" Separately compare this actor with the labelled approved still. Locate the actor afresh in "
+            "each new view. Screen position can change. In continuity_evidence cite visible landmarks and "
+            "any unexplained age shift. Use continuity=same for matching facial structure and apparent age, "
+            "different for a concrete unexplained change, unclear for insufficient evidence. Allow direction, "
+            "lighting, expression, natural grooming and scripted aging. A match cannot override a Bible mismatch.")
+    fields={"continuity_evidence":{"type":"string","minLength":1,"maxLength":220},
+            "continuity":{"type":"string","enum":["same","different","unclear"]}}
+    return label,prompt,fields
+
+
+def continuity_result(obs):
+    proof=str(obs.get("continuity_evidence") or "").strip()
+    if len(proof)<12:
+        return "unclear"
+    return obs.get("continuity","unclear")
+
+
+def survey(name,numbers,anchor=None):
     prompt=(f"Inspect only {name}. Compare the labelled Bible portrait with the chronological source frames "
             f"{numbers}. Other people are separate identities. Track eye spacing, eyelids, nose bridge, "
             "cheekbones, mouth and jaw shape. Examine the first readable view after each obstruction. "
@@ -262,12 +349,16 @@ def survey(name,numbers):
             "Judge only views where this actor is readable. An exit or covered face is not a change of identity. "
             "Ignore absent views and other people. If no readable view exists use unclear.")
     detail={"type":"string","minLength":1,"maxLength":240}
-    return prompt,frame_review.obj({"eyes":detail,"contour":detail,
+    extra={}
+    if anchor:
+        _,instruction,extra=appearance_check(name,anchor)
+        prompt+=instruction
+    return prompt,frame_review.obj({"eyes":detail,"contour":detail,**extra,
            "identity":{"type":"string","enum":["same","different","unclear"]},
            "geometry":{"type":"string","enum":["stable","distorted","unclear"]}})
 
 
-def compare(engine,job,video,report,assets):
+def compare(engine,job,video,report,assets,approved=None):
     tracks=report["face_tracks"]
     numbers=sorted({n for t in tracks.values() for n in t["frames"]})
     if not numbers:
@@ -275,6 +366,7 @@ def compare(engine,job,video,report,assets):
     _,images=frame_review.comparison_images(engine,job,video,report,numbers)
     frames=dict(zip(numbers,images,strict=True))
     findings,verdicts,errors={},{},[]
+    identity_changes={}
     for key,t in tracks.items():
         points=t["frames"]
         if not points:
@@ -287,16 +379,26 @@ def compare(engine,job,video,report,assets):
             findings[key]=[errors[-1]]
             verdicts[key]="uncertain"
             continue
+        anchor=(approved or {}).get(key)
+        if anchor and anchor["portrait"]!=ref.get("sha256"):
+            anchor=None
         verdicts[key]="pass"
         # Each bounded group keeps the same portrait and earliest visible sample.
         groups=[points[:7]]+[[points[0],*points[i-1:i+5]] for i in range(7,len(points),5)]
         for group in groups:
-            result=engine.survey_face_track(job,key,t["name"],ref,[(n,frames[n]) for n in group])
+            result=engine.survey_face_track(job,key,t["name"],ref,[(n,frames[n]) for n in group],
+                                            **({"anchor":anchor} if anchor else {}))
             evidence=f"{t['name']} · frames {group}. "+str(result.get("eyes",""))+" "+str(result.get("contour",""))
             evidence+=f" Identity {result.get('identity')}, geometry {result.get('geometry')}."
+            continuity=continuity_result(result) if anchor else "same"
+            if anchor:
+                evidence+=f" Approved still {continuity}. {result.get('continuity_evidence','')}"
             findings.setdefault(key,[]).append(evidence)
-            failed=result.get("identity")=="different" or result.get("geometry")=="distorted"
-            if (failed or result.get("identity")!="same" or result.get("geometry")!="stable"
+            changed=continuity=="different" or result.get("identity")=="different"
+            if changed:
+                identity_changes[key]=t["name"]
+            failed=changed or result.get("geometry")=="distorted"
+            if (failed or continuity!="same" or result.get("identity")!="same" or result.get("geometry")!="stable"
                     or any(str(result.get(k) or "").strip().lower() in ("","unclear","none","n/a","pass")
                            for k in ("eyes","contour"))):
                 if verdicts[key]!="fail":
@@ -305,7 +407,7 @@ def compare(engine,job,video,report,assets):
     status="fail" if "fail" in verdicts.values() else "uncertain" if errors else "pass"
     return dict(decision={"fail":"repair","uncertain":"uncertain","pass":"pass"}[status],
                 checks={"face_continuity":status},findings={"face_continuity":findings},
-                face_verdicts=verdicts,evidence=" ".join(errors),correction=CORRECTION if errors else "")
+                face_verdicts=verdicts,identity_changes=identity_changes,evidence=" ".join(errors),correction=CORRECTION if errors else "")
 
 
 def combine(outcome,comparison):
@@ -324,4 +426,8 @@ def combine(outcome,comparison):
             outcome["evidence"]=(outcome.get("evidence","")+" "+comparison["evidence"]).strip()
             if CORRECTION not in outcome.get("correction",""):
                 outcome["correction"]=(outcome.get("correction","")+" "+CORRECTION).strip()
+    if comparison.get("identity_changes"):
+        outcome["identity_changes"]=comparison["identity_changes"]
+        names=", ".join(comparison["identity_changes"].values())
+        outcome["evidence"]=f"Identity mismatch reported for {names}. "+outcome["evidence"]
     return outcome

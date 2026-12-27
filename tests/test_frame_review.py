@@ -93,6 +93,25 @@ class FrameTests(unittest.TestCase):
         answer["windows"][1]["frames"]["9"]["span"]="continuous"
         self.assertFalse(review.evaluate(scan,answer,"p")["flagged"])
 
+    def test_gatepost_only_conceals_tether_before_first_reveal(self):
+        scan=candidate({"tether":{"side":"right","name":"chain","taut":False,"reveal_by":6}})
+        hidden=dict(tether_view="before_reveal",clasp="absent",span="missing",anchor="offscreen")
+        def change(rows):
+            for n,row in rows.items():
+                if int(n)<6:
+                    row.update(hidden)
+                else:
+                    row.update(tether_view="in_view",anchor="right_post")
+        answer=packet(scan,change)
+        result=review.evaluate(scan,answer,"p")
+        self.assertEqual(result["tether_first"],6)
+        self.assertFalse(result["flagged"])
+        rows=answer["windows"][0]["frames"]
+        rows["3"]["span"]="floating"
+        rows["6"].update(hidden)
+        rows["8"].update(hidden)
+        self.assertEqual(review.evaluate(scan,answer,"p")["flagged"],[3,6,8])
+
     def test_unclear_tether_blocks_clip_without_discarding_approved_still(self):
         scan=candidate({"tether":{"side":"right","name":"chain","taut":True}})
         def change(rows):

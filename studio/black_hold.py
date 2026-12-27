@@ -9,6 +9,11 @@ def requested(state, index):
     shot = state["shots"][index]
     if any(shot.get(k, {}).get("cast") for k in ("incoming", "outgoing")):
         return False
+    if any(e.get("shot")==shot["id"] and e.get("beat")=="title" and e.get("background")=="embers"
+           for e in state.get("production_bible",{}).get("light_reveals",[])):
+        # The cue covers the entire shot. The compositor adds the flash, sparks and exact type.
+        item=state.get("takes",{}).get(shot["id"],{})
+        return not item.get("video_pass") or bool((item.get("video") or {}).get("black_hold"))
     opening = shot.get("image_prompt", "").strip()
     action = shot.get("motion_prompt", "").removeprefix(opening).strip()
     action = action.removeprefix("Continue from the previous ending. Keep the current pose and expression until the next action.").strip()
@@ -72,7 +77,7 @@ def render(studio, node, shot, take):
     duration = count/24
     old = take.get("video")
     source = media.verify(old or take["audio"])
-    command = [engine.ffmpeg,"-y","-v","error","-f","lavfi","-i","color=c=black:s=1024x576:r=24",
+    command = [engine.ffmpeg,"-y","-v","error","-f","lavfi","-i","color=c=black:s=1920x1080:r=24",
                "-i",source,"-map","0:v:0","-map","1:a:0","-t",f"{duration:.9f}",
                "-c:v","libx264","-pix_fmt","yuv420p","-c:a","copy" if old else "aac",str(target)]
     media.run(command)

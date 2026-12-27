@@ -72,6 +72,56 @@ def review_queue(state,batch):
             and ((row.get("frame_review") or {}).get("motion_review") or row.get("review_version") in (8,9,10))]
 
 
+def held_profile(state,scope,assets):
+    """One targeted retry of an older, otherwise cleared profile once its turn arrives."""
+    latest={r["id"]:r for r in state["reviews"]}
+    for i,shot in enumerate(state["shots"]):
+        key=shot["id"]
+        take=state["takes"].get(key,{})
+        if key not in scope or take.get("video_pass"):
+            continue
+        row=latest.get(key,{})
+        image=take.get("image") or {}
+        checks=row.get("checks",{})
+        versions=(image.get("conditioning") or {}).get("asset_versions")
+        if (row.get("stage")=="image" and row.get("decision")=="uncertain" and row.get("review_version")==REVIEW_VERSION
+                and row.get("sha256") and image.get("sha256")==row["sha256"] and (take.get("hold") or {}).get("family")=="image"
+                and not any(take.get(k) for k in ("video","image_pass","after_step","replacement"))
+                and not any(row.get(k) for k in ("withdrawn","superseded_by_direction","superseded_by_split","profile_retry","eye_rechecks"))
+                and all(r.get("decision")=="pass" for r in row.get("panel",[]))
+                and {k for k,v in checks.items() if v in ("uncertain","fail")}=={"opening_eyes_1"}
+                and checks.get("face_match")=="pass" and len(row.get("face_identities",{}))==1
+                and set(row["face_identities"].values())=={"same"} and versions
+                and versions=={a:(assets.get(a,{}).get("approved") or {}).get("version") for a in shot["asset_ids"]}):
+            return i,row
+        if state.get("sequence_size"):
+            break
+
+
+def held_tethers(state,scope):
+    """An older held opening has no rejected-image record. Recheck the exact saved still once."""
+    latest={r["id"]:r for r in state["reviews"]}
+    for index,shot in enumerate(state["shots"]):
+        key=shot["id"]
+        take=state["takes"].get(key,{})
+        if state.get("sequence_size") and index:
+            from . import edit_continuity
+            parent=state["takes"].get(state["shots"][index-1]["id"],{})
+            if not parent.get("video_pass") and edit_continuity.waits_for_exit(state,index):
+                continue
+        row=latest.get(key,{})
+        if (key not in scope or row.get("stage")!="image" or row.get("decision") not in ("repair","uncertain")
+                or row.get("tether_revisited") or row.get("withdrawn") or row.get("superseded_by_direction")
+                or row.get("superseded_by_split") or (take.get("hold") or {}).get("family")!="image"
+                or not row.get("sha256") or row["sha256"]!=(take.get("image") or {}).get("sha256")
+                or any(take.get(k) for k in ("image_pass","video","video_pass","replacement","after_step"))
+                or not any(x.get("subject")=="tether" for x in row.get("evidence_rechecks",[]))):
+            continue
+        bad={k for k,v in row.get("checks",{}).items() if v in ("fail","uncertain")}
+        if bad and bad<={"physical_evidence","tether_slack"}:
+            yield index,row
+
+
 def current_rejects(state):
     """Review the newest saved candidate under changed rules before paying for a redo."""
     latest = {r["id"]:r for r in state["reviews"]}

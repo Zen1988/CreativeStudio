@@ -79,6 +79,16 @@ def video_prompt(shot, assets):
         prompt += "\n"+shot["hand_direction"]
     if shot.get("repair_notes"):
         prompt += "\nCorrection from preceding review: " + shot["repair_notes"]
+    if shot.get("reveal_guide"):
+        prompt+="\nCarry the incoming camera momentum around the post. Reach the guide by 0.75 seconds, then play the reaction."
+    if shot.get("landing_guide"):
+        if shot["landing_guide"].get("source")=="post_approach":
+            from .handoff import POST_MOVE
+            if handoff(shot):
+                prompt+="\nOne transfer only. The receiver keeps the single object, the giver stays behind."
+            prompt+="\n"+POST_MOVE
+        prompt+=("\nTravel continuously to the destination image. Reach its framing and subject placement "
+                 "on the final displayed frame, preserving natural motion throughout the approach.")
     return prompt
 
 

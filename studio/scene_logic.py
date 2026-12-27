@@ -6,7 +6,7 @@ from . import frame_review
 
 def direction(shot,scene,temporal):
     # Exclude render captions and retry suggestions. They cannot license their own mistakes.
-    fields=scene.get("fields") or {}
+    fields={} if shot.get("filmed_entry") else scene.get("fields") or {}
     opening=shot.get("original_image_prompt") or fields.get("image_prompt") or shot["image_prompt"]
     action=shot.get("original_motion_prompt") or fields.get("motion") or shot.get("motion_prompt","")
     return " ".join(str(v) for v in (opening,action.removeprefix(opening).strip() if temporal else "",
@@ -88,7 +88,7 @@ def recheck(engine,job,images,spec,values,findings,visibility,temporal):
     return notes
 
 
-def inspect(engine,job,images,spec,temporal):
+def inspect(engine,job,images,spec,temporal,panel=None):
     """Only the candidate is evidence. Compare unusual observations with the script separately."""
     text={"type":"string","minLength":6,"maxLength":210}
     fields={"space_evidence":text,"space":choice("plausible","blocked","intersecting","wrong_scale"),
@@ -113,6 +113,8 @@ def inspect(engine,job,images,spec,temporal):
     if temporal:
         question+=("Compare the beginning, middle and end against a fixed background landmark. Report which object "
                    "moves with which effect, including a steady beam that follows fingers. Cite sample numbers. ")
+    from . import film_skills
+    question+=film_skills.cues(spec.get("film_skills",[]),"review")+" "
     authored=spec["authored_direction"]
     if (spec.get("physical_plan") or {}).get("tether"):
         question+=(" For a tether, distinguish a supported hanging curve from detached, unsupported links. "
@@ -198,6 +200,31 @@ def inspect(engine,job,images,spec,temporal):
                     verdict="pass"
                 elif second.get("geometry")=="conflict" and len(fault)>=12:
                     verdict="fail"
+        if (verdict!="pass" and panel is not None and
+                (getattr(engine,"config",{}).get("image_quality") or {}).get("peer")):
+            from . import review_panel
+            report=review_panel.review(engine,job,images,authored,name,(verdict,detail))
+            panel.append(report)
+            verdict,detail,fix=report["decision"],report["reason"],report["repair"]
+        elif (name=="scene_lighting" and verdict!="pass" and "shadow" not in fields
+                and re.search(r"physical interaction|hand.?off|holding (?:a|the)|grasp|hand position|接触|交接",detail,re.I)):
+            # Keep contact and illumination independent. An objection about
+            # a reach does not locate an unexplained light source.
+            review=engine.survey_opening(job,
+                "Inspect only illumination in the candidate. Describe the brightest source or direction "
+                "and where its spill falls. Ignore grasp, reaching and object exchange. Name any "
+                "physically unexplained light, beam or conflicting shadow, or write none. Choose coherent "
+                "only with visible supporting evidence, otherwise conflict or unclear. Direction: "+authored[:480],
+                frame_review.obj(dict(source=text,spill=text,defect={"type":"string","maxLength":160},
+                                      lighting=choice("coherent","conflict"))),images)
+            source,spill,fault=(str(review.get(k) or "").strip() for k in ("source","spill","defect"))
+            verdict="uncertain"
+            if min(len(source),len(spill))>=10:
+                if review.get("lighting")=="coherent" and fault.lower().strip(".")=="none":
+                    verdict="pass"
+                elif review.get("lighting")=="conflict" and len(fault)>=12:
+                    verdict="fail"
+            detail="Lighting recheck. "+source+" "+spill+" Reported conflict: "+fault
         checks[name]=(verdict,detail,fix)
     if "connection" in fields and (checks["scene_causality"][0]=="pass" or any(item.get("joint_region") for _,item in images)):
         endpoint=(re.search(r"\b(?:chain|tether|leash)\b|锁链|铁链|链条|狗链",authored,re.I)

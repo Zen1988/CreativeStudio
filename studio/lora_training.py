@@ -11,7 +11,7 @@ import sys
 import uuid
 from PIL import Image
 from studio.atomic_write import atomic_write_json
-from . import contracts, media
+from . import contracts, media, character_angles
 from .comfy import Pending, Uncertain
 
 FAMILY='flux2_klein_4b'
@@ -40,13 +40,23 @@ def views_for(asset):
     return VIEWS
 
 
+def training_masters(asset):
+    if character_angles.replacement_studies(asset):
+        return []
+    return [r for r in (asset.get('approved') or {}).get('images',[]) if r.get('role')!='design_sheet']
+
+
+def training_sources(asset):
+    return [v for v in asset.get("training_images",[]) if not v.get("excluded") and character_angles.current(asset,v)]
+
+
 def auto_draft_dataset(asset, family=FAMILY, steps=1000, rank=16, resolution=512):
     """Build a ready-to-review starter LoRA dataset from an approved asset's single-view images."""
     approved=asset.get('approved') or {}
     raw_trigger='studio_'+re.sub(r'[^A-Za-z0-9_]+','_',str(asset.get('id') or 'asset')).strip('_')
     if not re.match(r'^[A-Za-z]',raw_trigger): raw_trigger='studio_'+raw_trigger
     trigger=raw_trigger[:80]
-    sources=[r for r in approved.get('images',[]) if r.get('role')!='design_sheet'] + list(asset.get('training_images') or [])
+    sources=training_masters(asset) + [i for i in training_sources(asset) if not i.get("look")]
     seen, images = set(), []
     desc=str(approved.get('description') or asset.get('description') or asset.get('name') or '').strip()[:300]
     for row in sources:
@@ -72,8 +82,8 @@ def settings(data,asset):
     steps=int(data.get('steps',1000)); rank=int(data.get('rank',16)); resolution=int(data.get('resolution',512))
     if not 1<=steps<=4000 or rank not in {4,8,16,32} or resolution not in {512,768,1024}:
         raise ValueError('Training: steps 1–4000, rank 4/8/16/32, resolution 512/768/1024.')
-    available={r['path']:r for r in (asset.get('approved') or {}).get('images',[]) if r.get('role')!='design_sheet'}
-    available.update({r['path']:r for r in asset.get('training_images',[])})
+    available={r['path']:r for r in training_masters(asset)}
+    available.update({r['path']:r for r in training_sources(asset)})
     rows=[]; seen=set()
     for row in data.get('images',[]):
         path=row.get('path'); source=available.get(path)

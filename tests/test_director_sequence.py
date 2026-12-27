@@ -138,6 +138,98 @@ class SequenceTests(unittest.TestCase):
             for call in engine.survey_opening.call_args_list:
                 self.assertEqual("Different locations are intentional" in call.args[1],relation=="new_scene")
 
+    def test_planned_time_jump_keeps_independent_reviewed_endpoints(self):
+        a,b=self.shots[:2]
+        a["motion_prompt"]="Fade the credits into black."
+        b.update(edit_reset=True,image_prompt="Morning sunlight in the village.")
+        before=self.takes[a["id"]]=dict(video_pass=True,video=dict(sha256="a"))
+        after=self.takes[b["id"]]=dict(image_pass=True,image=dict(sha256="b"),notes="Keep the cup.")
+        join=dict(next=b["id"],mode="time_jump",bridge="Cut directly to morning.")
+        self.state["production_bible"]=dict(joins={a["id"]:join})
+        engine=Mock()
+        signature=edit_continuity.opening_signature(self.state,1,["a","b"])
+        result=edit_continuity.opening_match(engine,{},self.state,1)
+        self.assertEqual(result,dict(status="independent",connection=join["bridge"],mode="time_jump"))
+        engine.survey_opening.assert_not_called()
+        self.assertNotIn("video_pass",after)
+        for obj,key,value in ((join,"mode","cause_effect"),(join,"next","other"),(after,"image_pass",False),
+                              (before,"video_pass",False),(b,"edit_reset",False),(b,"relation","continue")):
+            old=obj[key]
+            obj[key]=value
+            self.assertFalse(edit_continuity.opening_context(self.state,1)["independent"])
+            self.assertNotEqual(edit_continuity.opening_signature(self.state,1,["a","b"]),signature)
+            obj[key]=old
+
+    def test_time_jump_skips_both_previous_reference_and_final_pair_review(self):
+        from studio import opening_candidates
+        a,b=self.shots[:2]
+        b.update(edit_reset=True)
+        self.state["production_bible"]=dict(joins={a["id"]:dict(next=b["id"],mode="time_jump")})
+        self.takes[a["id"]]=dict(video_pass=True,video=dict(sha256="a"))
+        self.takes[b["id"]]=dict(video_pass=True,video=dict(sha256="b"))
+        self.assertEqual(list(edit_continuity.pending(self.state)),[])
+        engine=Mock()
+        engine.survey_opening.return_value=dict(A="First shot.",B="Second shot.",best="A",reason="Clearer view.")
+        with patch.object(edit_continuity.overlap,"pair") as pair:
+            opening_candidates.rank(engine,{},self.state,1,[dict(sha256="a"),dict(sha256="b")])
+            pair.assert_not_called()
+        self.assertFalse(edit_continuity.needs_source(self.state,1))
+        b.pop("edit_reset")
+        self.assertEqual(list(edit_continuity.pending(self.state)),[(0,["a","b"])])
+        b["image_prompt"]="Next morning at home"
+        self.assertFalse(list(edit_continuity.pending(self.state)))
+        b["relation"]="continue"
+        self.assertEqual(list(edit_continuity.pending(self.state)),[(0,["a","b"])])
+
+    def test_unclear_with_evidence_gets_a_second_read_using_the_boundary_note(self):
+        self.takes["shot_001"]=dict(video=dict(sha256="a"))
+        self.takes["shot_001_ext1"]=dict(image=dict(sha256="b"),notes="Preserve the cup.",entry_notes="Match the street.")
+        engine=Mock()
+        engine.survey_opening.side_effect=[
+            dict(exit="Fog over wet road.",entry="Sunlit wet road.",status="unclear"),
+            dict(outgoing_detail="Fog over wet road.",incoming_detail="Sunlit wet road.",
+                 connection="The wet alley suddenly changes location.",status="conflict")]
+        with patch.object(edit_continuity.overlap,"pair",return_value=["a","b"]):
+            result=edit_continuity.opening_match(engine,{},self.state,1)
+        self.assertEqual(result["status"],"conflict")
+        self.assertEqual(result["first"]["status"],"unclear")
+        for call in engine.survey_opening.call_args_list:
+            self.assertIn("Match the street.",call.args[1])
+            self.assertNotIn("Preserve the cup.",call.args[1])
+
+    def test_light_edit_uses_approved_source_and_only_an_independent_timeline(self):
+        from studio import lantern_transition as light
+        a,b=self.shots[:2]
+        a.update(duration=4,image_prompt="Warm sunlight on the street")
+        b.update(duration=6,image_prompt="Night in the village, carrying a lantern",chapter_start=True)
+        self.assertEqual(dict(light.roles(self.state)),{a["id"]:"dusk",b["id"]:"lantern"})
+        b["relation"]="continue"
+        self.assertEqual(dict(light.roles(self.state)),{})
+        take=dict(video_pass=True,video=dict(sha256="a"),lighting_edit=dict(source="a",sha256="b",role="dusk"))
+        self.assertEqual(light.presentation(take,"dusk")["sha256"],"b")
+        take["video"]["sha256"]="c"
+        self.assertEqual(light.presentation(take,"dusk")["sha256"],"c")
+
+    def test_profile_retry_waits_for_the_earlier_clip_and_a_matching_bible(self):
+        from studio import saved_review
+        a,b=self.shots[:2]
+        b.update(asset_ids=["actor"])
+        assets=dict(actor=dict(approved=dict(version=1)))
+        self.takes[b["id"]]=dict(hold=dict(family="image"),
+            image=dict(sha256="x",conditioning=dict(asset_versions=dict(actor=1))))
+        row=dict(id=b["id"],stage="image",decision="uncertain",review_version=saved_review.REVIEW_VERSION,
+                 sha256="x",checks=dict(face_match="pass",opening_eyes_1="uncertain"),face_identities=dict(actor="same"))
+        self.state["reviews"]=[row]
+        retry=lambda:saved_review.held_profile(self.state,{a["id"],b["id"]},assets)
+        self.assertIsNone(retry())
+        self.takes[a["id"]]=dict(video_pass=True)
+        self.assertEqual(retry(),(1,row))
+        assets["actor"]["approved"]["version"]=2
+        self.assertIsNone(retry())
+        assets["actor"]["approved"]["version"]=1
+        row["checks"]["opening_face_actor"]="fail"
+        self.assertIsNone(retry())
+
     def test_actual_final_frames_are_used_for_the_opening(self):
         self.takes["shot_001"]=dict(video=dict(sha256="a"))
         self.takes["shot_001_ext1"]=dict(image=dict(sha256="b"))

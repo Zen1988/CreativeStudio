@@ -12,16 +12,16 @@ from typing import Any
 
 from studio.atomic_write import atomic_write_json, atomic_write_text
 
-from . import contracts, media
+from . import contracts, media, workflows
 from .comfy import Pending, Uncertain
 from .store import Conflict, Store
 from .planning_context import music_summary, plan_context
-from . import storyline, director, bible
+from . import storyline, director, bible, direction_prompt
 from . import music_map
 from . import shot_conditioning
 from . import image_quality
 from . import release_control
-from . import lora_training
+from . import lora_training, character_angles, preparation
 from . import bible_expander, scene_blueprint, voice_casting, ost_score, series_vault, singing_voice
 
 
@@ -87,7 +87,9 @@ class Studio:
             project["opening"] = opening
         if latest and latest["status"] != "cancelled":
             try:
-                project["screening"] = director.screening(root/"jobs"/latest["id"], latest)
+                active_cut=project.get("director") or {}
+                checkpoint=active_cut.get("checkpoint") if active_cut.get("job")==latest["id"] else None
+                project["screening"] = director.screening(root/"jobs"/(checkpoint or latest["id"]), latest)
             except (OSError, ValueError, KeyError):
                 project["screening"] = {**latest, "clips":[], "saved":False,
                                         "error":"Could not read the director checkpoint."}
@@ -95,6 +97,7 @@ class Studio:
             project["director"]["current"] = project["director"]["basis"] == director.basis(project)
         mapping = project["music"].get("alignment") or {}
         project['release_audit']=release_control.audit(project)
+        project["preparation"]=preparation.readiness(project)
         project['trainer_status']=lora_training.backend_status(getattr(self.engine,'config',{}).get('lora_training',{}))
         project['singing_status']=singing_voice.backend_status(getattr(self.engine,'config',{}))
         project['image_model']=getattr(self.engine,'config',{}).get('image',{}).get('unet_name','')
@@ -135,6 +138,7 @@ class Studio:
             if not story.strip() and chapters:
                 story = chapters[active - 1]["text"][:12000]
         def initialize(project):
+            project["preparation_required"]=data.get("preparation_required") is True
             root = self.store.root / "projects" / project["id"]
             if project["mode"] == "music" and music["source"] == "external":
                 music["input"] = media.import_file(root, music["input_path"], "audio")
@@ -146,7 +150,15 @@ class Studio:
                 project["chapter_handoff"] = copy.deepcopy(data["chapter_handoff"])
             if data.get("world_continuity"):
                 project["world_continuity"] = copy.deepcopy(data["world_continuity"])
-        return self.store.create(data.get("title", ""), story, data.get("mode", "dialogue"), music, initialize)
+        project=self.store.create(data.get("title", ""), story, data.get("mode", "dialogue"), music, initialize)
+        if (imported and data.get("publish_references") is True and data.get("prepare_views",True)
+                and hasattr(self.engine,"client") and character_angles.inputs(project,"")):
+            try:
+                self.queue(project,"reference_views","",{})
+            except (ValueError,OSError,Conflict) as exc:
+                message="Bible imported. Reference views were not queued. "+str(exc)[:180]
+                project=self.store.update(project["id"],project["revision"],lambda p:p.update(waiting=message))
+        return project
 
     def command(self, project_id: str, data: dict) -> dict:
         project = self.store.get(project_id)
@@ -165,7 +177,20 @@ class Studio:
                 j["kind"]=="direct" and j["status"] in {"queued","running","uncertain"}
                 for j in self.store.jobs(project_id)):
             raise Conflict("A director cut is in progress. Pause it and remove the waiting job before editing the production.")
+        if action in ("preview_direction","apply_direction","discard_direction","direct") and any(
+                j["kind"]=="preview_direction" and j["status"] in ("queued","running","uncertain")
+                for j in self.store.summaries(project_id)):
+            raise Conflict("Wait for the direction preview to finish.")
+        if action=="preview_direction":
+            return {"job":self.queue(project,action,"",data)}
+        if action=="apply_direction":
+            return {"project":direction_prompt.apply(self,project,data.get("target"))}
+        if action=="discard_direction":
+            if (project.get("direction_preview") or {}).get("id")!=data.get("target"):
+                raise Conflict("Refresh the current preview.")
+            return {"project":self.store.update(project_id,project["revision"],lambda p:p.pop("direction_preview"))}
         if action == "direct":
+            preparation.require_ready(project)
             return {"job": director.queue(self, project, data)}
         if action == "sign_off":
             return {"project": director.sign_off(self, project, data)}
@@ -175,7 +200,7 @@ class Studio:
                 raise ValueError('Choose this project\'s running LoRA training job to stop.')
             atomic_write_json(str(self.project_root(project_id)/'jobs'/job['id']/'cancel_training.json'),{'requested_by':'user'})
             return {'project':project}
-        if action in {'train_lora','evaluate_lora'}:
+        if action in {'train_lora','evaluate_lora','reference_views'}:
             return {'job':self.queue(project,action,data.get('target',''),data)}
         if action == 'queue_keyframes':
             jobs, skipped = [], []
@@ -273,6 +298,8 @@ class Studio:
                 p["ost_palette"] = [t for t in ost_score.normalize_palette(p.get("ost_palette") or []) if t["id"] != tid]
                 return
             if action in {'save_lora_dataset','import_training_image','publish_lora'}:
+                if character_angles.shared_performer(p,data.get("target")):
+                    raise ValueError("This role shares its performer. Use the original cast dataset.")
                 asset=p['assets'].get(data.get('target'))
                 if not asset or asset['kind'] not in lora_training.TRAINABLE_KINDS or not asset.get('approved'):
                     raise ValueError('Publish the character, location or prop design before preparing its training dataset.')
@@ -435,6 +462,10 @@ class Studio:
                     "version": 0, "versions": [], "approved": None}
                 if base.get("voice_sample"):
                     p["assets"][key]["voice_sample"] = copy.deepcopy(base["voice_sample"])
+                return
+            if action=="set_preparation":
+                p["preparation_required"]=data.get("enabled") is True
+                p["autobuild"]=False
                 return
             if action == "autobuild":
                 p["autobuild"] = bool(data.get("enabled", True))
@@ -773,6 +804,8 @@ class Studio:
 
     @staticmethod
     def basis(project: dict, kind: str, target: str) -> str:
+        if kind=="preview_direction":
+            return direction_prompt.signature(project)
         if kind == "direct":
             return director.basis(project)
         if kind == "prepare_music":
@@ -794,6 +827,8 @@ class Studio:
         if kind in {"asset_image", "voice_sample"}:
             asset = project["assets"][target]
             return contracts.digest({k: v for k, v in asset.items() if k not in {"candidate", "voice_sample"}})
+        if kind=="reference_views":
+            return contracts.digest(character_angles.inputs(project,target))
         if kind in {'train_lora','evaluate_lora'}:
             asset=project['assets'][target]
             return contracts.digest([lora_training.fingerprint(asset),[(r['job_id'],r['weights']['sha256']) for r in asset.get('lora_runs',[])] if kind=='evaluate_lora' else None])
@@ -808,7 +843,32 @@ class Studio:
     def queue(self, project: dict, kind: str, target: str, options: dict) -> dict:
         if project["paused"]:
             raise ValueError("Resume this project before queueing new work.")
-        if kind in {'train_lora','evaluate_lora'}:
+        if kind in ("shot_image","shot_video","shot_audio","export"):
+            preparation.require_ready(project)
+        if kind=="preview_direction":
+            direction_prompt.source(project)
+            note=str(options.get("instruction","")).strip()
+            if not 1<=len(note)<=4000:
+                raise ValueError("Describe the change in up to 4,000 characters.")
+            options={"instruction":note}
+        elif kind=="reference_views":
+            from . import still_models
+            if not character_angles.inputs(project,target):
+                raise ValueError("Publish a character portrait or location view first.")
+            if any(j["kind"]=="reference_views" and j["status"] in ("running","queued","uncertain")
+                   for j in self.store.summaries(project["id"])):
+                raise ValueError("Reference generation is already queued.")
+            model=next((m for m in ("flux2","flux3") if still_models.installed(self.engine.client,m)),None)
+            if not model:
+                raise ValueError("Install FLUX 2 Klein or FLUX 3 for reference studies.")
+            look=options.get("look") or ""
+            if look and not (look=="body" and not target) and (not target or look not in character_angles.LOOKS
+                         or character_angles.category(project["assets"][target])!="portrait"):
+                raise ValueError("Alternate looks require one published character portrait.")
+            options={"study_model":model,"look":look}
+        elif kind in {'train_lora','evaluate_lora'}:
+            if character_angles.shared_performer(project,target):
+                raise ValueError("This role shares its performer. Train the original cast member only.")
             asset=project['assets'].get(target)
             if not asset or asset['kind'] not in lora_training.TRAINABLE_KINDS or not asset.get('approved') or not asset.get('lora_training'):
                 raise ValueError('Save a reviewed training dataset for this published asset first.')
@@ -960,6 +1020,10 @@ class Studio:
             return result
         if getattr(self.engine,"session",None):
             self.engine.session.release()
+        if kind=="preview_direction":
+            return direction_prompt.draft(self,job)
+        if kind=="reference_views":
+            return character_angles.run(self,job)
         if kind=='train_lora':
             return lora_training.train(self.engine,job,project['assets'][target])
         if kind=='evaluate_lora':
@@ -1147,7 +1211,8 @@ class Studio:
         kind = job["kind"]
         index = next(i for i, s in enumerate(project["shots"]) if s["id"] == target)
         shot = project["shots"][index]
-        approved = {key: copy.deepcopy(project["assets"][key]["approved"]) for key in shot["asset_ids"]}
+        from . import film_skills
+        approved = copy.deepcopy(film_skills.cast_for_shot(shot,project))
         if kind == "review":
             references = [a["images"][0] for a in approved.values() if a["images"]]
             return contracts.video_review(self.engine.review(job, shot["candidate_video"], references, shot))
@@ -1188,12 +1253,13 @@ class Studio:
                     raise ValueError('Single-view approved references are required for scene generation. A multi-view design sheet cannot be used as a scene reference.')
             manifest=image_quality.manifest(shot,approved,references)
             atomic_write_json(str(self.engine.directory(job)/'conditioning_manifest.json'),manifest)
-            image_job = {**job, 'image_size': [1536,864]} if len(shot['incoming']['cast']) > 1 else job
+            image_job = {**job, 'image_size': workflows.SHOT_STILL_SIZE}
             visible=set(shot['incoming']['cast'])|set(shot['outgoing']['cast'])
             active_locations={shot['incoming'].get('location_id'),shot['outgoing'].get('location_id')}
             bindings=[]
             for key in shot['asset_ids']:
-                asset_obj=project['assets'].get(key) or {}
+                source=character_angles.shared_performer(project,key) or key
+                asset_obj=project['assets'].get(source) or {}
                 binding=asset_obj.get('active_lora')
                 if not binding: continue
                 kind=asset_obj.get('kind')
@@ -1271,9 +1337,15 @@ class Studio:
         def mutate(p: dict) -> None:
             kind, target = job["kind"], job["payload"]["target"]
             if kind == "direct":
+                p.pop("direction_preview",None)
                 p["director"] = result
                 p["autobuild"] = False
                 p["waiting"] = result["message"]
+            elif kind=="preview_direction":
+                p["direction_preview"]=result
+            elif kind=="reference_views":
+                for actor,views in result.items():
+                    character_angles.add_views(p["assets"][actor],views)
             elif kind=='train_lora':
                 p['assets'][target].setdefault('lora_runs',[]).append(result)
             elif kind=='evaluate_lora':
@@ -1287,6 +1359,7 @@ class Studio:
                 p["analysis_answers_hash"] = contracts.digest(p["answers"])
             elif kind == "expand_bible":
                 summary = bible_expander.merge_into_project(p, result)
+                p["full_story_extracted"]=True
                 p["analysis_answers_hash"] = contracts.digest(p["answers"])
                 p["waiting"] = (
                     f"Bible expanded · {len(summary['added'])} new asset(s), "
@@ -1409,6 +1482,9 @@ class Studio:
             return "analyze", "", ""
         if any(not project["answers"].get(q["id"], "").strip() for q in project["questions"]):
             return "", "", "Answer the clarification questions, then save answers and style."
+        if (project.get("preparation_required") and not project.get("bible") and not project.get("full_story_extracted")
+                and not project["shots"] and not project.get("storyline_approved") and (project.get("script") or project.get("story"))):
+            return "expand_bible","",""
         if not project["assets"]:
             if contracts.digest(project["answers"]) != project.get("analysis_answers_hash"):
                 return "analyze", "", ""
@@ -1432,6 +1508,10 @@ class Studio:
                         return "asset_image", asset["id"], ""
                     return "", "", f"Review and accept {asset['name']}'s candidate image."
                 return "", "", f"Review and publish the approved bible for {asset['name']}."
+        if project.get("preparation_required"):
+            task=preparation.next_task(project)
+            if task:
+                return task
         if project.get("storyline"):
             if not project.get("storyline_approved"):
                 if all(r.get("directed_action") for r in project["storyline"]):
@@ -1478,7 +1558,10 @@ class Studio:
                 kind, target, waiting = self.next_stage(project)
                 if kind:
                     try:
-                        self.queue(project, kind, target, {})
+                        if kind=="body_views":
+                            self.queue(project,"reference_views","",{"look":"body"})
+                        else:
+                            self.queue(project, kind, target, {})
                         return True
                     except (ValueError, KeyError) as exc:
                         waiting = str(exc)

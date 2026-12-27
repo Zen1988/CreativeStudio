@@ -69,6 +69,22 @@ def repeated_setup(state, key, digest):
     return {"guide":digest, "faults":sorted(faults), "renders":[sha for sha,_ in strikes]}
 
 
+def late_motion_only(state,key,digest):
+    """A repeatable failure after an intact opening calls for new motion, not a new cast."""
+    rows=[r for r in failures(state,key,"video") if r.get("guide_sha256")==digest and not r.get("withdrawn")]
+    if not rows or failed_guide(state,key,digest):
+        return False
+    for row in rows:
+        scan=row.get("frame_review") or {}
+        if (not scan.get("frames") or scan.get("sha256")!=row.get("sha256")
+                or scan.get("checked")!=scan["frames"] or scan.get("opening_fault")
+                or not scan.get("flagged") or min(scan["flagged"])<=9
+                or not set(scan.get("issues",{})) <= {"face_distortion","identity_drift","hand_continuity"}
+                or not set(scan.get("issues",{})) & {"face_distortion","identity_drift"}):
+            return False
+    return True
+
+
 def failed_guide(state,key,digest):
     if not digest:
         return None

@@ -3,6 +3,22 @@ from . import lora_binding
 from .flux3 import graph_for_flux3
 
 
+# The coarse pass is half-size and needs both dimensions divisible by 32.
+# Decode a padded canvas and discard four rows per edge for 16:9 delivery.
+VIDEO_CANVAS=(1920,1088)
+VIDEO_SIZE=(1920,1080)
+# Exact 16:9 with both axes aligned to the still models' latent grids.
+SHOT_STILL_SIZE=(2048,1152)
+
+
+def decode_video(add,latent,vae,width,height):
+    if (width,height)!=VIDEO_CANVAS:
+        return add("decode","VAEDecode",samples=latent,vae=vae)
+    decoded=add("decode","VAEDecodeTiled",samples=latent,vae=vae,tile_size=640,overlap=96,
+                temporal_size=48,temporal_overlap=16)
+    return add("delivery","ImageCrop",image=decoded,width=VIDEO_SIZE[0],height=VIDEO_SIZE[1],x=0,y=4)
+
+
 def graph_builder():
     graph = {}
 
@@ -97,13 +113,35 @@ def video(request, still, audio, frames, previous="", skip=0, overlap=9):
         ("first_pass_", first, request["seed"], "1., 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"),
         ("second_pass_", source, 0, "0.909375, 0.725, 0.421875, 0.0"),
     ]
+    detail_target=None
     for i,(prefix, guide_image, seed, schedule) in enumerate(stages, 1):
         guided = add(f"image_{i}", "LTXVImgToVideoInplace", vae=vae, image=guide_image, latent=latent,
                      strength=float(request.get(f"pass{i}_inplace_strength",1)),
                      bypass=request.get(f"pass{i}_inplace_bypass",False))
-        if i==1 and not previous and request.get("end_guide"):
-            # Soft keyframe conditioning in the coarse pass. The existing crop
-            # removes the extra guide latent before upscaling and decoding.
+        if i==1 and request.get("movement_reference"):
+            # Keep the body blocking from a previous take. Exclude the actors' heads
+            # and never feed its audio, its opening, or its rejected exit to the sampler.
+            move=request["movement_reference"]
+            if previous or not request.get("land_at_end"):
+                raise ValueError("Movement guides need a fresh opening and a separate landing.")
+            for n,top in move["marks"]:
+                if not 1<n<request["guide_frame"] or not 0<top<1:
+                    raise ValueError("Invalid movement reference frame or mask.")
+                part=f"motion_{n}"
+                photo=add(part,"VHS_LoadVideoPath",video=move["path"],force_rate=0.0,
+                          custom_width=0,custom_height=0,frame_load_cap=1,skip_first_frames=n-1,
+                          select_every_nth=1)
+                y=round(top*h)
+                blank=add(part+"_blank","SolidMask",value=0.0,width=w,height=h)
+                body=add(part+"_body","SolidMask",value=1.0,width=w,height=h-y)
+                attention=add(part+"_mask","MaskComposite",destination=blank,source=body,
+                              x=0,y=y,operation="add")
+                pos=add(part+"_guide","LTXVAddGuide",positive=pos,negative=neg,vae=vae,latent=guided,
+                        image=photo,frame_idx=n-1,strength=.56,attention_mask=attention)
+                neg,guided=[part+"_guide",1],[part+"_guide",2]
+        if i==1 and (not previous or request.get("repair_reveal") or request.get("land_at_end")) and request.get("end_guide"):
+            # Remove guide latents after each pass. The second pass needs the original
+            # destination pixels, since the first pass encodes them at half resolution.
             end = load_image(add,"target_image",request["target_image"]) if request.get("target_image") else source
             if request.get("push_crop"):
                 width,height,x,y = request["push_crop"]
@@ -111,6 +149,13 @@ def video(request, still, audio, frames, previous="", skip=0, overlap=9):
             pos = add("end_guide","LTXVAddGuide",positive=pos,negative=neg,vae=vae,latent=guided,
                       image=end,frame_idx=request.get("guide_frame",-1),strength=request["end_guide"])
             neg, guided = ["end_guide",1], ["end_guide",2]
+            if ((w,h)==VIDEO_CANVAS and request.get("target_image")
+                    and (request.get("land_at_end") or request.get("repair_reveal"))):
+                detail_target=end
+        elif i==2 and detail_target:
+            pos=add("detail_guide","LTXVAddGuide",positive=pos,negative=neg,vae=vae,latent=guided,
+                    image=detail_target,frame_idx=request["guide_frame"],strength=request["end_guide"])
+            neg,guided=["detail_guide",1],["detail_guide",2]
         guide = add(f"guide_{i}", "CFGGuider", model=adapted(add,request,model,prefix),
                     positive=pos, negative=neg, cfg=1.0)
         av = add(f"av_{i}", "LTXVConcatAVLatent", video_latent=guided, audio_latent=soundtrack)
@@ -126,8 +171,11 @@ def video(request, still, audio, frames, previous="", skip=0, overlap=9):
             neg, soundtrack = ["crop",1], ["split_1",1]
             up = add("upscale_model", "LatentUpscaleModelLoader", model_name=request["upscale_model_name"])
             latent = add("upscale", "LTXVLatentUpsampler", samples=["crop",2], upscale_model=up, vae=vae)
-    decoded = add("decode", "VAEDecode", samples=latent, vae=vae)
+    if detail_target:
+        add("detail_crop","LTXVCropGuides",positive=pos,negative=neg,latent=latent)
+        latent=["detail_crop",2]
+    decoded = decode_video(add,latent,vae,w,h)
     add("result", "VHS_VideoCombine", images=decoded, audio=sound, frame_rate=fps,
         loop_count=0, filename_prefix=request["output_prefix"], format="video/h264-mp4", pix_fmt="yuv420p",
-        crf=19, save_metadata=True, trim_to_audio=False, pingpong=False, save_output=True)
+        crf=16, save_metadata=True, trim_to_audio=False, pingpong=False, save_output=True)
     return graph

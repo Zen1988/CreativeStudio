@@ -32,16 +32,24 @@ def distance(a,b):
 
 
 def pair(engine,video,folder,end):
+    return edge_frames(engine,video,folder,end,2)
+
+
+def edge_frames(engine,video,folder,end,count):
     """Use frame indices. Container duration can include AAC padding."""
+    if count not in range(2,6):
+        raise ValueError("Capture two to five consecutive frames.")
     path = media.verify(video)
     folder.mkdir(parents=True,exist_ok=True)
     prefix = video["sha256"]+("-end" if end else "-start")
-    files = [folder/f"{prefix}-{i}.png" for i in (1,2)]
+    if count!=2:
+        prefix+=f"-last{count}"
+    files = [folder/f"{prefix}-{i}.png" for i in range(1,count+1)]
     if not all(f.is_file() for f in files):
         stream = next(s for s in media.probe(path,engine.ffprobe)["streams"] if s["codec_type"]=="video")
-        start = max(0,int(stream.get("nb_frames") or round(video["duration"]*FPS))-2) if end else 0
+        start = max(0,int(stream.get("nb_frames") or round(video["duration"]*FPS))-count) if end else 0
         media.run([engine.ffmpeg,"-v","error","-y","-i",path,"-an","-vf",
-                   f"trim=start_frame={start}:end_frame={start+2},setpts=PTS-STARTPTS",
+                   f"trim=start_frame={start}:end_frame={start+count},setpts=PTS-STARTPTS",
                    "-vsync","0",str(folder/(prefix+"-partial-%d.png"))])
         for i,f in enumerate(files,1):
             (folder/f"{prefix}-partial-{i}.png").replace(f)
@@ -84,16 +92,17 @@ def prepare(engine,previous,folder):
             "parent":previous["sha256"],"frames":HANDLES}
 
 
-def finish(ffmpeg,source,audio,context,target,seconds):
+def finish(ffmpeg,source,audio,context,target,seconds,size=None):
     # The first seven conditioning frames already played in A. Play the two
     # new frames once, then continue B after all nine conditioning frames.
     count = round(seconds*FPS)
-    graph = (f"[2:v]trim=start_frame={CONTEXT-HANDLES}:end_frame={CONTEXT},setpts=PTS-STARTPTS,setsar=1[lead];"
+    resize=f"scale={size[0]}:{size[1]}:flags=lanczos," if size else ""
+    graph = (f"[2:v]trim=start_frame={CONTEXT-HANDLES}:end_frame={CONTEXT},setpts=PTS-STARTPTS,{resize}setsar=1[lead];"
              f"[0:v]trim=start_frame={CONTEXT}:end_frame={CONTEXT+count-HANDLES},setpts=PTS-STARTPTS,setsar=1[body];"
              f"[lead][body]concat=n=2:v=1:a=0,setpts=N/({FPS}*TB)[out]")
     media.run([ffmpeg,"-y","-v","error","-i",str(source),"-i",str(audio),"-i",media.verify(context),
                "-filter_complex",graph,"-map","[out]","-map","1:a:0","-t",str(seconds),"-r",str(FPS),
-               "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac",str(target)],timeout=300)
+               "-c:v","libx264","-crf","16","-pix_fmt","yuv420p","-c:a","aac",str(target)],timeout=300)
 
 
 def verify(engine,context,path,count):

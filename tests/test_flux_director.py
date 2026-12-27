@@ -125,7 +125,10 @@ class FluxDirectorTests(unittest.TestCase):
         graph=engine.client.graph.call_args.args[1]
         self.assertEqual(graph["caption"]["inputs"]["text"],text)
         self.assertEqual(graph["schedule"]["inputs"]["steps"],32)
-        (engine.directory(job)/"candidate.png").write_bytes(b"sample")
+        from PIL import Image
+        dims=graph["empty"]["inputs"]
+        self.assertEqual((dims["width"],dims["height"]),(2048,1152))
+        Image.new("RGB",(2048,1152)).save(engine.directory(job)/"candidate.png")
         result=engine.image(job,"ignored",[])
         self.assertEqual(result["flux_profile"],choice)
         self.assertEqual(result["render_prompt"],text)
@@ -269,7 +272,13 @@ class FluxDirectorTests(unittest.TestCase):
                 self.assertEqual(graph["caption"]["inputs"]["text"],caption)
                 self.assertEqual(graph["noise"]["inputs"]["noise_seed"],144)
                 self.assertEqual(graph["ref_0"]["inputs"]["image"],self.refs[0]["path"])
-            (self.engine.directory(job)/"candidate.png").write_bytes(buffer.getvalue())
+            canvas=graph["latent" if key=="qwen" else "empty"]["inputs"]
+            self.assertEqual((canvas["width"],canvas["height"]),(2048,1152))
+            target=self.engine.directory(job)/"candidate.png"
+            target.write_bytes(buffer.getvalue())
+            with self.assertRaisesRegex(ValueError,"shot dimensions"):
+                opening_candidates.variant(worker,job,source)
+            Image.new("RGB",(2048,1152),"blue").save(target)
             worker._managed.side_effect=lambda project,result,kind:result
             result=opening_candidates.variant(worker,job,source)
             self.assertEqual(result["render_prompt"],caption)

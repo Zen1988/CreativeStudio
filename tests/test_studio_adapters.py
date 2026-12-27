@@ -176,7 +176,9 @@ class AdapterTests(unittest.TestCase):
                    "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(fixture)])
         self.backend.close()
         # The original registered cleanup is safe to call again.
-        self.backend = FakeComfy(b"unused", fixture.read_bytes())
+        delivery = self.root / "fullhd.mp4"
+        media.run(["ffmpeg","-v","error","-i",str(fixture),"-vf","scale=1920:1080,setsar=1","-c:a","copy",str(delivery)])
+        self.backend = FakeComfy(b"unused", delivery.read_bytes())
         self.addCleanup(self.backend.close)
         engine = LiveEngine(self.root, {**json.loads(Path("studio/config.example.json").read_text()), "comfy_url": self.backend.url})
         image = self.root / "start.png"
@@ -195,6 +197,11 @@ class AdapterTests(unittest.TestCase):
         graph = json.loads(Path(result["graph_path"]).read_text())
         self.assertEqual(graph["image_1"]["inputs"]["image"], ["context", 0])
         self.assertEqual(graph["context"]["inputs"]["video"], str(fixture))
+        self.assertEqual(graph["delivery"]["inputs"]["width"],1920)
+        combined=engine.export(dict(job,id=str(uuid.uuid4()),payload=dict(options=dict(studio_credit=False))),
+                               [str(fixture),result["path"]])
+        stream=next(s for s in media.probe(combined["path"],engine.ffprobe)["streams"] if s["codec_type"]=="video")
+        self.assertEqual((stream["width"],stream["height"],int(stream["nb_frames"])),(1920,1080,120))
 
 
 class HttpBoundaryTests(unittest.TestCase):

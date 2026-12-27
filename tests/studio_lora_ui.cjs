@@ -14,10 +14,18 @@ const character={id:'test_actor',kind:'character',name:'Test Actor',description:
 const p=process.argv[2]?JSON.parse(fs.readFileSync(process.argv[2],'utf8')):{id:'ui_fixture',title:'Training UI',revision:1,mode:'silent',paused:false,waiting:'',music:{},questions:[],answers:{},style:'',assets:{test_actor:character},shots:[],storyline:[],plan_history:[]};
 p.trainer_status={ready:true,default_family:'flux3'};
 context.projectFixture=p;
+context.showCastViews({portrait_views:{test_actor:{profile:{source:refs[0].sha256,path:refs[1].path,status:'withdrawn'}}},
+  profile_comparisons:{test_actor:{source:refs[0].sha256,cards:[{label:'flux2_wide',path:refs[2].path,
+    selected:false,grades:[{passed:false,mark:{lower_face:{observation:'Different chin <test>'}}}]}]}}},{test_actor:character});
+assert.match(get('#castViews').innerHTML,/Withdrawn/);
+assert.match(get('#castViews').innerHTML,/flux2 wide · Unused/);
+assert.match(get('#castViews').innerHTML,/Different chin &lt;test&gt;/);
+context.showCastViews({},{});
+assert.equal(get('#castViews').hidden,true);
 vm.runInContext('draw(projectFixture)',context);
 const html=get('#production').innerHTML;
 for(const prefix of ['director','release']){
-  assert(html.includes(`id="${prefix}Credit" checked`));
+  assert(!html.includes(`id="${prefix}Credit"`));
   assert(html.includes(`id="${prefix}CreditLanguage"`));
 }
 assert(html.includes('Zen CHAN'));
@@ -25,14 +33,51 @@ assert(html.includes('id="sequenceSize"'));
 assert(html.includes('Shots per group'));
 const custom=vm.runInContext("softwareCreditFields('director',{studio_credit:false,credit_language:'en'})",context);
 assert(custom.includes('value="en" selected'));
-assert(!custom.includes('id="directorCredit" checked'));
+assert(custom.includes('Included in every export'));
 assert(html.includes('data-action="save_lora_dataset"'));
 assert(html.includes('data-action="train_lora"'));
 assert(html.includes('value="flux3" selected'));
 assert(html.includes('data-training-image='));
 assert(html.includes('data-training-reviewed'));
+assert(html.includes('grid asset-grid'));
+assert(html.includes('class="training-grid"'));
+assert.match(html,/class="training-preview" target="_blank" rel="noopener"/);
+assert.match(html,/M1 · full body front/);
+assert.doesNotMatch(html,/data-training-selected checked/);
+assert.match(html,/data-action="train_lora" data-target="test_actor" disabled/);
+assert.match(context.selectionText(2,5),/3 more needed/);
+assert.match(context.selectionText(4,4),/confirm below/);
+assert.match(context.selectionText(101,4),/Maximum 100/);
 assert(!html.includes('data-training-image="undefined"'));
 console.log('LoRA dataset UI renders; Flux3 default and review controls verified.');
+context.heldCut={current:true,reviews:[],issue:{id:'shot_008',family:'image',replacement:refs[0],
+  direction:'Keep <the cup>',can_redraw:true}};
+const held=vm.runInContext('directorPanel({...projectFixture,screening:null,director:heldCut})',context);
+assert.match(held,/Saved direction · Keep &lt;the cup&gt;/);
+assert.match(held,/Check replacement and continue/);
+assert.match(held,/id="newOpening"/);
+assert.doesNotMatch(held,/New notes or a model change/);
+context.heldCut.issue.can_redraw=false;
+const linked=vm.runInContext('directorPanel({...projectFixture,screening:null,director:heldCut})',context);
+assert.doesNotMatch(linked,/id="newOpening"|data-models="image"/);
+context.heldCut.issue={id:'shot_008',family:'image',can_redraw:true};
+context.studySession={status:'completed',clips:[],images:[],held_profiles:[{actor:'test_actor',shot:'shot_008',side:'right',count:9}]};
+const profileHold=vm.runInContext('directorPanel({...projectFixture,screening:studySession,director:heldCut})',context);
+assert.match(profileHold,/Try fresh side profiles/);
+assert.match(profileHold,/Review character views for LoRA/);
+assert.doesNotMatch(profileHold,/Continue checks|Review and continue/);
+const actorStudy={...character,training_images:[{...refs[1],angle:'front',source:refs[0].sha256,study_version:1,excluded:'<mismatch>'}]};
+const tray=context.studyBoard({assets:{test_actor:actorStudy}});
+assert.match(tray,/1 drafts/);
+assert.match(tray,/&lt;mismatch&gt;/);
+assert.match(tray,/data-study-open="test_actor"/);
+assert.equal(context.studyImages({...actorStudy,approved:{...actorStudy.approved,version:2}}).length,0);
+context.heldCut.issue={id:'shot_008',family:'transition',reason:'Unverified crossing.',direction:'Keep camera speed.'};
+const transition=vm.runInContext('directorPanel({...projectFixture,screening:null,director:heldCut})',context);
+assert.match(transition,/The image passed/);
+assert.match(transition,/Saved transition direction/);
+assert.match(transition,/Recheck cut and continue/);
+assert.doesNotMatch(transition,/newOpening|data-models="image"/);
 get('#screeningPlayer').querySelector=()=>null;
 p.screening={id:'saved-director',status:'uncertain',saved:true,total:56,passed:0,
   progress:{stage:'shot_001 · video take 3/3'},
@@ -149,6 +194,18 @@ get('#takePreview').onclick();
 assert(!video.hidden&&still.hidden);
 assert.equal(get('#takeCount').textContent,'1 of 6');
 console.log('Take sorting, search, status, images and pinned preview verified.');
+p.screening.plans.shot_023={scene_number:20,story:'Follow the <reflection> up to her face'};
+p.screening.clips.push({id:'shot_023',path:'retired.mp4',earlier:true,decision:'pass',attempt:4,
+  blocking:{opening:'Original two-shot'},caption:'Old caption',tail_repairs:[{start:27,prompt:'New <action>'}]});
+updateList();
+get('#takeClear').onclick();
+filter('Search','23');
+assert.match(player.innerHTML,/Current direction · Shot 23 · Bible scene 20.*&lt;reflection&gt;/);
+assert.doesNotMatch(player.innerHTML,/retired.mp4|Original two-shot/);
+filter('Status','earlier');
+assert.match(get('#takePlanBody').innerHTML,/Current direction.*&lt;reflection&gt;.*Earlier version.*Original two-shot.*Continuation prompt from frame 27.*New &lt;action&gt;/);
+assert.doesNotMatch(get('#takePlanBody').innerHTML,/Old caption/);
+get('#takeClear').onclick();
 p.screening.images.push({id:'shot_033',path:'edited.png',decision:'pending',attempt:1,order:6,
   original_image:'raw.png',caption:'Opening',qwen_edit:{model:'Qwen',prompt:'Correct the hand'},
   flux_profile:{id:'C',steps:32,cfg:1,unet_name:'Klein',category:'handoff',observations:1}});
@@ -177,3 +234,26 @@ get('#takePreview').onclick();
 assert.match(player.innerHTML,/raw.png/);
 get('#takePreview').onclick();
 assert.match(player.innerHTML,/edited.png/);
+p.screening.production_bible={};
+p.screening.production_bible.opening_preview={signature:'full',path:'intro.mp4',duration:36.75,
+  cues:[{text:'饕餮',start:22},{text:'Zen <credits>',start:27.25}]};
+updateList();
+assert.match(get('#openingPreview').innerHTML,/intro.mp4/);
+assert.match(get('#openingPreview').innerHTML,/22.00 s · 饕餮/);
+assert.match(get('#openingPreview').innerHTML,/Zen &lt;credits&gt;/);
+assert.equal(get('#openingPreview').hidden,false);
+delete p.screening.production_bible.opening_preview;
+updateList();
+assert.equal(get('#openingPreview').hidden,true);
+p.screening.production_bible.portrait_trials={shot_008:{seed:818,choice:null,
+  results:{v20:{path:'v20.png'},v10:{path:'v10.png'}},
+  actors:[{name:'小玉',preferred:'v20',convincing:[],reviews:[{reviewer:'Gemma',ratings:{
+    v20:{quality:'natural',likeness:'similar',evidence:'<eyes>'}}}]}]}};
+updateList();
+assert.match(get('#portraitTrials').innerHTML,/v10.png.*v20.png/);
+assert.match(get('#portraitTrials').innerHTML,/No checkpoint cleared the full cast/);
+assert.match(get('#portraitTrials').innerHTML,/小玉 · Closer · v20/);
+assert.match(get('#portraitTrials').innerHTML,/&lt;eyes&gt;/);
+delete p.screening.production_bible.portrait_trials;
+updateList();
+assert.equal(get('#portraitTrials').hidden,true);

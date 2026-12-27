@@ -150,6 +150,9 @@ def context(state, index, directed, assets, take):
     if take.get("restage"):
         data["restage_motion"] = True
     data["production_bible"] = production_bible.context(state,index)
+    for event in state.get("production_bible",{}).get("light_reveals",[]):
+        if event["shot"]==directed["id"]:
+            data["light_reveal"]=event
     if flow:
         data["single_take"] = flow
         data["preserve"] = take_flow.enforce(flow,data["preserve"])

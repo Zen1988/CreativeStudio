@@ -3,13 +3,45 @@ import io
 import math
 import re
 
-from . import evidence_review, frame_review, media, shot_conditioning, wrist_pose
+from . import evidence_review, face_tracking, frame_review, media, shot_conditioning, wrist_pose
+
+
+CONTACT = "Allow first fingertip contact while the giver still supports the single object."
+TRANSFER = "Continue from the actual hand positions. Close the grip, then let the giver release without resetting the reach."
+
+
+def directed(shot, notes):
+    """Apply creative feedback to a copy. Keep the authored shot and the physical checks intact."""
+    notes=notes or ""
+    result = dict(shot, shot_direction=notes) if notes else shot
+    if (shot.get("relation") == "continue" or not shot.get("image_prompt") or not shot.get("motion_prompt")
+            or not shot_conditioning.handoff(shot)):
+        return result
+    negative = (r"\b(?:not|no|never|avoid|without|don't|doesn't|isn't|cannot|can't|gap|separate)\b|"
+                r"不能|不可|不要|不许|不許|间隙|間隙")
+    allowed = (r"\b(?:touch(?:ing)?|contact)\b[^.,;!?\n]{0,40}\b(?:fine|ok(?:ay)?|allowed|acceptable|minor|subtle)\b|"
+               r"\b(?:allow|permit|can|may|okay to|fine to) (?:\w+ ){0,3}(?:contact|touch(?:ing)?)\b|"
+               r"(?:允许|允許|可以).{0,6}(?:碰到|接触|接觸)|(?:碰到|接触|接觸).{0,6}(?:没关系|沒關係|可以)")
+    clauses=re.split(r"[,.;!?\n，。；！？]",notes)
+    explicit=any(re.search(allowed,c,re.I) and not re.search(negative,c,re.I) for c in clauses)
+    # An expanded caption can invent a reach before an authored transfer already in progress.
+    original={k:shot.get("original_"+k,"") for k in ("image_prompt","motion_prompt")}
+    flexible=(all(original.values()) and shot_conditioning.handoff(original) and precontact(shot)
+              and not precontact(original) and not re.search(
+                  r"gap|separat|before contact|untouched|empty hand|not yet|未碰|尚未|间隙|間隙|空手",
+                  " ".join(original.values()),re.I))
+    if (explicit or flexible) and not re.search(
+            r"\bgap\b|\b(?:avoid|never|no|not|don't|cannot|can't|without) (?:\w+ ){0,3}(?:touch(?:ing)?|contact)\b|"
+            r"\b(?:contact|touching)\b[^.,;!?\n]{0,20}\b(?:not|isn't|forbidden)\b|间隙|間隙|(?:不能|不要|不可).{0,6}(?:碰|接触|接觸)",notes,re.I):
+        result = dict(result,allow_contact=True)
+        result["motion_prompt"] = TRANSFER+" "+shot["motion_prompt"]
+    return result
 
 
 def precontact(shot):
     """Only require separation when the reach is still to come."""
     opening = shot["image_prompt"]
-    if (shot.get("relation") == "continue" or not shot_conditioning.handoff(shot)
+    if (shot.get("allow_contact") or shot.get("relation") == "continue" or not shot_conditioning.handoff(shot)
             or re.search(r"already|both (?:hold|grip)|shared grip|mid[- ]?transfer|共同握|同时握|已经|已經",
                          opening, re.I)):
         return False
@@ -52,6 +84,9 @@ def cues(shot, restage=None):
         if TURN in opening:
             motion.append("Start angled toward the giver. Maintain that orientation until the object is secure. Only then pivot for any departure.")
         motion.append("Reach, secure the grip, then release the giver's fingers before departure.")
+    if shot.get("allow_contact"):
+        opening.extend((CONTACT, HAND_SCALE))
+        motion.append(TRANSFER)
     if restage:
         opening.append("Stagger the subjects in depth within the scripted framing. Separate active contours from foreground edges.")
         motion.append("Time the main action first. Stagger gestures and turns, keeping the same screen direction and exit timing.")
@@ -63,6 +98,29 @@ def cues(shot, restage=None):
             opening.append("Show distinct supporting hands connected to their own sleeves within the crop.")
             motion.append("Keep the point of contact readable until release.")
     return " ".join(opening), " ".join(motion)
+
+
+def hold_reason(outcome,assets):
+    """List the actual blockers before the free-form observations, which can start with a pass."""
+    groups = []
+    for status,title in (("fail","Failed"),("uncertain","Unverified")):
+        issues = []
+        for key,value in outcome.get("checks",{}).items():
+            if value!=status:
+                continue
+            label=key.removeprefix("opening_")
+            for actor,asset in assets.items():
+                if label.endswith("_"+actor):
+                    label=asset["name"]+" "+label[:-(len(actor)+1)]
+                    if key.startswith("opening_face_") and actor in outcome.get("age_mismatches",[]):
+                        label+=" (apparent age)"
+                    break
+            issues.append(label.replace("_"," "))
+        if issues:
+            groups.append(title+" · "+", ".join(issues)+".")
+    if not groups:
+        groups.append(outcome.get("evidence","")[:350])
+    return "Composition retained. "+" ".join(groups)
 
 
 def _enum(*values):
@@ -148,6 +206,61 @@ def eye_verdict(obs):
     return "pass"
 
 
+def profile_visibility(engine,job,crop,detail):
+    """Check the physical occluder in a single head crop, without inventing hidden pupils."""
+    grade=_enum("visible_normal","visible_defect","behind_rim","behind_nose","closed_lid")
+    form=frame_review.obj(dict(screen_left=grade,screen_right=grade,
+        visible_tissue=_enum("natural","damaged"),edge={"type":"string","minLength":6,"maxLength":200}))
+    prompt=("One person and the same person's eye detail. Trace the nose bridge, spectacle rims, temples "
+            "and eyelids. Where is each pupil physically visible? Grade by screen side. Use behind_rim only "
+            "for an actual glasses edge covering the pupil, behind_nose for profile occlusion, closed_lid for "
+            "a blink or downcast lid. A transparent lens alone cannot hide a pupil. Visible_normal requires "
+            "one clear pupil and iris. A grey smear, split pupil, fused lid or displaced iris is visible_defect. "
+            "Grade only exposed anatomy for visible_tissue. Use unclear for ambiguous contours. In edge give "
+            "a short description of each side's actual landmark and overlap.")
+    return engine.survey_opening(job,prompt,form,[("Head angle",crop),detail])
+
+
+def check_profile(engine,job,crop,detail):
+    obs=profile_visibility(engine,job,crop,detail)
+    grades=[obs.get("screen_left"),obs.get("screen_right")]
+    if ("visible_normal" in grades and obs.get("visible_tissue")=="unclear"
+            and all(g in ("visible_normal","behind_rim","behind_nose","closed_lid") for g in grades)):
+        # Separate the visible lid and skin boundary from the hidden anatomy.
+        fields=frame_review.obj(dict(boundary={"type":"string","minLength":6,"maxLength":180},
+                                     visible_tissue=_enum("natural","damaged")))
+        prompt=("Inspect the exposed eyelid and skin contours in the magnified eyes. Trace the edges where "
+                "they meet glasses or the nose. In boundary describe the eyelid shape, skin edge or rim overlap in one sentence. Natural requires continuous visible "
+                "anatomy up to the occluding edge. Damaged includes melted or doubled lids, a smeared iris "
+                "or impossible intersections. If the exposed contours cannot be judged choose unclear. "
+                "Do not infer what lies behind an obstruction.")
+        check=engine.survey_opening(job,prompt,fields,[("Head angle",crop),("Magnified eyes",detail[1])])
+        obs=dict(obs,tissue_recheck=check,initial_tissue=obs["visible_tissue"])
+        boundary=check.get("boundary","")
+        if check.get("visible_tissue")=="damaged" or (_evidence(boundary) and not evidence_review.conflict("pass",boundary)
+                and re.search(r"lid|rim|skin|glasses|lash|contour|crease|iris|pupil",boundary,re.I)
+                and not re.search(r"smear|split pupil|fused lid|displaced iris|unclear|cannot tell",boundary,re.I)):
+            obs["visible_tissue"]=check.get("visible_tissue","unclear")
+    return obs
+
+
+def profile_verdict(obs):
+    sides=[obs.get("screen_left"),obs.get("screen_right")]
+    if "visible_defect" in sides or obs.get("visible_tissue")=="damaged":
+        return "fail"
+    edge=obs.get("edge")
+    if (obs.get("visible_tissue")!="natural" or not _evidence(edge) or evidence_review.conflict("pass",edge)
+            or re.search(r"smear|split pupil|fused lid|displaced iris|unclear|cannot tell",edge,re.I)):
+        return "uncertain"
+    for side in sides:
+        if side=="visible_normal":
+            continue
+        landmark={"behind_rim":"rim|frame|temple","behind_nose":"nose|bridge|profile","closed_lid":"lid|closed"}.get(side)
+        if not landmark or not re.search(landmark,edge,re.I):
+            return "uncertain"
+    return "pass" if "visible_normal" in sides else "not_applicable"
+
+
 def check_eyes(engine,job,image,result,fixes):
     details=eye_details(engine,job,image)
     if not details:
@@ -167,6 +280,32 @@ def check_eyes(engine,job,image,result,fixes):
         obs=engine.survey_opening(job,prompt,frame_review.obj({i:pair}),eye_views(engine,job,detail)).get(i,{})
         label="opening_eyes_"+i
         verdict=eye_verdict(obs)
+        if (verdict=="uncertain" and {obs.get("left"),obs.get("right")} <= {"natural","unclear","obscured"}
+                and re.search(r"glasses|profile|eyeglass|occlu|obscured|glare|rim",
+                              str(obs.get("left_detail"))+" "+str(obs.get("right_detail")),re.I)):
+            # Inspect the source face as well as the crops before treating occlusion as a defect.
+            again=("Independently inspect this face. Distinguish a rim or eyelid hiding an otherwise "
+                   "normal eye from a split pupil, displaced iris, gray smear or fused tissue. Name the "
+                   "occluding edge for obscured. Use unclear when the evidence cannot separate the two. "
+                   "Grade each screen side. Do not guess hidden anatomy.")
+            context=[("Full frame for head angle",image)]
+            if image.get("path") and hasattr(type(engine),"directory"):
+                crop=evidence_review.head(engine,job,image,len(details),index)
+                if crop and "natural" not in (obs.get("left"),obs.get("right")):
+                    visibility=check_profile(engine,job,crop,detail)
+                    result.setdefault("eye_rechecks",{})[label]={"first":obs,"visibility":visibility}
+                    verdict=profile_verdict(visibility)
+                    result["checks"][label]=verdict
+                    result["findings"][label]=detail[0]+" · "+str(visibility.get("edge",""))
+                    if verdict in ("fail","uncertain"):
+                        fixes.append("Check visible anatomy at the eyelid and occluding edge. Preserve the profile.")
+                    continue
+                if crop:
+                    context.append(("Face for this pair only",crop))
+            second=engine.survey_opening(job,again,pair,[*context,*eye_views(engine,job,detail)])
+            result.setdefault("eye_rechecks",{})[label]={"first":obs,"second":second}
+            obs=second
+            verdict=eye_verdict(obs)
         result["checks"][label]=verdict
         result["findings"][label]=detail[0]+" · "+" ".join(
             f"{side} {obs.get(side,'unclear')}. {obs.get(side+'_detail','')}" for side in ("left","right"))
@@ -175,7 +314,7 @@ def check_eyes(engine,job,image,result,fixes):
 
 
 def check(engine, job, shot, assets, people, spec, image, result):
-    """Each comparison has just one reference. A group verdict cannot mask a mismatch."""
+    """Check each actor against their portrait and any established appearance."""
     incoming = set(shot["incoming"]["cast"])
     actors = [k for k in people if k in incoming and assets[k]["name"] in spec["face_references"]]
     if spec.get("concealed_face") or (not spec.get("face_policy") and shot_conditioning.rear_view(shot)):
@@ -209,7 +348,8 @@ def check(engine, job, shot, assets, people, spec, image, result):
         prompt = (
             f"Find {name} in the opening by their scripted position and clothing, then compare only that person "
             "to the separate Bible portrait. Compare eye spacing and shape, nose bridge, jaw and cheek contour "
-            "at comparable angles. Hairstyle, hair texture, loose strands, glasses, makeup, expression and gaze "
+            "at comparable angles. Require two visible stable landmarks for same. Never infer eye spacing "
+            "in profile or call hidden features identical. Hairstyle, hair texture, loose strands, glasses, makeup, expression and gaze "
             "can change. Ignore them for identity. Only report different when stable facial landmarks conflict "
             "after accounting for perspective and lighting. Cite the conflicting landmarks in contour. "
             "Separately check hair_length against the portrait and any body view. Tied, pinned, tucked, "
@@ -240,11 +380,30 @@ def check(engine, job, shot, assets, people, spec, image, result):
             str(spec.get("build_references",{}).get(key,{}))[:450]+" Opening direction: "+shot["image_prompt"][:900])
         if ATTENTION in exchange(shot) and not spec.get("concealed_face"):
             prompt+=" "+ATTENTION
+        from .portrait_views import references as alternate_views
+        angles=alternate_views(shot.get("portrait_views",{}).get(key,{}),portrait)
+        if angles:
+            pictures.extend(angles)
+            prompt+=" Use the supplementary angles for visible contour comparisons. The original Bible portrait controls identity. A similar side profile alone cannot establish a match."
+        anchor=shot.get("earlier_faces",{}).get(key)
+        if anchor and anchor["portrait"]==portrait.get("sha256") and anchor["sha256"]!=image.get("sha256"):
+            caption,instruction,extra=face_tracking.appearance_check(name,anchor)
+            pictures.append((caption,anchor))
+            fields.update(extra)
+            prompt+=instruction
         obs = engine.survey_opening(job,prompt,frame_review.obj(fields),
                                     [*pictures,("Opening",image)])
         obs=evidence_review.face(engine,job,result,key,name,group_match,obs,fields,[*pictures,("Opening",image)],shot)
         # A good likeness can have the wrong eyeline. Preserve it on the retake.
         likeness=obs.get("identity")
+        if "continuity" in fields:
+            continuity=face_tracking.continuity_result(obs)
+            if continuity=="different" or (continuity!="same" and likeness=="same"):
+                likeness="different" if continuity=="different" else "unclear"
+        if obs.get("age") in ("older","younger"):
+            result.setdefault("age_mismatches",[]).append(key)
+        if portrait.get("role") in ("identity_photo","face_closeup"):
+            result.setdefault("reviewed_portraits",{})[key]=portrait.get("sha256")
         result.setdefault("face_identities",{})[key]=likeness
         if likeness=="different":
             checks["face_match"]="fail"
@@ -273,17 +432,19 @@ def check(engine, job, shot, assets, people, spec, image, result):
             keep=" Preserve the matching face." if likeness=="same" and obs.get("geometry")=="natural" else ""
             fixes.append(f"Aim {name}'s visible pupils together at the scripted scene target.{keep}")
         verdict = "uncertain"
-        if (obs.get("identity")=="different" or obs.get("geometry")=="distorted"
+        if (likeness=="different" or obs.get("geometry")=="distorted"
                 or obs.get("integration")=="composited" or obs.get("age") in ("older","younger")
                 or obs.get("build")=="different"):
             verdict = "fail"
-        elif (obs.get("identity")=="same" and obs.get("geometry")=="natural"
+        elif (likeness=="same" and obs.get("geometry")=="natural"
               and obs.get("age")=="consistent" and obs.get("integration")=="natural"
               and all(_evidence(obs.get(k)) for k in ("eyes","contour","age_evidence","light_evidence"))
               and (not body or (obs.get("build") in ("consistent","outside_crop") and _evidence(obs.get("build_evidence"))))):
             verdict = "pass"
         label = "opening_face_"+key
         findings[label] = f"{name} · {obs.get('identity')}, {obs.get('geometry')}. {obs.get('eyes')} {obs.get('contour')}"
+        if "continuity" in fields:
+            findings[label]+=f" Earlier still {continuity}. {obs.get('continuity_evidence','')}"
         findings[label] += f" Age {obs.get('age')}. {obs.get('age_evidence')}"
         findings[label] += f" Lighting {obs.get('integration')}: {obs.get('light_evidence')}."
         if body:
@@ -329,7 +490,7 @@ def check(engine, job, shot, assets, people, spec, image, result):
                 form.update(receiver_body=_enum("oriented","turned_away","arm_only"),body_evidence=text)
             if ATTENTION in directions:
                 form.update(receiver_attention=_enum("giver_face","object","elsewhere"),attention_evidence=text)
-            if precontact(shot):
+            if precontact(shot) or shot.get("allow_contact"):
                 form["possession"]=_enum("shared","receiver_only","giver_only","duplicate")
                 form["receiver_fingers"]=_enum("touching","visible_gap")
             question=(
@@ -357,7 +518,8 @@ def check(engine, job, shot, assets, people, spec, image, result):
             "Observe the still first. Describe current pose, hand occupancy and physical support, then the available "
             "path and actual screen-facing direction relative to the planned movement. "
             "Judge whether the opening permits the scripted action without a reset, teleport, duplicate prop or "
-            "unplanned reversal. Allow scripted pivots, static poses and offscreen destinations. Do not require "
+            "unplanned reversal. Allow scripted pivots, static poses and offscreen destinations. A receiver may "
+            "face the giver, secure the object, then pivot toward a different exit. Do not require "
             "future movement or parts outside the crop. Inspect background people separately. For other_faces "
             "report the worst readable face outside the main cast, even a small one. Cite its location and "
             "eye, mouth or jaw condition in background_detail. Use none_readable only for no extra people or "
@@ -375,6 +537,11 @@ def check(engine, job, shot, assets, people, spec, image, result):
                     checks["opening_contact"]="fail"
                     findings["opening_contact"]="The receiving fingers already touch the object before the reach."
             elif verdict=="pass":
+                verdict = "uncertain"
+        if shot.get("allow_contact") and grip.get("possession") not in ("giver_only","shared"):
+            if grip.get("possession") in ("duplicate","receiver_only"):
+                verdict = "fail"
+            elif verdict == "pass":
                 verdict = "uncertain"
         checks["opening_pose"] = verdict
         findings["opening_pose"] = " ".join(str(obs[k]) for k in ("readiness","support","path","possession","receiver_fingers") if k in obs)

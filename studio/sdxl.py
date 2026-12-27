@@ -3,15 +3,16 @@ import re
 from . import media, workflows
 
 CHECKPOINT="Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors"
+ASIAN_REALISM={tag:"asianRealismByStable_"+tag+"FP16.safetensors" for tag in ("v10","v20")}
 ADAPTER="ip-adapter-plus-face_sdxl_vit-h.safetensors"
 VISION="CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
 
 
-def available(client,portraits):
+def available(client,portraits,checkpoint=CHECKPOINT):
     def required(node):
         return client.request("/object_info/"+node,timeout=5)[node]["input"]["required"]
     try:
-        if CHECKPOINT not in required("CheckpointLoaderSimple")["ckpt_name"][0]:
+        if checkpoint not in required("CheckpointLoaderSimple")["ckpt_name"][0]:
             return False
         return not portraits or (ADAPTER in required("IPAdapterModelLoader")["ipadapter_file"][0]
                 and VISION in required("CLIPVisionLoader")["clip_name"][0]

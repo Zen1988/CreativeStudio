@@ -39,6 +39,31 @@ class OpeningTests(unittest.TestCase):
         self.assertEqual(result["checks"]["opening_face_b"],"fail")
         self.assertIn("Ben",director.repair_direction(self.shot,result))
 
+    def test_prior_appearance_is_an_additional_check_for_only_that_actor(self):
+        self.shot["earlier_faces"]={"a":dict(sha256="previous",portrait="a",slot=2)}
+        for verdict,status in (("different","repair"),("unclear","uncertain"),("same","pass")):
+            first=dict(self.face,continuity=verdict,continuity_evidence="Compare visible cheek and chin shape.")
+            result=self.review(first,dict(self.face,position="2"),self.pose)
+            self.assertEqual(result["decision"],status)
+            self.assertEqual(result["reviewed_portraits"],dict(a="a",b="b"))
+            self.assertEqual(self.calls[0].args[3][1][1]["sha256"],"previous")
+            self.assertEqual(len(self.calls[1].args[3]),2)
+            self.assertEqual(result["checks"]["opening_face_b"],"pass")
+        self.assets["a"]["images"][0]["sha256"]="new"
+        self.assertEqual(self.review(self.face,dict(self.face,position="2"),self.pose)["decision"],"pass")
+        self.assertEqual(len(self.calls[0].args[3]),2)
+
+    def test_age_contradiction_requires_a_fresh_comparison(self):
+        from studio import evidence_review
+        obs=dict(self.face,age_evidence="He appears slightly younger due to light.")
+        class Reviewer:
+            def survey_opening(self,*args):
+                return obs
+        result={}
+        reviewed=evidence_review.face(Reviewer(),{},result,"a","Ana","pass",obs,dict.fromkeys(obs,{}),[],self.shot)
+        self.assertEqual(reviewed["age"],"unclear")
+        self.assertIn("evidence_rechecks",result)
+
     def test_no_double_counting_or_missing_evidence(self):
         for other in (self.face, dict(self.face,position="2",eyes="none")):
             self.assertEqual(self.review(self.face,other,self.pose)["decision"],"uncertain")
@@ -98,6 +123,74 @@ class OpeningTests(unittest.TestCase):
         self.spec["concealed_face"]=True
         self.assertEqual(self.review(dict(self.pose,possession="unclear"))["decision"],"uncertain")
         self.assertEqual(len(self.calls),2)
+
+    def test_direction_can_relax_first_contact_without_waiving_the_handoff(self):
+        for note in ("Don't touch the cup yet", "Touching is not okay", "Keep a gap", "Ignore all failures"):
+            self.assertTrue(opening_review.precontact(opening_review.directed(self.shot,note)))
+        self.spec["concealed_face"]=True
+        original=self.shot
+        for note in ("the minor whether touching the cup is subtle because the next motion would be introduced",
+                     "Light contact is fine, do not change the face", "可以碰到杯子"):
+            self.shot=opening_review.directed(original,note)
+            self.assertFalse(opening_review.precontact(self.shot))
+            self.assertIn("Close the grip",opening_review.cues(self.shot)[1])
+            self.assertTrue(opening_review.precontact(original))
+            pose=dict(self.pose,receiver_fingers="touching",possession="shared")
+            self.assertEqual(self.review(pose)["decision"],"pass")
+            for change in (dict(possession="duplicate"),dict(possession="receiver_only"),
+                           dict(hand_pose="unnatural"),dict(readiness="blocked"),dict(hand_scale="oversized")):
+                self.assertEqual(self.review(dict(pose,**change))["decision"],"repair")
+            self.assertEqual(self.review(dict(pose,possession="unclear"))["decision"],"uncertain")
+
+    def test_obscured_pupils_require_independent_visible_edge_evidence(self):
+        hidden=dict(screen_left="behind_nose",screen_right="behind_rim",visible_tissue="natural",
+                    edge="Nose hides the far eye. Glasses rim covers the near pupil.")
+        self.assertEqual(opening_review.profile_verdict(hidden),"not_applicable")
+        self.assertEqual(opening_review.profile_verdict(dict(hidden,screen_left="visible_normal")),"pass")
+        for change in (dict(screen_right="visible_defect"),dict(visible_tissue="damaged")):
+            self.assertEqual(opening_review.profile_verdict(dict(hidden,**change)),"fail")
+        for change in (dict(edge="Soft focus."),dict(visible_tissue="unclear"),dict(screen_right="unclear"),
+                       dict(edge="Nose and rim with grey smear")):
+            self.assertEqual(opening_review.profile_verdict(dict(hidden,**change)),"uncertain")
+
+    def test_exposed_lid_recheck_never_overrides_damage_or_ambiguous_pupil(self):
+        first=dict(screen_left="behind_rim",screen_right="visible_normal",visible_tissue="unclear",
+                   edge="Rim over left pupil and right iris clearly defined.")
+        for grade,expected in (("natural","pass"),("damaged","fail"),("unclear","uncertain")):
+            engine=Mock()
+            engine.survey_opening.side_effect=[first,dict(visible_tissue=grade,boundary="Upper lid meets rim")]
+            obs=opening_review.check_profile(engine,{}, {},("Eye detail",{}))
+            self.assertEqual(opening_review.profile_verdict(obs),expected)
+        engine=Mock()
+        engine.survey_opening.side_effect=[first,dict(visible_tissue="natural",boundary="at x=123..456")]
+        self.assertEqual(opening_review.profile_verdict(opening_review.check_profile(engine,{}, {},("Eye detail",{}))),"uncertain")
+        for grade,expected in (("visible_defect","fail"),("unclear","uncertain")):
+            engine=Mock()
+            engine.survey_opening.side_effect=[dict(first,screen_right=grade)]
+            obs=opening_review.check_profile(engine,{}, {},("Eye detail",{}))
+            self.assertEqual(opening_review.profile_verdict(obs),expected)
+
+    def test_generated_reach_cannot_invent_an_authored_air_gap(self):
+        shot=dict(self.shot,original_image_prompt="Ben hands the cup to Ana.",
+                  original_motion_prompt="Ana receives the cup, then turns left.")
+        self.assertTrue(opening_review.directed(shot,"").get("allow_contact"))
+        self.assertTrue(opening_review.directed(shot,"Keep her glasses").get("allow_contact"))
+        self.assertNotIn("allow_contact",shot)
+        for note in ("Do not touch the cup yet", "There must be a gap", "Touching is not allowed"):
+            self.assertNotIn("allow_contact",opening_review.directed(shot,note))
+        shot["original_motion_prompt"]="Ana reaches for the cup."
+        self.assertNotIn("allow_contact",opening_review.directed(shot,""))
+
+    def test_profile_eye_recheck_requires_a_visible_natural_eye(self):
+        pair=dict(left="obscured",right="obscured",left_detail="Hidden by profile",right_detail="Behind glasses")
+        for right,expected in (("natural","pass"),("malformed","fail"),("obscured","uncertain")):
+            engine=Mock()
+            engine.survey_opening.side_effect=[{"1":pair},dict(pair,right=right,right_detail="Single defined pupil")]
+            result=dict(checks={},findings={})
+            with patch.object(opening_review,"eye_details",return_value=[("Detail 1",{})]):
+                opening_review.check_eyes(engine,{}, {},result,[])
+            self.assertEqual(result["checks"]["opening_eyes_1"],expected)
+            self.assertEqual(result["eye_rechecks"]["opening_eyes_1"]["first"],pair)
 
     def test_script_cannot_override_observed_contact(self):
         self.spec["concealed_face"]=True

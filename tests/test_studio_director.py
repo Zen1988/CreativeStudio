@@ -325,6 +325,37 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(poll(),{"saved":1})
         self.assertEqual(len(posts),2)
 
+    def test_held_preview_survives_feedback_and_explicit_redraw_is_distinct(self):
+        project=self.project()
+        shots=self.studio.initialize_shots(shot_plan(False)["shots"])
+        project["shots"]=shots
+        key=shots[0]["id"]
+        job_id="held"
+        issue=dict(id=key,family="image",replacement=self.ref)
+        project["director"]=dict(basis=director.basis(project),job=job_id,brief="",issue=issue)
+        old=dict(image=dict(sha256="old"),notes="Saved direction",hold=dict(family="image"))
+        state=dict(blocked=key,takes={key:old},shots=shots,models={},rows=[],
+                   reviews=[dict(id=key,stage="image",attempt=n,decision="repair",sha256="old") for n in (20,18)])
+        folder=self.engine.directory(dict(id=job_id,project_id=self.pid))
+        (folder/"cut.json").write_text(json.dumps(state),encoding="utf8")
+        for options in (dict(notes="Use the saved pose"),dict(notes=""),dict(new_opening=True),dict(model="alt")):
+            with patch.object(self.store,"enqueue",side_effect=lambda pid,kind,payload:payload), \
+                    patch.object(director,"select_model",return_value=dict(unet_name="alt")):
+                payload=director.queue(self.studio,project,dict(resume=job_id,**options))
+            with patch.object(director,"matching_references",return_value=True):
+                resumed=director.start(self.engine,dict(id="next",project_id=self.pid,payload=payload),project)
+            take=resumed["takes"][key]
+            self.assertEqual(take["take_offset"],20)
+            self.assertFalse(take.get("image_pass"))
+            self.assertNotIn("hold",take)
+            if "notes" in options:
+                self.assertEqual(take["image"],self.ref)
+                self.assertEqual(director.review_direction(resumed,0)["shot_direction"],options["notes"] or old["notes"])
+            else:
+                self.assertNotIn("image",take)
+                self.assertTrue(take["fresh"])
+        self.assertEqual(json.loads((folder/"cut.json").read_text())["takes"][key],old)
+
     def test_existing_plan_retry_model_and_retake_chain(self):
         shots = self.studio.initialize_shots(shot_plan(False)["shots"])
         self.store.update(self.pid,2,lambda p:p.update(shots=shots))

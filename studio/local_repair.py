@@ -28,9 +28,20 @@ def upload(client, image):
     return name
 
 
+def repair_model(plan):
+    from .sdxl import ASIAN_REALISM
+    selected=plan.get("model",MODEL)
+    if selected==MODEL:
+        return selected
+    if (plan.get("kind")=="face" and selected in ASIAN_REALISM.values()
+            and (plan.get("guide") or {}).get("sha256")):
+        return selected
+    raise ValueError("Unsupported repair checkpoint.")
+
+
 def graph(filename,plan,seed):
     g,add=workflows.graph_builder()
-    ck=add("model","CheckpointLoaderSimple",ckpt_name=MODEL)
+    ck=add("model","CheckpointLoaderSimple",ckpt_name=repair_model(plan))
     clip,vae=["model",1],["model",2]
     source=add("source","LoadImage",image=filename)
     x,y,side=plan["crop"]
@@ -159,6 +170,7 @@ def landmarks(image,count):
         if min(person["scores"][:3])<3 or distance<12 or b[0]-a[0]<.8*distance:
             return None
         ordered.append(dict(eyes=[a,b],span=distance,nose=person["points"][0],
+            ears=[pt for pt,score in zip(person["points"][3:5],person["scores"][3:5]) if score>=6],
             wrists=[person["points"][i] for i in (9,10) if person["scores"][i]>=5]))
     ordered.sort(key=lambda item:item["eyes"][0][0])
     if any(one["eyes"][1][0]>=two["eyes"][0][0] for one,two in zip(ordered,ordered[1:])):
@@ -317,7 +329,14 @@ def propose(engine,job,shot,assets,scene,take,outcome,kind=None,actor_id=None,fo
     if kind=="face":
         from . import sdxl
         portrait=opening_review._portrait(assets[actor_id])
-        if not portrait or not sdxl.available(engine.client,True):
+        if not portrait:
+            return None
+        from .portrait_trial import recommendation
+        tag=recommendation(shot.get("portrait_trial"),portrait)
+        checkpoint=sdxl.ASIAN_REALISM.get(tag,MODEL)
+        if checkpoint!=MODEL and not sdxl.available(engine.client,True,checkpoint):
+            checkpoint=MODEL
+        if not sdxl.available(engine.client,True,checkpoint):
             return None
         pictures.append(("Approved portrait of "+names[actor_id],portrait))
         prompt+=" Match this one face with the approved portrait at the current pose. Preserve lighting and expression."
@@ -361,7 +380,7 @@ def propose(engine,job,shot,assets,scene,take,outcome,kind=None,actor_id=None,fo
               crop=crop,regions=boxes,prompt=prompt,negative=negative,strength=.38,
               failed=failed,model=MODEL)
     if kind=="face":
-        plan.update(guide=portrait,strength=.48)
+        plan.update(guide=portrait,strength=.50 if checkpoint!=MODEL else .48,model=checkpoint)
     elif portrait and obs.get("guide")=="aligned":
         guides=guide_boxes(portrait,people[slots[actor]-1],obs["side"])
         if guides:
@@ -377,7 +396,7 @@ def finish(studio,job,image):
     target=directory/"repair.png"
     plan=image["pending_repair"]
     source=media.verify(image)
-    if image["sha256"]!=plan["source"] or plan["model"]!=MODEL:
+    if image["sha256"]!=plan["source"] or plan["model"]!=repair_model(plan):
         raise ValueError("Starting image or repair model changed.")
     workflow=graph("studio_"+plan["source"]+".png",plan,plan["seed"])
     if path.exists():
@@ -527,6 +546,15 @@ def next_plan(engine,job,shot,assets,scene,take,outcome):
     if (not (outcome.get("decision")=="repair" or (tether and outcome.get("decision")=="uncertain"))
             or len(history)>=MAX_STEPS or not eligible(engine,shot,assets,scene,take,tether=tether)):
         return None
+    # An unrelated uncertain gesture need not prevent an isolated identity repair.
+    checks=outcome["checks"]
+    if (outcome.get("decision")=="repair" and checks.get("cast")==checks.get("framing")=="pass"
+            and not any(v=="fail" and (k in STRUCTURAL or k.startswith("build_match_")) for k,v in checks.items())):
+        for actor,identity in sorted(outcome.get("face_identities",{}).items()):
+            if (checks.get("opening_face_"+actor)=="fail" and actor not in outcome.get("ocular_only",[])
+                    and (identity=="different" or actor in outcome.get("age_mismatches",[]))):
+                from . import portrait_repair
+                return portrait_repair.plan(engine,job,shot,assets,image,outcome,actor)
     if tether:
         plan=tether_plan(engine,job,shot,assets,image,outcome)
         if not plan or any(overlap(a,b) for prev in history for a in prev["regions"] for b in plan["regions"]):
@@ -558,6 +586,8 @@ def reconcile(root,image,outcome):
         return image
     now=outcome.get("checks",{})
     if (all(now.get(k)=="pass" for k in patch["failed"])
+            and (patch.get("method")!="portrait_comparison" or
+                 outcome.get("face_identities",{}).get(patch["actor"])=="same")
             and all(now.get(k)=="pass" for k,v in before.items() if v=="pass")):
         return {**{k:v for k,v in image.items() if k!="patch_plan"},"patch_checked":True}
     prior=patch["source"]
@@ -567,6 +597,8 @@ def reconcile(root,image,outcome):
          "edit_notice":"Local change did not clear review. Restored the previous composition.",
          "declined_patch":{"sha256":image["sha256"],"checks":now,"repair":patch}}
     old.pop("local_repair",None)
+    if patch.get("method")=="portrait_comparison":
+        old["portrait_comparison"]=dict(patch["comparison"],choice=None,rolled_back=patch["model"])
     if history:
         old["local_repair"]=history[-1]
     plan=old.pop("patch_plan",None)

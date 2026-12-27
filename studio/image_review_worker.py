@@ -133,12 +133,19 @@ def review(model,request,destination):
                     raise ValueError("Visual review needs labelled candidates.")
             plan = request.get("physical_plan")
             if plan:
+                full_candidates = candidates
+                if (plan.get("tether") or {}).get("reveal_by"):
+                    for i,(label,_) in enumerate(request["images"]):
+                        if label=="First exposed tether":
+                            candidates=[*content[1+2*i:3+2*i],*candidates[2:]]
+                            break
                 count = len(candidates)//2
                 temporal = "action_completion" in request.get("findings",[])
                 if temporal and (plan.get("props") or plan.get("wall") or plan.get("tether")):
                     # Isolate frame one so a later appearance cannot supply missing evidence.
                     opening = physical_survey(model,plan,candidates[:2],False)
                 physical = physical_survey(model,plan,candidates,temporal)
+                candidates = full_candidates
             if request.get("face_policy"):
                 question, schema = face_visibility.survey(request["face_policy"],request["solo_face"])
                 visibility = review_json(model,[{"type":"text","text":question}, *candidates],
